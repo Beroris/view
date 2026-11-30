@@ -7,7 +7,12 @@ fn main() {
     println!("cargo:rerun-if-changed=res/app.manifest");
     println!("cargo:rerun-if-changed=res/app.ico");
     println!("cargo:rerun-if-changed=res/files");
-    embed_resource::compile("res/app.rc", embed_resource::NONE).manifest_required().unwrap();
+    // The version in the file's properties, from the workspace version.
+    let v = env!("CARGO_PKG_VERSION");
+    let n: Vec<&str> = v.split('.').collect();
+    let comma = format!("VER_COMMA={},{},{},0", n[0], n.get(1).unwrap_or(&"0"), n.get(2).unwrap_or(&"0"));
+    let text = format!("VER_TEXT=\"{v}\"");
+    embed_resource::compile("res/app.rc", [comma.as_str(), text.as_str()]).manifest_required().unwrap();
 
     // Windows loads every library an exe names before its first line runs, one after another.
     // These are big, and each is only needed later or on another thread: the graphics stack is
