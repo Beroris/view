@@ -42,6 +42,8 @@ use windows::core::PCWSTR;
 mod tools;
 
 pub const CLASS: &str = "View.Window";
+/// A file the main window doesn't show, open in a window of its own.
+pub const FILE_CLASS: &str = "View.File";
 pub const WM_FOLDER: u32 = WM_APP + 2;
 
 const TIMER_IDLE: usize = 1;
@@ -114,6 +116,18 @@ type ArtSlot = Arc<Mutex<Option<(PathBuf, Option<view_core::picture::Bitmap>, sh
 /// Whether a file is something View plays rather than shows.
 pub fn is_media(path: &Path) -> bool {
     path.extension().is_some_and(|e| view_core::kind::is_media(&e.to_string_lossy()))
+}
+
+/// Whether a file is one the main window doesn't show but the preview does, so it opens in a
+/// window of its own: a 3D model, a PDF, an Office file or zip, text or a font. Pictures stay
+/// in the main window, even ones this machine can't decode, to say why.
+pub fn shows_on_its_own(path: &Path) -> bool {
+    use view_core::kind::{self, Kind};
+    let k = match path.extension() {
+        Some(e) => kind::from_extension(&e.to_string_lossy(), |e| view_core::formats::Format::from_extension(e).is_some()),
+        None => path.file_name().and_then(|n| kind::from_name(&n.to_string_lossy())).map_or(Kind::Other, Kind::Text),
+    };
+    matches!(k, Kind::Pdf | Kind::Model | Kind::Text(_) | Kind::Document(_) | Kind::Font) && path.is_file()
 }
 
 /// How one image takes to fade into the next. Short enough that holding an arrow key
@@ -310,7 +324,7 @@ pub struct Peek {
     pub anchor: HWND,
     /// A file that isn't an image: shown as a card with the shell's own thumbnail.
     pub card: Option<Card>,
-    /// An STL, 3MF or OBJ model, drawn in 3D.
+    /// A 3D model (STL, 3MF, OBJ, glTF, FBX and others), drawn in 3D.
     pub model: Option<Model>,
     /// Text, code, a table or a PDF, shown as a page that scrolls.
     pub doc: Option<Doc>,
@@ -332,6 +346,10 @@ pub struct Peek {
     pub font: Option<Result<crate::text::FontFace, String>>,
     /// Where a folder's count and pictures are left, read off this thread.
     folder: Arc<Mutex<Option<(PathBuf, String, Vec<view_core::picture::Bitmap>)>>>,
+    /// Not the Space preview but a window of its own, for a file opened in View that the main
+    /// window doesn't show: a 3D model, a document, text or a font. It takes the keyboard, sits
+    /// in the taskbar, and closes rather than hides.
+    pub standalone: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -924,6 +942,22 @@ impl App {
     /// Open a file from outside: the command line, a drop, the open dialog.
     pub fn open(&mut self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
+        // A model, a document, text or a font goes to a window of its own, as the photo window
+        // can't show it. An empty window makes way for it.
+        if self.peek.is_none() && shows_on_its_own(&path) {
+            if let Ok(exe) = std::env::current_exe() {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                let _ = std::process::Command::new(exe).arg(&path).spawn();
+                if self.folder.is_empty() && self.shown.is_none() {
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            return;
+        }
         self.folder = Folder::single(&path);
         self.folder_dir = path.parent().map(Path::to_path_buf);
         self.cache.clear();
@@ -1643,6 +1677,13 @@ impl App {
                 }
             }
             Cmd::Delete => self.delete(),
+            // A file in a window of its own has the same card, but nothing to decode for it.
+            Cmd::Info if self.is_standalone() => {
+                self.settings.info_panel = !self.settings.info_panel;
+                self.changed();
+                self.ui.show(true);
+                self.invalidate();
+            }
             Cmd::Info => {
                 self.settings.info_panel = !self.settings.info_panel;
                 self.changed();
@@ -1661,6 +1702,13 @@ impl App {
             Cmd::Close => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+            // A file in a window of its own may well be there because View is what opens it:
+            // "Open" would only open it here again, so the button offers the other apps.
+            Cmd::OpenInView if self.is_standalone() => {
+                if let Some(p) = &path {
+                    shell::open_with(self.hwnd, p);
+                }
+            }
             Cmd::OpenInView => {
                 // This process had the click, so it may hand the foreground on.
                 unsafe {
@@ -1784,6 +1832,12 @@ impl App {
             Cmd::PeekMode(m) => {
                 self.settings.peek_mode = m;
                 self.changed();
+            }
+            Cmd::FileIcons(style) => {
+                self.settings.file_icons = style;
+                self.changed();
+                // Rewriting the icons and telling Explorer takes a moment: not on this thread.
+                let _ = std::thread::Builder::new().name("file icons".into()).spawn(move || crate::filetypes::set_icons(style));
             }
             Cmd::UpscaleSmall => {
                 self.settings.upscale_small = !self.settings.upscale_small;
@@ -2590,8 +2644,22 @@ impl App {
         }
         // A click on a video plays or pauses it.
         let playable = self.player().is_some_and(|p| p.error.is_none());
+        // Nothing to pan and the press is on the picture: hold still. Moving the window from
+        // the picture feels like the photo slipping out of your hand.
+        let on_picture = !playable
+            && !self.vp.overflows()
+            && self.shown.as_ref().and_then(|s| s.picture.as_ref()).is_some_and(|p| {
+                let (l, t, w, h) = ui::image_rect(p, self.current_view(), self.orient());
+                let (fx, fy) = (x as f32, y as f32);
+                fx >= l && fy >= t && fx < l + w && fy < t + h
+            });
+        if on_picture {
+            self.drag = None;
+            return;
+        }
         if !self.vp.overflows() && !self.is_fullscreen() && !self.is_maximized() && self.peek.is_none() {
-            // Nothing to pan: move the window instead, as there's no title bar to hold.
+            // Nothing to pan: a press on the space around the picture moves the window, as
+            // there's no title bar to hold.
             let mut before = RECT::default();
             let mut after = RECT::default();
             unsafe {
@@ -3255,6 +3323,11 @@ impl App {
                 let what = if lp.0 != 0 { util::from_wide(unsafe { std::slice::from_raw_parts(lp.0 as *const u16, 64) }) } else { String::new() };
                 if what.starts_with("ImmersiveColorSet") {
                     self.restyle();
+                    // File icons that match Windows switch with it.
+                    if self.settings.file_icons == view_core::settings::FileIcons::System {
+                        let style = self.settings.file_icons;
+                        let _ = std::thread::Builder::new().name("file icons".into()).spawn(move || crate::filetypes::set_icons(style));
+                    }
                 }
                 None
             }
@@ -3330,7 +3403,9 @@ impl App {
         let mode = Settings::load(&util::settings_file()).peek_mode;
         if let Some(peek) = &mut self.peek {
             peek.anchor = anchor;
-            peek.mode = mode;
+            if !peek.standalone {
+                peek.mode = mode;
+            }
             peek.card = None;
             peek.doc = None;
             peek.model = None;
@@ -3339,6 +3414,7 @@ impl App {
         }
         self.dialog = None;
         self.ui.hover = None;
+        self.ui.reset_view_mark();
         self.art = None;
         if self.extensions.lock().unwrap().is_empty() {
             *self.extensions.lock().unwrap() = supported_extensions();
@@ -3508,6 +3584,7 @@ impl App {
         let Some(peek) = &mut self.peek else { return };
         peek.pending = false;
         let anchor = peek.anchor;
+        let standalone = peek.standalone;
         let card = peek.card.as_ref().map(|c| c.path.is_dir());
         let model = peek.model.is_some();
         let font = peek.font.is_some();
@@ -3518,7 +3595,16 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_EXIT);
         }
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let monitor = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
+        // On its own, it opens on the screen the mouse is on, as Explorer was likely there.
+        let monitor = if standalone {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            }
+        } else {
+            unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) }
+        };
         unsafe {
             let _ = GetMonitorInfoW(monitor, &mut mi);
         }
@@ -3606,7 +3692,20 @@ impl App {
         // On top of everything, or, as a window, just on top of Explorer.
         let z = if mode == PeekMode::Window { HWND_NOTOPMOST } else { HWND_TOPMOST };
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if standalone {
+                // A file opened in View gets the main window's own size and place, and stays
+                // where the user puts it after that.
+                if !IsWindowVisible(self.hwnd).as_bool() {
+                    let (r, maximized) = initial_rect(&self.settings);
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
+                    if maximized {
+                        let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                    }
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            } else {
+                let _ = SetWindowPos(self.hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         }
         self.ui.show(true);
         self.arm_idle();
@@ -3635,6 +3734,12 @@ impl App {
         if self.peek.is_none() {
             return;
         }
+        if self.is_standalone() {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         self.leave_video();
         self.leave_doc();
         unsafe {
@@ -3661,13 +3766,109 @@ impl App {
         self.selection_changed();
     }
 
+    pub fn is_standalone(&self) -> bool {
+        self.peek.as_ref().is_some_and(|p| p.standalone)
+    }
+
+    /// What's under a point: the preview is all client, but a window of its own has edges to
+    /// size it by and a top edge to hold.
+    fn peek_hit(&self, lp: LPARAM) -> u32 {
+        if !self.is_standalone() {
+            return HTCLIENT;
+        }
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        if !self.is_maximized() {
+            let b = (6.0 * self.scale()).round() as i32;
+            let (l, t, rt, bt) = (x < r.left + b, y < r.top + b, x >= r.right - b, y >= r.bottom - b);
+            let edge = match (l, t, rt, bt) {
+                (true, true, _, _) => Some(HTTOPLEFT),
+                (_, true, true, _) => Some(HTTOPRIGHT),
+                (true, _, _, true) => Some(HTBOTTOMLEFT),
+                (_, _, true, true) => Some(HTBOTTOMRIGHT),
+                (true, ..) => Some(HTLEFT),
+                (_, true, ..) => Some(HTTOP),
+                (_, _, true, _) => Some(HTRIGHT),
+                (_, _, _, true) => Some(HTBOTTOM),
+                _ => None,
+            };
+            if let Some(e) = edge {
+                return e;
+            }
+        }
+        let mut pt = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        // Windows shows its snap layouts over a maximise button it knows about.
+        if self.ui.hit(pt.x as f32, pt.y as f32) == Some(ui::Hit::Maximize) {
+            return HTMAXBUTTON;
+        }
+        if self.peek_handle(pt.x, pt.y) { HTCAPTION } else { HTCLIENT }
+    }
+
+    /// A key in a window of its own, which has the keyboard to itself: the find and page
+    /// boxes, closing, copying, and scrolling a document.
+    fn standalone_key(&mut self, vk: u16, lp: isize) {
+        use crate::spacebar::{KEY_CAPS, KEY_CTRL, KEY_SHIFT};
+        let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
+        let key = VIRTUAL_KEY(vk);
+        let typing = self.peek.as_ref().is_some_and(|p| p.bar.is_some());
+        if typing || (ctrl && matches!(key, VK_F | VK_G)) {
+            let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
+            let flags = if shift { KEY_SHIFT } else { 0 } | if ctrl { KEY_CTRL } else { 0 } | if caps { KEY_CAPS } else { 0 } | (((lp >> 16) & 0xFF) << 16);
+            return self.bar_key(vk, flags);
+        }
+        let page = self.client_size().1 * 0.85;
+        let line = 48.0 * self.scale();
+        let step = match key {
+            VK_ESCAPE => return self.run(Cmd::Close),
+            // Enter opens it in something else, as the button does.
+            VK_RETURN => return self.run(Cmd::OpenInView),
+            VK_W if ctrl => return self.run(Cmd::Close),
+            VK_C if ctrl => return self.run(Cmd::CopyText),
+            VK_I if !ctrl => return self.run(Cmd::Info),
+            VK_UP => -line,
+            VK_DOWN => line,
+            VK_PRIOR => -page,
+            VK_NEXT => page,
+            VK_SPACE if shift => -page,
+            VK_SPACE => page,
+            VK_HOME => -1e9,
+            VK_END => 1e9,
+            _ => return,
+        };
+        if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()) {
+            doc.scroll_by(step, 0.0);
+            self.ui.show(true);
+            self.arm_idle();
+            self.invalidate();
+        }
+    }
+
     /// Messages only the preview gets.
     fn handle_peek(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_NCCALCSIZE if wp.0 != 0 => Some(LRESULT(0)), // all of it is View's to draw in
-            WM_NCHITTEST => Some(LRESULT(HTCLIENT as isize)),
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                // All of it is View's to draw in. Maximised, Windows hangs the frame past the
+                // screen's edges, so it comes in by as much.
+                if self.is_standalone() && self.is_maximized() {
+                    let t = self.frame_thickness();
+                    let r = unsafe { &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0] };
+                    r.left += t;
+                    r.top += t;
+                    r.right -= t;
+                    r.bottom -= t;
+                }
+                Some(LRESULT(0))
+            }
+            WM_NCHITTEST => Some(LRESULT(self.peek_hit(lp) as isize)),
             // Clicks mustn't take the keyboard from Explorer.
-            WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+            WM_MOUSEACTIVATE if !self.is_standalone() => Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_COPYDATA => {
                 let data = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
                 if data.dwData != crate::spacebar::COPY_SHOW {
@@ -3730,7 +3931,9 @@ impl App {
                     m.reset_view();
                     self.invalidate();
                 } else if !on_ui {
-                    self.run(Cmd::OpenInView);
+                    if !peek.standalone {
+                        self.run(Cmd::OpenInView);
+                    }
                 } else {
                     self.on_button_down(x, y);
                 }
@@ -3763,6 +3966,14 @@ impl App {
                 self.run(Cmd::CopyText);
                 Some(LRESULT(0))
             }
+            WM_KEYDOWN if self.is_standalone() => {
+                self.standalone_key(wp.0 as u16, lp.0);
+                Some(LRESULT(0))
+            }
+            // Alt+F4, Alt+Space and the rest are for Windows to handle.
+            WM_SYSKEYDOWN if self.is_standalone() => None,
+            // A window of its own has View's menu, like the main window.
+            WM_CONTEXTMENU if self.is_standalone() => None,
             WM_CONTEXTMENU | WM_KEYDOWN | WM_SYSKEYDOWN => Some(LRESULT(0)),
             WM_MOUSELEAVE => {
                 self.tracking = false;
@@ -3776,7 +3987,14 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
-                // The preview sizes itself for each screen; Windows' suggested size would undo that.
+                // The preview sizes itself for each screen; Windows' suggested size would undo
+                // that. A window of its own takes it, as it's been moved there.
+                if self.is_standalone() {
+                    let r = unsafe { *(lp.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
                 self.dpi = (wp.0 & 0xFFFF) as u32;
                 self.text.reset();
                 self.relayout();
@@ -3907,6 +4125,8 @@ pub struct Start {
     pub at: Option<f64>,
     /// Started by an update, as its new version.
     pub updated: bool,
+    /// Open `path` the way the preview shows it, in a window of its own: see `Peek::standalone`.
+    pub standalone: bool,
 }
 
 /// The size and place for a new window: where it was last time if that's still on a screen,
@@ -3944,7 +4164,13 @@ pub fn monitor_size(r: &RECT) -> (u32, u32) {
 pub fn create(start: Start) -> Option<HWND> {
     let palette = theme::palette(&start.settings);
     menu::set_dark(palette.dark);
-    let class = Wide::new(if start.peek.is_some() { crate::spacebar::PEEK_CLASS } else { CLASS });
+    let class = Wide::new(if start.standalone {
+        FILE_CLASS
+    } else if start.peek.is_some() {
+        crate::spacebar::PEEK_CLASS
+    } else {
+        CLASS
+    });
     let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
     let background = unsafe { CreateSolidBrush(COLORREF(palette.backdrop.colorref())) };
     let wc = WNDCLASSEXW {
@@ -3963,7 +4189,14 @@ pub fn create(start: Start) -> Option<HWND> {
     let title = Wide::new("View");
     // The preview floats over Explorer and never takes the keyboard from it. The sizing frame
     // is only there so Windows gives it a shadow and rounded corners; it can't be resized.
-    let (ex, style) = if start.peek.is_some() { (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, WS_POPUP | WS_THICKFRAME) } else { (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW) };
+    // A file in a window of its own is drawn the same way, but is an ordinary window.
+    let (ex, style) = if start.standalone {
+        (WS_EX_APPWINDOW, WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+    } else if start.peek.is_some() {
+        (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, WS_POPUP | WS_THICKFRAME)
+    } else {
+        (WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW)
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             ex,
@@ -4029,9 +4262,10 @@ pub fn create(start: Start) -> Option<HWND> {
             places: HashMap::new(),
             bar: None,
             moved: None,
-            mode: PeekMode::Popup,
+            mode: if start.standalone { PeekMode::Window } else { PeekMode::Popup },
             font: None,
             folder: Arc::new(Mutex::new(None)),
+            standalone: start.standalone,
         }),
         art: None,
         art_slot: Arc::new(Mutex::new(None)),
@@ -4078,9 +4312,19 @@ pub fn create(start: Start) -> Option<HWND> {
         unsafe {
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
-            windows::Win32::UI::Accessibility::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+            if !start.standalone {
+                windows::Win32::UI::Accessibility::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+            }
         }
         if let Some(path) = start.path {
+            if start.standalone {
+                // Its name, for the taskbar and Alt+Tab.
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, Wide::new(&format!("{name} - View")).pcwstr());
+                }
+                crate::filetypes::refresh_soon(app.settings.file_icons);
+            }
             app.peek_open(anchor, path);
             let deadline = Instant::now() + Duration::from_millis(220);
             while Instant::now() < deadline && app.peek.as_ref().is_some_and(|p| p.pending) {
@@ -4120,6 +4364,7 @@ pub fn create(start: Start) -> Option<HWND> {
     unsafe {
         SetTimer(Some(hwnd), TIMER_UPDATE, 3000, None);
     }
+    crate::filetypes::refresh_soon(app.settings.file_icons);
     Some(hwnd)
 }
 

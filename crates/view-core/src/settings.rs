@@ -73,6 +73,17 @@ pub enum PeekMode {
     Window,
 }
 
+/// How the icons File Explorer shows for View's files look: a white page, the way Windows'
+/// own file icons are, or a dark one. By default, whichever suits Windows' light or dark mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileIcons {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Placement {
     pub x: i32,
@@ -123,6 +134,7 @@ pub struct Settings {
     pub grid_size: u32,
     /// Look for a new version once a day, and install it when View closes.
     pub check_updates: bool,
+    pub file_icons: FileIcons,
 }
 
 impl Default for Settings {
@@ -153,6 +165,7 @@ impl Default for Settings {
             filmstrip: true,
             grid_size: 170,
             check_updates: true,
+            file_icons: FileIcons::System,
         }
     }
 }

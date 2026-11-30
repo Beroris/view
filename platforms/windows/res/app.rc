@@ -1,5 +1,31 @@
 #include <winver.h>
 1 ICON "app.ico"
+// The icons File Explorer shows for files View opens, drawn by scripts/gen_file_icons.mjs:
+// light pages from 10, dark from 30, in the order of FileIcon in src/filetypes.rs.
+10 ICON "files/light-picture.ico"
+11 ICON "files/light-video.ico"
+12 ICON "files/light-audio.ico"
+13 ICON "files/light-model.ico"
+14 ICON "files/light-pdf.ico"
+15 ICON "files/light-text.ico"
+16 ICON "files/light-code.ico"
+17 ICON "files/light-word.ico"
+18 ICON "files/light-sheet.ico"
+19 ICON "files/light-slides.ico"
+20 ICON "files/light-archive.ico"
+21 ICON "files/light-font.ico"
+30 ICON "files/dark-picture.ico"
+31 ICON "files/dark-video.ico"
+32 ICON "files/dark-audio.ico"
+33 ICON "files/dark-model.ico"
+34 ICON "files/dark-pdf.ico"
+35 ICON "files/dark-text.ico"
+36 ICON "files/dark-code.ico"
+37 ICON "files/dark-word.ico"
+38 ICON "files/dark-sheet.ico"
+39 ICON "files/dark-slides.ico"
+40 ICON "files/dark-archive.ico"
+41 ICON "files/dark-font.ico"
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO

@@ -5,6 +5,7 @@ mod cmd;
 mod doc;
 mod editor;
 mod explorer;
+mod filetypes;
 mod gfx;
 mod media;
 mod menu;
@@ -40,6 +41,15 @@ fn main() {
         quit_all();
         return;
     }
+    // From the installer: tell Windows about the file types View opens, or forget them again.
+    if args.iter().any(|a| a == "--register") {
+        filetypes::register(view_core::settings::Settings::load(&util::settings_file()).file_icons);
+        return;
+    }
+    if args.iter().any(|a| a == "--unregister") {
+        filetypes::unregister();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--decode-bench") {
         std::process::exit(bench::decode(&args[i + 1..]));
     }
@@ -70,6 +80,10 @@ fn main() {
     };
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
+    // A model, a document, text or a font: shown the way the preview shows them, in a window of
+    // its own. The main window is for pictures and what plays.
+    let standalone = peek.is_none() && path.as_deref().is_some_and(app::shows_on_its_own);
+    let peek = if standalone { Some(windows::Win32::Foundation::HWND(std::ptr::null_mut())) } else { peek };
 
     // Start the slow parts at once, side by side: decoding the image and loading the GPU driver.
     let (rect, _) = app::initial_rect(&settings);
@@ -79,7 +93,7 @@ fn main() {
     if let Some(p) = &path {
         let p = std::path::absolute(p).unwrap_or(p.clone());
         let pixels = screen.0 as u64 * screen.1 as u64;
-        if !app::is_media(&p) {
+        if !app::is_media(&p) && !standalone {
             pool.submit(worker::Job { path: p, task: worker::Task::Decode(Quality::Screen), priority: 0, screen, max_pixels: pixels });
         }
     }
@@ -92,7 +106,7 @@ fn main() {
     }
     let at = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|t| t.parse::<f64>().ok());
     let updated = args.iter().any(|a| a == update::UPDATED_ARG);
-    let start = app::Start { path, settings, pool, screen, d3d, fullscreen, peek, at, updated };
+    let start = app::Start { path, settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone };
     if app::create(start).is_none() {
         return;
     }
@@ -108,7 +122,7 @@ fn main() {
 /// Close every View window, the Space preview and its helper, and wait (up to a few seconds)
 /// for them to go.
 fn quit_all() {
-    let classes = [app::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
+    let classes = [app::CLASS, app::FILE_CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
     for _ in 0..50 {
         let found: Vec<_> = classes.iter().filter_map(|c| unsafe { FindWindowW(c.pcwstr(), None) }.ok()).collect();
         if found.is_empty() {

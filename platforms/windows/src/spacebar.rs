@@ -74,6 +74,8 @@ pub fn run() -> i32 {
     }
     let Some(host) = make_window() else { return 1 };
     HOST.store(host.0 as isize, Ordering::Release);
+    // Signing in is a good time to look at which file types have an app of their own now.
+    crate::filetypes::refresh_soon(view_core::settings::Settings::load(&crate::util::settings_file()).file_icons);
 
     // The hook gets a thread of its own, so a slow answer from Explorer on this one can never
     // hold up anyone's typing.
@@ -307,6 +309,15 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_CLOSE => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
+        }
+        // Windows switched between light and dark: file icons that match it switch too. This
+        // helper runs all the time, so the icons follow even while View itself isn't open.
+        WM_SETTINGCHANGE if lp.0 != 0 && unsafe { windows::core::PCWSTR(lp.0 as *const u16).to_string() }.is_ok_and(|s| s == "ImmersiveColorSet") => {
+            let style = view_core::settings::Settings::load(&crate::util::settings_file()).file_icons;
+            if style == view_core::settings::FileIcons::System {
+                let _ = std::thread::Builder::new().name("file icons".into()).spawn(move || crate::filetypes::set_icons(style));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

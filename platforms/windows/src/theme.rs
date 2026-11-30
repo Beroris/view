@@ -137,6 +137,13 @@ impl Rgb {
         crate::gfx::color(self.0, self.1, self.2, a)
     }
 
+    /// Part-way from one colour to another: 0 is `a`, 1 is `b`.
+    pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+    }
+
     /// As a COLORREF, for DWM and GDI.
     pub fn colorref(self) -> u32 {
         self.0 as u32 | (self.1 as u32) << 8 | (self.2 as u32) << 16

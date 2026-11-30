@@ -25,6 +25,8 @@ pub use screens::{GridLayout, grid_layout};
 const FADE: Duration = Duration::from_millis(160);
 /// How long the volume slider takes to slide out.
 const SLIDE: Duration = Duration::from_millis(180);
+/// The mark sliding between Visual and Text.
+const VIEW_SLIDE: Duration = Duration::from_millis(260);
 /// A button's fill coming up under the mouse, and going again.
 const GLOW_IN: Duration = Duration::from_millis(110);
 const GLOW_OUT: Duration = Duration::from_millis(200);
@@ -152,6 +154,10 @@ pub struct State {
     /// since when.
     speed_mark: (f32, f32),
     speed_mark_at: Instant,
+    /// The mark under Visual or Text slides between them: where it left (0 or 1), where it's
+    /// going, and since when. None until it's first drawn, so it starts where it belongs.
+    view_mark: Option<(f32, f32)>,
+    view_mark_at: Instant,
     /// A dialog is up: only its controls answer the mouse.
     modal: bool,
     /// Interface text that can be selected, and what is.
@@ -197,6 +203,8 @@ impl State {
             strip_at: long_ago,
             speed_mark: (0.0, 0.0),
             speed_mark_at: long_ago,
+            view_mark: None,
+            view_mark_at: long_ago,
             volume_track: None,
             volume_out: false,
             volume_from: 0.0,
@@ -253,6 +261,7 @@ impl State {
             || self.volume_at.elapsed() < SLIDE
             || self.speeds_at.elapsed() < SLIDE
             || self.speed_mark_at.elapsed() < SLIDE
+            || self.view_mark_at.elapsed() < VIEW_SLIDE
             || self.strip_at.elapsed() < SLIDE
             || self.glows.borrow().iter().any(Glow::moving)
     }
@@ -305,6 +314,28 @@ impl State {
         let t = 1.0 - (1.0 - t).powi(3);
         let to = if self.speeds_out { 1.0 } else { 0.0 };
         self.speeds_from + (to - self.speeds_from) * t
+    }
+
+    /// Where the mark under Visual and Text is now, from 0 (Visual) to 1 (Text), sliding to
+    /// `to` if that's changed.
+    pub fn mark_view(&mut self, to: f32) -> f32 {
+        let now = match self.view_mark {
+            None => to,
+            Some((from, going)) => {
+                let t = ease_out(self.view_mark_at.elapsed().as_secs_f32() / VIEW_SLIDE.as_secs_f32());
+                from + (going - from) * t
+            }
+        };
+        if self.view_mark.is_none_or(|(_, going)| going != to) {
+            self.view_mark = Some((now, to));
+            self.view_mark_at = if self.view_mark.is_some_and(|(f, _)| f == to) { Instant::now() - VIEW_SLIDE } else { Instant::now() };
+        }
+        now
+    }
+
+    /// A new file: the mark starts where it belongs, with no slide.
+    pub fn reset_view_mark(&mut self) {
+        self.view_mark = None;
     }
 
     /// The row the mark is over right now, part-way between two while it slides.
@@ -509,11 +540,11 @@ pub fn draw(app: &mut App, gpu: &mut Gpu) {
 
     if trimming {
         let mid = scale * TITLE / 2.0;
-        title(app, gpu, aw, mid, 1.0);
+        title(app, gpu, aw, mid, 1.0, None);
         screens::trim_bar(app, gpu, aw, ch);
     } else if alpha > 0.01 {
         let mid = scale * TITLE / 2.0;
-        title(app, gpu, aw, mid, alpha);
+        title(app, gpu, aw, mid, alpha, None);
         screens::filmstrip(app, gpu, aw, ah, alpha);
         toolbar(app, gpu, aw, ah, alpha);
         arrows(app, gpu, aw, ah, alpha);
@@ -552,7 +583,8 @@ fn draw_peek(app: &mut App, gpu: &mut Gpu) {
     let has_model = app.peek.as_ref().is_some_and(|k| k.model.is_some());
     let has_font = app.peek.as_ref().is_some_and(|k| k.font.is_some());
     // Pages, players and models are drawn every frame, so they always go through the scene.
-    let scene = (alpha > 0.01 || has_doc || media || has_model) && gpu.begin_scene();
+    let info = app.is_standalone() && app.settings.info_panel;
+    let scene = (alpha > 0.01 || has_doc || media || has_model || info) && gpu.begin_scene();
     let paper = if has_card || audio || has_model || has_font || (has_doc && !is_pdf) { p.panel } else { p.backdrop };
     gpu.clear(paper.d2d(1.0));
     let mut drew = has_card;
@@ -611,23 +643,30 @@ fn draw_peek(app: &mut App, gpu: &mut Gpu) {
         toast(app, gpu, cw, &msg);
     }
     find_bar(app, gpu, cw, ch);
+    // The information card, as in the main window: it stays up while the rest fades.
+    if info {
+        info_panel(app, gpu, cw, ch);
+    }
     if alpha < 0.01 {
         return;
     }
-    // What the model is: triangles and size, under it.
-    if let Some(info) = app.peek.as_ref().and_then(|k| k.model.as_ref()).and_then(|m| m.info()).map(str::to_string) {
+    // A file in a window of its own has the main window's toolbar along the bottom, with what
+    // there is to do with it: open it in another app, or find it in its folder.
+    let mut floor = ch;
+    let bar_open = app.peek.as_ref().is_some_and(|k| k.bar.is_some());
+    if app.is_standalone() && !bar_open && app.player().is_none() {
+        let items = [Item::Button(Cmd::OpenInView, '\u{E7AC}', false), Item::Button(Cmd::Reveal, '\u{ED25}', false), Item::Gap, Item::Button(Cmd::Info, '\u{E946}', false)];
+        floor = button_bar(app, gpu, &items, cw, ch, alpha) - (6.0 * s).round();
+    }
+    // What the model is: triangles and size, under it, unless the information card says so.
+    if let Some(info) = app.peek.as_ref().filter(|_| !info).and_then(|k| k.model.as_ref()).and_then(|m| m.info()).map(str::to_string) {
         let cx = Ctx { text: &app.text, s };
         let w = (measure(&cx, &info, 12.0, 500) + cx.px(32.0)).round().min(cw - cx.px(24.0));
         let h = cx.px(30.0);
-        let r = rect(((cw - w) / 2.0).round(), ch - h - cx.px(14.0), w, h);
+        let r = rect(((cw - w) / 2.0).round(), floor - h - cx.px(14.0), w, h);
         glass_box(gpu, &p, r, h / 2.0, s, alpha);
         let cx = Ctx { text: &app.text, s };
         label(&cx, gpu, &info, r, 12.0, 500, Align::Center, p.text, alpha);
-    }
-    // A card, a song or a font shows its own name.
-    if !has_card && !audio && !has_font {
-        let mid = (s * 25.0).round();
-        title(app, gpu, cw, mid, alpha);
     }
     if app.player().is_some_and(|pl| pl.error.is_none()) {
         let m = (12.0 * s).round();
@@ -635,52 +674,72 @@ fn draw_peek(app: &mut App, gpu: &mut Gpu) {
         let bar = rect(m, ch - m - height, cw - m * 2.0, height);
         media_bar(app, gpu, bar, alpha, false);
     }
-    // Close, and open for real, in the top corner.
+    // Close, and open for real, in the top corner. A file in a window of its own has the
+    // main window's buttons instead: minimise, maximise and close.
     let cx = Ctx { text: &app.text, s };
     let d = cx.px(30.0);
-    let m = cx.px(10.0);
-    let close = rect(cw - m - d, m, d, d);
-    glass_box(gpu, &p, close, d / 2.0, s, alpha);
-    if app.ui.hover == Some(Hit::CloseWindow) {
-        gpu.fill_circle(close.left + d / 2.0, close.top + d / 2.0, d / 2.0, p.hover.d2d(p.hover_alpha * 1.6 * alpha));
-    }
+    let mut m = cx.px(10.0);
+    let close = if app.is_standalone() {
+        m = ((cx.px(TITLE) - d) / 2.0).round();
+        let left = cw - (cx.px(CAPTION_W).round() * 3.0);
+        caption_buttons(app, gpu, cw, alpha);
+        rect(left, m, 0.0, d)
+    } else {
+        let close = rect(cw - m - d, m, d, d);
+        glass_box(gpu, &p, close, d / 2.0, s, alpha);
+        if app.ui.hover == Some(Hit::CloseWindow) {
+            gpu.fill_circle(close.left + d / 2.0, close.top + d / 2.0, d / 2.0, p.hover.d2d(p.hover_alpha * 1.6 * alpha));
+        }
+        let cx = Ctx { text: &app.text, s };
+        icon(&cx, gpu, '\u{E8BB}', close, 9.0, p.text, alpha, false);
+        app.ui.targets.push((close, Hit::CloseWindow));
+        close
+    };
     let cx = Ctx { text: &app.text, s };
-    icon(&cx, gpu, '\u{E8BB}', close, 9.0, p.text, alpha, false);
-    app.ui.targets.push((close, Hit::CloseWindow));
 
-    let text = if has_card || has_doc || has_model || has_font { "Open" } else { "Open in View" };
-    let w = (measure(&cx, text, 12.5, 600) + cx.px(28.0)).round();
-    let open = rect(close.left - cx.px(8.0) - w, m, w, d);
-    let hit = Hit::Button(Cmd::OpenInView);
-    let a = if app.ui.pressed == Some(hit) { 0.8 } else if app.ui.hover == Some(hit) { 0.92 } else { 1.0 };
-    gpu.fill_round(open, d / 2.0, p.accent.d2d(a * alpha));
-    label(&cx, gpu, text, open, 12.5, 600, Align::Center, p.accent.ink(), alpha);
-    app.ui.targets.push((open, hit));
+    // Open for real. A file in a window of its own is already open: its toolbar has the rest.
+    let mut left_edge = close.left;
+    if !app.is_standalone() {
+        let text = if has_card || has_doc || has_model || has_font { "Open" } else { "Open in View" };
+        let w = (measure(&cx, text, 12.5, 600) + cx.px(28.0)).round();
+        let open = rect(close.left - cx.px(8.0) - w, m, w, d);
+        let hit = Hit::Button(Cmd::OpenInView);
+        let a = if app.ui.pressed == Some(hit) { 0.8 } else if app.ui.hover == Some(hit) { 0.92 } else { 1.0 };
+        gpu.fill_round(open, d / 2.0, p.accent.d2d(a * alpha));
+        label(&cx, gpu, text, open, 12.5, 600, Align::Center, p.accent.ink(), alpha);
+        app.ui.targets.push((open, hit));
+        left_edge = open.left;
+    }
 
     // A file with two views: laid out to read, or the text it's written in. Two halves of one
-    // pill, the one showing filled in.
-    let mut left_edge = open.left;
+    // pill, snug round their words, with a mark under the one showing that slides across when
+    // the other is picked, easing to a stop.
     if let Some(as_text) = app.peek.as_ref().and_then(|k| k.doc.as_ref()).and_then(|d| d.shows_text()) {
         let halves = [("Visual", false), ("Text", true)];
-        let widths: Vec<f32> = halves.iter().map(|(t, _)| (measure(&cx, t, 12.5, 600) + cx.px(24.0)).round()).collect();
-        let w: f32 = widths.iter().sum();
-        let pill = rect(open.left - cx.px(8.0) - w, m, w, d);
+        let widths: Vec<f32> = halves.iter().map(|(t, _)| (measure(&cx, t, 12.5, 600) + cx.px(18.0)).round()).collect();
+        let inset = cx.px(3.0);
+        let w: f32 = widths.iter().sum::<f32>() + inset * 2.0;
+        let pill = rect(left_edge - cx.px(8.0) - w, m, w, d);
         glass_box(gpu, &p, pill, d / 2.0, s, alpha);
         let cx = Ctx { text: &app.text, s };
-        let mut x = pill.left;
-        for ((text, is_text), hw) in halves.iter().zip(&widths) {
-            let half = rect(x, m, *hw, d);
+        let lefts = [pill.left + inset, pill.left + inset + widths[0]];
+        let at = app.ui.mark_view(if as_text { 1.0 } else { 0.0 });
+        let lerp = |a: f32, b: f32| a + (b - a) * at;
+        let mark = rect(lerp(lefts[0], lefts[1]), m + inset, lerp(widths[0], widths[1]), d - inset * 2.0);
+        gpu.fill_round(mark, (d - inset * 2.0) / 2.0, p.text.d2d(0.16 * alpha));
+        for (i, ((text, is_text), hw)) in halves.iter().zip(&widths).enumerate() {
+            let half = rect(lefts[i], m, *hw, d);
             let hit = Hit::Button(Cmd::ShowText(*is_text));
-            let inset = cx.px(3.0);
-            let inner = rect(half.left + inset, half.top + inset, hw - inset * 2.0, d - inset * 2.0);
-            if *is_text == as_text {
-                gpu.fill_round(inner, (d - inset * 2.0) / 2.0, p.text.d2d(0.16 * alpha));
-            } else if app.ui.hover == Some(hit) || app.ui.pressed == Some(hit) {
-                gpu.fill_round(inner, (d - inset * 2.0) / 2.0, p.hover.d2d(p.hover_alpha * 1.4 * alpha));
-            }
-            label(&cx, gpu, text, half, 12.5, 600, Align::Center, if *is_text == as_text { p.text } else { p.dim }, alpha);
+            // No fill on hover, which would sit beside the mark like a second one: the words
+            // of the other half just come up most of the way, easing in and out.
+            let other = *is_text != as_text;
+            let want = if !other { 0.0 } else if app.ui.pressed == Some(hit) { 0.5 } else if app.ui.hover == Some(hit) { 0.8 } else { 0.0 };
+            let (lift, _) = app.ui.glow(hit, want, 0.0);
+            // The words brighten as the mark arrives under them.
+            let near = 1.0 - (at - i as f32).abs().min(1.0);
+            let ink = Rgb::mix(p.dim, p.text, near.max(lift));
+            label(&cx, gpu, text, half, 12.5, 600, Align::Center, ink, alpha);
             app.ui.targets.push((half, hit));
-            x += hw;
         }
         left_edge = pill.left;
     }
@@ -699,6 +758,13 @@ fn draw_peek(app: &mut App, gpu: &mut Gpu) {
         }
         label(&cx, gpu, text, copy, 12.5, 600, Align::Center, p.text, alpha);
         app.ui.targets.push((copy, hit));
+        left_edge = copy.left;
+    }
+    // A card, a song or a font shows its own name. Drawn last, to keep clear of the buttons.
+    if !has_card && !audio && !has_font {
+        // In line with the window buttons, in a window of its own.
+        let mid = (s * if app.is_standalone() { TITLE / 2.0 } else { 25.0 }).round();
+        title(app, gpu, cw, mid, alpha, Some(left_edge - cx.px(8.0)));
     }
 }
 
@@ -1155,7 +1221,8 @@ fn shades(gpu: &Gpu, p: &Palette, w: f32, h: f32, s: f32, alpha: f32, top: bool,
 
 /// The file's name over the top of the picture, on a glass pill over a soft shade, so it reads
 /// on any photo. `mid` is the pill's centre line, to line up with the buttons beside it.
-fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32) {
+/// The name along the top, centred, and kept left of `limit` if there are buttons up to there.
+fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32, limit: Option<f32>) {
     let s = app.scale();
     let cx = Ctx { text: &app.text, s };
     let p = app.palette;
@@ -1178,13 +1245,21 @@ fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32) {
     };
     let entry = &name;
     let gap = cx.px(10.0);
-    let room = (aw - cx.px(CAPTION_W * 3.0 + 24.0) * 2.0).max(cx.px(120.0));
+    let pad = cx.px(14.0);
+    let edge = cx.px(12.0);
+    let room = match limit {
+        Some(hi) => (hi - edge - pad * 2.0).max(cx.px(60.0)),
+        None => (aw - cx.px(CAPTION_W * 3.0 + 24.0) * 2.0).max(cx.px(120.0)),
+    };
     let cw = if counter.is_empty() { 0.0 } else { measure(&cx, &counter, 12.0, 500) + gap };
-    let nw = measure(&cx, entry, 13.0, 600).min(room - cw);
-    let x = ((aw - nw - cw) / 2.0).round();
+    let nw = measure(&cx, entry, 13.0, 600).min(room - cw).max(0.0);
+    let mut x = ((aw - nw - cw) / 2.0).round();
+    // Centred if it fits; otherwise as far right as the buttons let it go.
+    if let Some(hi) = limit {
+        x = x.min(hi - pad - nw - cw).max(edge + pad).round();
+    }
     let ph = cx.px(PILL);
     let top = (mid - ph / 2.0).round();
-    let pad = cx.px(14.0);
     let pill = rect(x - pad, top, nw + cw + pad * 2.0, ph);
     glass_box(gpu, &p, pill, ph / 2.0, s, alpha);
     // In the main window it shows or hides the information card. It lights up under the mouse,
@@ -1206,10 +1281,10 @@ fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32) {
     }
 }
 
-/// Minimise, maximise and close, drawn by View since there's no title bar. In full screen:
-/// back to a window, and close. They sit in a glass capsule so they read on any photo, but each
-/// button's click area runs up to the top edge (and the close button's to the right edge), so
-/// flinging the mouse into the corner still hits it.
+/// Minimise, maximise and close, drawn by View since there's no title bar, the way Windows 11
+/// draws its own: 46 × 32 in the very corner, plain until the mouse is over one, then a faint
+/// fill, or red for close. As the photo runs up under them, they sit on a strip of glass, so
+/// they read on anything. In full screen: back to a window, and close.
 fn caption_buttons(app: &mut App, gpu: &mut Gpu, cw: f32, alpha: f32) {
     let s = app.scale();
     let cx = Ctx { text: &app.text, s };
@@ -1220,43 +1295,38 @@ fn caption_buttons(app: &mut App, gpu: &mut Gpu, cw: f32, alpha: f32) {
         let max = if app.is_maximized() { '\u{E923}' } else { '\u{E922}' };
         vec![(Hit::CloseWindow, '\u{E8BB}'), (Hit::Maximize, max), (Hit::Minimize, '\u{E921}')]
     };
-    let th = cx.px(TITLE);
-    let (w, h, pad) = (cx.px(40.0), cx.px(PILL), cx.px(3.0));
-    let inset = ((th - h) / 2.0).round();
+    let (w, h) = (cx.px(CAPTION_W).round(), cx.px(32.0).round());
     let n = buttons.len() as f32;
-    let capsule = rect(cw - inset - pad * 2.0 - w * n, inset, w * n + pad * 2.0, h);
+    let left = cw - w * n;
     if alpha > 0.01 {
-        glass_box(gpu, &p, capsule, h / 2.0, s, alpha);
+        // Only its lower left corner is rounded: the window's edges cut off the rest.
+        let k = cx.px(8.0);
+        let strip = rect(left, -k, w * n + k, h + k);
+        gpu.glass(strip, k, BLUR * s, alpha);
+        gpu.fill_round(strip, k, p.panel.d2d(p.glass * alpha));
     }
-    let mut x = capsule.right - pad - w;
     for (i, (hit, glyph)) in buttons.into_iter().enumerate() {
-        let r = rect(x, inset, w, h);
+        let r = rect(cw - w * (i as f32 + 1.0), 0.0, w, h);
         let hovered = app.ui.hover == Some(hit);
         let pressed = app.ui.pressed == Some(hit);
         let mut ink = p.text;
         let mut a = alpha;
         let fill = if hit == Hit::CloseWindow && (hovered || pressed) {
             ink = Rgb(255, 255, 255);
-            Some(Rgb(196, 43, 28).d2d(if pressed { 0.8 } else { 1.0 }))
+            Some(Rgb(196, 43, 28).d2d(if pressed { 0.9 } else { 1.0 }))
         } else if hovered || pressed {
-            Some(p.hover.d2d(p.hover_alpha * if pressed { 1.8 } else { 1.2 }))
+            Some(p.hover.d2d(p.hover_alpha * if pressed { 0.9 } else { 1.4 }))
         } else {
             None
         };
         if let Some(c) = fill {
             a = 1.0;
-            let k = cx.px(3.0);
-            let hr = rect(r.left + k * 0.5, r.top + k, w - k, h - k * 2.0);
-            gpu.fill_round(hr, (h - k * 2.0) / 2.0, c);
+            gpu.fill_round(r, 0.0, c);
         }
         if a > 0.01 {
-            icon(&cx, gpu, glyph, r, 10.0, ink, a, false);
+            icon(&cx, gpu, glyph, r, 10.0, ink, if pressed && hit != Hit::CloseWindow { a * 0.75 } else { a }, false);
         }
-        // The click area: up to the top edge, and for the close button to the right edge too.
-        let right = if i == 0 { cw } else { r.right };
-        let left = if i as f32 == n - 1.0 { capsule.left } else { r.left };
-        app.ui.targets.push((rect(left, 0.0, right - left, th.max(r.bottom)), hit));
-        x -= w;
+        app.ui.targets.push((r, hit));
     }
 }
 
@@ -1549,7 +1619,6 @@ fn fit_rect(w: u32, h: u32, view: View) -> (f32, f32, f32, f32) {
 
 fn toolbar(app: &mut App, gpu: &mut Gpu, aw: f32, ah: f32, alpha: f32) {
     let s = app.scale();
-    let p = app.palette;
     if app.player().is_some_and(|pl| pl.error.is_none()) {
         let width = (aw - 40.0 * s).min(820.0 * s).max(300.0 * s).round();
         let height = (48.0 * s).round();
@@ -1582,7 +1651,13 @@ fn toolbar(app: &mut App, gpu: &mut Gpu, aw: f32, ah: f32, alpha: f32) {
     } else {
         return; // the empty window has its own button
     }
+    button_bar(app, gpu, &items, aw, ah, alpha);
+}
 
+/// A row of round buttons on glass, centred along the bottom. Returns its top edge.
+fn button_bar(app: &mut App, gpu: &mut Gpu, items: &[Item], aw: f32, ah: f32, alpha: f32) -> f32 {
+    let s = app.scale();
+    let p = app.palette;
     let cx = Ctx { text: &app.text, s };
     let zoom = format!("{}%", (app.vp.view.scale * 100.0).round());
     let button = cx.px(36.0);
@@ -1627,6 +1702,7 @@ fn toolbar(app: &mut App, gpu: &mut Gpu, aw: f32, ah: f32, alpha: f32) {
         }
         x += w;
     }
+    y0
 }
 
 fn hover_fill(gpu: &Gpu, ui: &State, p: &Palette, r: D2D_RECT_F, hit: Hit, radius: f32, alpha: f32, active: bool) {
@@ -1825,7 +1901,56 @@ fn rows(app: &App) -> Vec<Row> {
             }
         }
     }
+    // What the preview knows about a model, a document or a font.
+    if let Some(peek) = &app.peek {
+        if let Some(info) = peek.model.as_ref().and_then(|m| m.info()) {
+            out.push(Row::Section("3D model"));
+            // "54,076 triangles · 55.8 × 71.7 × 18.2 mm"
+            let mut parts = info.split('·').map(str::trim);
+            if let Some(t) = parts.next() {
+                out.push(Row::Fact("Triangles".into(), t.trim_end_matches("triangles").trim().to_string()));
+            }
+            if let Some(size) = parts.next() {
+                out.push(Row::Fact("Size".into(), size.to_string()));
+            }
+        }
+        if let Some(doc) = peek.doc.as_ref().filter(|d| d.failed().is_none()) {
+            if let Some(n) = doc.page_count() {
+                out.push(Row::Section("Document"));
+                out.push(Row::Fact("Pages".into(), n.to_string()));
+            }
+        }
+        if let Some(Ok(font)) = &peek.font {
+            out.push(Row::Section("Font"));
+            out.push(Row::Fact("Family".into(), font.family.clone()));
+            if !font.face.is_empty() {
+                out.push(Row::Fact("Style".into(), font.face.clone()));
+            }
+            if font.faces > 1 {
+                out.push(Row::Fact("Faces".into(), font.faces.to_string()));
+            }
+            if let Some(v) = &font.version {
+                out.push(Row::Fact("Version".into(), v.clone()));
+            }
+            if let Some(d) = &font.designer {
+                out.push(Row::Fact("Designer".into(), d.clone()));
+            }
+        }
+    }
     out.push(Row::Section("File"));
+    // What Windows calls it, as in Explorer's Type column. Asked once per file, not per frame.
+    thread_local! {
+        static TYPE_NAME: std::cell::RefCell<Option<(std::path::PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+    }
+    let kind = TYPE_NAME.with_borrow_mut(|cached| {
+        if cached.as_ref().is_none_or(|(p, _)| *p != entry.path) {
+            *cached = Some((entry.path.clone(), crate::shell::type_name(&entry.path)));
+        }
+        cached.as_ref().map(|(_, k)| k.clone()).unwrap_or_default()
+    });
+    if !kind.is_empty() {
+        out.push(Row::Fact("Type".into(), kind));
+    }
     let size = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(entry.size);
     out.push(Row::Fact("Size".into(), format!("{}  ({} bytes)", view_core::human_bytes(size), group(size))));
     if let Some(t) = entry.modified {

@@ -270,7 +270,9 @@ pub fn open_dialog(hwnd: HWND, folder: Option<&Path>, extensions: &[String]) -> 
 /// Open a file or folder with its default app, or show Windows' "Open with" for it.
 pub fn open_with(hwnd: HWND, path: &Path) {
     let p = Wide::path(path);
-    let info = OPENASINFO { pcszFile: p.pcwstr(), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION | OAIF_HIDE_REGISTRATION };
+    // ALLOW_REGISTRATION with REGISTER_EXT is what gives the dialog its "Always" button, and
+    // makes that choice stick.
+    let info = OPENASINFO { pcszFile: p.pcwstr(), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT };
     unsafe {
         let _ = SHOpenWithDialog(Some(hwnd), &info);
     }

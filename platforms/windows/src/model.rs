@@ -1,6 +1,7 @@
-//! 3D models in the Space preview: STL, 3MF and OBJ. The file is read and turned into triangles
-//! on a thread of its own; Direct3D draws them, lit, into a texture of the window's size, and
-//! Direct2D puts that on screen like a picture. Drag to turn the model, the wheel zooms.
+//! 3D models in the Space preview: STL, 3MF, OBJ, glTF, FBX and the rest [`mesh`] reads. The
+//! file is read and turned into triangles on a thread of its own; Direct3D draws them, lit, into
+//! a texture of the window's size, and Direct2D puts that on screen like a picture. Drag to
+//! turn the model, the wheel zooms.
 //!
 //! It's drawn again only when the view changes, so a still model costs nothing.
 
@@ -172,10 +173,8 @@ fn read(path: &Path) -> Result<Loaded, String> {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > 1 << 30) {
         return Err("This model is too big to preview.".into());
     }
-    let data = std::fs::read(path).map_err(|e| format!("View couldn't read this file: {e}"))?;
-    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    let mesh = mesh::read(&ext, &data)?;
-    drop(data);
+    // With any files beside it that it names, such as a glTF's buffers.
+    let mesh = mesh::read_path(path)?;
     Ok(vertices(&mesh))
 }
 

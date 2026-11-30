@@ -139,7 +139,7 @@ pub(super) fn draw_grid(app: &mut App, gpu: &mut Gpu) {
     }
 
     let mid = s * TITLE / 2.0;
-    title(app, gpu, cw, mid, 1.0);
+    title(app, gpu, cw, mid, 1.0, None);
     let items = [Item::Button(Cmd::Grid, '\u{E80A}', false), Item::Gap, Item::Button(Cmd::ZoomOut, '\u{E71F}', false), Item::Button(Cmd::ZoomIn, '\u{E8A3}', false), Item::Gap, Item::Button(Cmd::Menu, '\u{E712}', false)];
     button_bar(app, gpu, cw, ch, &items, 1.0, |cmd| cmd == Cmd::Grid);
     caption_buttons(app, gpu, cw, 1.0);
@@ -397,7 +397,7 @@ pub(super) fn draw_editor(app: &mut App, gpu: &mut Gpu) {
     app.ui.targets.push((main, hit));
 
     let mid = s * TITLE / 2.0;
-    title(app, gpu, panel.left, mid, 1.0);
+    title(app, gpu, panel.left, mid, 1.0, None);
     caption_buttons(app, gpu, cw, 1.0);
     if let Some((msg, _)) = &app.toast {
         let msg = msg.clone();

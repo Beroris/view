@@ -14,7 +14,8 @@
 //! - [`resume`]: where videos were left off.
 //! - [`kind`]: whether a file is a picture, a video, a song, a PDF or text.
 //! - [`textfile`] and [`markdown`]: text files read for the preview, coloured and laid out.
-//! - [`mesh`]: 3D models (STL, 3MF and OBJ) read into triangles for the preview.
+//! - [`mesh`]: 3D models (STL, 3MF, OBJ, glTF, FBX, PLY, OFF, 3DS, COLLADA, AMF, VRML and X3D)
+//!   read into triangles for the preview.
 //! - [`pdftext`]: where the characters are on a PDF's pages, for selecting and copying them.
 //! - [`find`]: looking for words in a document.
 //! - [`field`]: a one-line text box's text, caret and selection.
@@ -50,6 +51,7 @@ mod xml;
 pub mod zip;
 pub mod office;
 pub mod slides;
+pub mod step;
 pub mod edit;
 
 /// Format a byte count the way Explorer does: "1.4 MB", "820 KB", "12 bytes".
