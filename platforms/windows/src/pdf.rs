@@ -105,7 +105,11 @@ pub fn open(path: PathBuf, hwnd: HWND, message: u32) -> Pdf {
         loop {
             let idle = renders.is_empty() && texts.is_empty();
             let mut take = |a: Ask| match a {
-                Ask::Render(i, w) if !renders.contains(&(i, w)) => renders.push_back((i, w)),
+                // A page asked for again at a new size (zooming) is only wanted at that one.
+                Ask::Render(i, w) => match renders.iter_mut().find(|r| r.0 == i) {
+                    Some(r) => r.1 = w,
+                    None => renders.push_back((i, w)),
+                },
                 Ask::Text(i) if !texts.contains(&i) => texts.push_back(i),
                 _ => {}
             };

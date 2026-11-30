@@ -213,6 +213,8 @@ pub struct App {
     scan: Arc<Mutex<Option<Scan>>>,
     scanned_at: Option<Instant>,
     pub extensions: Arc<Mutex<Vec<String>>>,
+    /// How far apart the fingers were at the last step of a pinch on a touch screen.
+    pinch: f32,
     pub shown: Option<Shown>,
     pub vp: Viewport,
     /// The user's turns and flips of the current image, on top of its EXIF orientation.
@@ -1545,6 +1547,10 @@ impl App {
         if (self.editor.is_some() || self.trim.is_some()) && !cmd.while_editing() {
             return;
         }
+        // A PDF zooms its pages, not a picture.
+        if matches!(cmd, Cmd::ZoomIn | Cmd::ZoomOut | Cmd::Fit | Cmd::FitOrActual) && self.pdf_zoom(cmd) {
+            return;
+        }
         let has_image = self.shown.as_ref().is_some_and(|s| s.picture.is_some());
         let path = self.folder.current().map(|e| e.path.clone());
         match cmd {
@@ -2815,6 +2821,15 @@ impl App {
             self.invalidate();
             return;
         }
+        // Ctrl and the wheel zoom a PDF about the mouse; so does pinching on a touchpad, which
+        // Windows sends as just that.
+        if ctrl {
+            if let Some(doc) = self.pdf() {
+                doc.zoom_by(1.2f32.powf(delta as f32 / 120.0), Some((x as f32, y as f32)), false);
+                self.pdf_zoomed();
+                return;
+            }
+        }
         if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()) {
             let step = -(delta as f32) / 120.0 * 64.0 * s;
             // Shift turns the wheel sideways. So does a table that's all on screen top to
@@ -2846,6 +2861,42 @@ impl App {
         // A whole notch from a wheel glides; a touchpad's small steps follow the fingers.
         let animate = delta.abs() >= 120;
         self.zoom_about(factor, x as f64, y as f64, animate);
+    }
+
+    /// A pinch on a touch screen zooms a PDF, a model or a picture about the fingers. Other
+    /// gestures go on to Windows.
+    fn on_gesture(&mut self, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        use windows::Win32::UI::Input::Touch::{CloseGestureInfoHandle, GESTUREINFO, GetGestureInfo, HGESTUREINFO};
+        const GID_ZOOM: u32 = 3;
+        const GF_BEGIN: u32 = 1;
+        let handle = HGESTUREINFO(lp.0 as *mut _);
+        let mut gi = GESTUREINFO { cbSize: size_of::<GESTUREINFO>() as u32, ..Default::default() };
+        if unsafe { GetGestureInfo(handle, &mut gi) }.is_err() || gi.dwID != GID_ZOOM {
+            return None;
+        }
+        let distance = gi.ullArguments as f32;
+        let last = std::mem::replace(&mut self.pinch, distance);
+        unsafe {
+            let _ = CloseGestureInfoHandle(handle);
+        }
+        if gi.dwFlags & GF_BEGIN != 0 || last <= 0.0 || distance <= 0.0 || self.dialog.is_some() || self.editor.is_some() {
+            return Some(LRESULT(0));
+        }
+        let factor = distance / last;
+        let mut pt = POINT { x: gi.ptsLocation.x as i32, y: gi.ptsLocation.y as i32 };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        if let Some(doc) = self.pdf() {
+            doc.zoom_by(factor, Some((pt.x as f32, pt.y as f32)), false);
+            self.pdf_zoomed();
+        } else if let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()) {
+            m.zoom_by(factor);
+            self.invalidate();
+        } else if self.peek.is_none() && self.shown.as_ref().is_some_and(|s| s.picture.is_some()) {
+            self.zoom_about(factor as f64, pt.x as f64, pt.y as f64, false);
+        }
+        Some(LRESULT(0))
     }
 
     fn on_key(&mut self, vk: u16, alt: bool) -> bool {
@@ -3190,6 +3241,8 @@ impl App {
                 self.on_wheel(delta, pt.x, pt.y, ctrl);
                 Some(LRESULT(0))
             }
+            // Pinching on a touch screen.
+            WM_GESTURE => self.on_gesture(wp, lp),
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
                 unsafe {
                     if self.cursor_hidden {
@@ -3812,11 +3865,48 @@ impl App {
 
     /// A key in a window of its own, which has the keyboard to itself: the find and page
     /// boxes, closing, copying, and scrolling a document.
+    /// The PDF on show, if there is one.
+    fn pdf(&mut self) -> Option<&mut crate::doc::Doc> {
+        self.peek.as_mut().and_then(|p| p.doc.as_mut()).filter(|d| d.is_pdf())
+    }
+
+    /// Zoom a PDF's pages with a zoom command. False if there's no PDF.
+    fn pdf_zoom(&mut self, cmd: Cmd) -> bool {
+        let Some(doc) = self.pdf() else { return false };
+        match cmd {
+            Cmd::ZoomIn => doc.zoom_by(1.25, None, false),
+            Cmd::ZoomOut => doc.zoom_by(0.8, None, false),
+            Cmd::Fit => doc.zoom_by(1.0, None, true),
+            // The zoom's number: between fitting the window and real size.
+            _ if doc.zoomed() => doc.zoom_by(1.0, None, true),
+            _ => {
+                let now = doc.pdf_zoom().unwrap_or(1.0).max(0.01);
+                doc.zoom_by(1.0 / now, None, false);
+            }
+        }
+        self.pdf_zoomed();
+        true
+    }
+
+    /// After a PDF's zoom changed: say how big it is, where there's no toolbar to show it.
+    fn pdf_zoomed(&mut self) {
+        let pct = self.pdf().and_then(|d| d.pdf_zoom()).map(|z| (z * 100.0).round());
+        if let (Some(pct), false) = (pct, self.is_standalone()) {
+            self.say(&format!("{pct}%"));
+        }
+        self.ui.show(true);
+        self.arm_idle();
+        self.invalidate();
+    }
+
     fn standalone_key(&mut self, vk: u16, lp: isize) {
         use crate::spacebar::{KEY_CAPS, KEY_CTRL, KEY_SHIFT};
         let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
         let key = VIRTUAL_KEY(vk);
+        if self.dialog.is_some() {
+            return self.dialog_key(key, shift);
+        }
         let typing = self.peek.as_ref().is_some_and(|p| p.bar.is_some());
         if typing || (ctrl && matches!(key, VK_F | VK_G)) {
             let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
@@ -3832,6 +3922,28 @@ impl App {
             VK_W if ctrl => return self.run(Cmd::Close),
             VK_C if ctrl => return self.run(Cmd::CopyText),
             VK_I if !ctrl => return self.run(Cmd::Info),
+            VK_F1 => return self.run(Cmd::About),
+            VK_OEM_PLUS | VK_ADD => return self.run(Cmd::ZoomIn),
+            VK_OEM_MINUS | VK_SUBTRACT => return self.run(Cmd::ZoomOut),
+            VK_0 | VK_NUMPAD0 if ctrl => return self.run(Cmd::Fit),
+            VK_1 | VK_NUMPAD1 if ctrl => {
+                // Real size, from wherever it is.
+                if let Some(doc) = self.pdf() {
+                    let now = doc.pdf_zoom().unwrap_or(1.0).max(0.01);
+                    doc.zoom_by(1.0 / now, None, false);
+                    self.pdf_zoomed();
+                }
+                return;
+            }
+            VK_LEFT | VK_RIGHT => {
+                if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()).filter(|d| d.can_scroll_sideways()) {
+                    doc.scroll_by(0.0, if key == VK_LEFT { -line } else { line });
+                    self.ui.show(true);
+                    self.arm_idle();
+                    self.invalidate();
+                }
+                return;
+            }
             VK_UP => -line,
             VK_DOWN => line,
             VK_PRIOR => -page,
@@ -4235,6 +4347,7 @@ pub fn create(start: Start) -> Option<HWND> {
         scan: Arc::new(Mutex::new(None)),
         scanned_at: None,
         extensions: Arc::new(Mutex::new(Vec::new())),
+        pinch: 0.0,
         shown: None,
         vp: Viewport::new(1, 1, 1.0, 1.0, settings.upscale_small),
         user: Orient::IDENTITY,
