@@ -191,6 +191,27 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
             item("Save rotation", "Ctrl+S", Cmd::SaveRotation, app.user != view_core::orient::Orient::IDENTITY),
         ]));
     }
+    if let Some(m) = app.peek.as_ref().and_then(|p| p.model.as_ref()).filter(|m| m.ready()) {
+        use crate::model::{Preset, Shading};
+        let view = |p: Preset, key| item(p.name(), key, Cmd::ModelView(Some(p)), true);
+        entries.push(sub("View", vec![
+            view(Preset::Home, "Home"),
+            Entry::Separator,
+            view(Preset::Front, "1"),
+            view(Preset::Back, "Ctrl+1"),
+            view(Preset::Right, "3"),
+            view(Preset::Left, "Ctrl+3"),
+            view(Preset::Top, "7"),
+            view(Preset::Bottom, "Ctrl+7"),
+        ]));
+        entries.push(sub("Shading", [Shading::Solid, Shading::Edges, Shading::Wire].iter().map(|&sh| radio(sh.name(), Cmd::ModelShading(Some(sh)), m.shading == sh)).collect()));
+        entries.push(check("Orthographic", "P", Cmd::ModelOrtho, m.ortho));
+        entries.push(check("Turntable", "Space", Cmd::ModelSpin, m.spinning()));
+        entries.push(check("Measure", "M", Cmd::ModelMeasure, m.measuring));
+        if m.measurement().is_some() {
+            entries.push(item("Copy measurement", "Ctrl+C", Cmd::CopyText, true));
+        }
+    }
     if video {
         entries.push(item("Trim…", "E", Cmd::Edit, true));
     } else if editable {
