@@ -565,6 +565,17 @@ pub fn draw(app: &mut App, gpu: &mut Gpu) {
 /// The preview: the picture filling the window (which is sized to it), or a card for files
 /// that aren't pictures. The name and buttons come up while the mouse is over it.
 fn draw_peek(app: &mut App, gpu: &mut Gpu) {
+    draw_peek_body(app, gpu);
+    // A dialog (About, Delete) goes over everything, faded controls or not: it takes the keys
+    // and clicks while it's up, so it must always be seen.
+    app.ui.modal = app.dialog.is_some();
+    if app.dialog.is_some() {
+        let (cw, ch) = app.client_size();
+        dialog(app, gpu, cw, ch);
+    }
+}
+
+fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     let p = app.palette;
     let (cw, ch) = app.client_size();
     let s = app.scale();
@@ -655,7 +666,12 @@ fn draw_peek(app: &mut App, gpu: &mut Gpu) {
     let mut floor = ch;
     let bar_open = app.peek.as_ref().is_some_and(|k| k.bar.is_some());
     if app.is_standalone() && !bar_open && app.player().is_none() {
-        let items = [Item::Button(Cmd::OpenInView, '\u{E7AC}', false), Item::Button(Cmd::Reveal, '\u{ED25}', false), Item::Gap, Item::Button(Cmd::Info, '\u{E946}', false)];
+        let mut items = Vec::new();
+        // A PDF zooms, as a photo does: out, how big, in.
+        if is_pdf {
+            items.extend([Item::Button(Cmd::ZoomOut, '\u{E71F}', false), Item::Zoom, Item::Button(Cmd::ZoomIn, '\u{E8A3}', false), Item::Gap]);
+        }
+        items.extend([Item::Button(Cmd::OpenInView, '\u{E7AC}', false), Item::Button(Cmd::Reveal, '\u{ED25}', false), Item::Gap, Item::Button(Cmd::Info, '\u{E946}', false)]);
         floor = button_bar(app, gpu, &items, cw, ch, alpha) - (6.0 * s).round();
     }
     // What the model is: triangles and size, under it, unless the information card says so.
@@ -1659,7 +1675,8 @@ fn button_bar(app: &mut App, gpu: &mut Gpu, items: &[Item], aw: f32, ah: f32, al
     let s = app.scale();
     let p = app.palette;
     let cx = Ctx { text: &app.text, s };
-    let zoom = format!("{}%", (app.vp.view.scale * 100.0).round());
+    let pdf = app.peek.as_ref().and_then(|k| k.doc.as_ref()).and_then(|d| d.pdf_zoom());
+    let zoom = format!("{}%", (pdf.map_or(app.vp.view.scale, f64::from) * 100.0).round());
     let button = cx.px(36.0);
     let pad = cx.px(6.0);
     let widths: Vec<f32> = items

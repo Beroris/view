@@ -125,6 +125,11 @@ pub struct Doc {
     other: Option<Source>,
     /// The text is showing, not the laid-out view.
     as_text: bool,
+    /// A PDF's zoom: 1 has its pages as wide as the window.
+    zoom: f32,
+    /// Where zooming was about, to keep it in place once laid out again: the page, how far
+    /// across and down it as shares, and the point in the view it was under.
+    anchor: Option<(usize, f32, f32, f32, f32)>,
 }
 
 /// The most matches kept, and the most of a PDF's characters held in memory for finding.
@@ -183,7 +188,7 @@ impl Doc {
             }
             _ => State::Failed("View can't show this file.".into()),
         };
-        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false }
+        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false, zoom: 1.0, anchor: None }
     }
 
     /// For a file with two views, whether its text is the one showing. `None` for a file
@@ -634,6 +639,45 @@ impl Doc {
         }
     }
 
+    /// How big a PDF's pages are shown, against their real size: 1 is 100%.
+    pub fn pdf_zoom(&self) -> Option<f32> {
+        let (State::Pdf { pages, .. }, Some(laid)) = (&self.state, &self.laid) else { return None };
+        let (&(dw, _), r) = (pages.first()?, laid.pages.first()?);
+        // Laid out at the zoom of a moment ago, perhaps: as it will be at this one.
+        Some((r.right - r.left) * self.zoom / laid.zoom / (dw * laid.scale).max(1.0))
+    }
+
+    /// Zoom a PDF by `factor`, keeping the point `at` in the window (or the middle of the view)
+    /// where it is. `fit` goes back to pages as wide as the window instead.
+    pub fn zoom_by(&mut self, factor: f32, at: Option<(f32, f32)>, fit: bool) {
+        let (State::Pdf { .. }, Some(laid)) = (&self.state, &self.laid) else { return };
+        let (vx, vy) = match at {
+            Some((x, y)) => ((x - self.origin.0).clamp(0.0, self.view.0), (y - self.origin.1).clamp(0.0, self.view.1)),
+            None => (self.view.0 / 2.0, self.view.1 / 2.0),
+        };
+        let (dx, dy) = (vx + self.scroll_x, vy + self.scroll);
+        let away = |r: &D2D_RECT_F| if dy < r.top { r.top - dy } else if dy > r.bottom { dy - r.bottom } else { 0.0 };
+        if let Some((i, r)) = laid.pages.iter().enumerate().min_by(|a, b| away(a.1).total_cmp(&away(b.1))) {
+            let (w, h) = ((r.right - r.left).max(1.0), (r.bottom - r.top).max(1.0));
+            self.anchor = Some((i, (dx - r.left) / w, (dy - r.top) / h, vx, vy));
+        }
+        let before = self.zoom;
+        self.zoom = if fit { 1.0 } else { (self.zoom * factor).clamp(0.2, 6.0) };
+        // Snap to fitting when it passes close by, so it's easy to get back to.
+        if (self.zoom - 1.0).abs() < 0.02 {
+            self.zoom = 1.0;
+        }
+        // At the end of how far it goes, nothing moves.
+        if self.zoom == before {
+            self.anchor = None;
+        }
+    }
+
+    /// Zoomed in or out from fitting the window.
+    pub fn zoomed(&self) -> bool {
+        self.is_pdf() && self.zoom != 1.0
+    }
+
     /// Scroll to the top of page `n`, counting from 1.
     pub fn go_to_page(&mut self, n: usize) {
         let Some(laid) = &self.laid else { return };
@@ -867,7 +911,7 @@ impl Doc {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         self.view = (w, h);
         self.origin = (r.left, r.top);
-        let fresh = self.laid.as_ref().is_some_and(|l| (l.width - w).abs() < 0.5 && l.scale == s && l.dark == p.dark);
+        let fresh = self.laid.as_ref().is_some_and(|l| (l.width - w).abs() < 0.5 && l.scale == s && l.dark == p.dark && l.zoom == self.zoom);
         if !fresh {
             // Laid out again at a new size: stay the same share of the way down.
             let share = self.laid.as_ref().filter(|l| l.height > 0.0).map(|l| (self.target.0 / l.height, self.target.1 / l.wide.max(1.0)));
@@ -876,6 +920,15 @@ impl Doc {
                 self.target = (fy * laid.height, fx * laid.wide);
                 self.scroll = self.target.0;
                 self.scroll_x = self.target.1;
+            }
+            // Zoomed: the point zoomed about stays under the mouse.
+            if let (Some((i, fx, fy, vx, vy)), Some(laid)) = (self.anchor.take(), &self.laid) {
+                if let Some(r) = laid.pages.get(i) {
+                    let x = r.left + fx * (r.right - r.left) - vx;
+                    let y = r.top + fy * (r.bottom - r.top) - vy;
+                    self.target = (y, x);
+                    (self.scroll, self.scroll_x) = (y, x);
+                }
             }
             self.clamp_scroll();
             // A text's pieces are new: its matches are worked out again.
@@ -987,7 +1040,12 @@ impl Doc {
             self.textures.retain(|i, _| used.contains(i));
         }
         if let State::Pdf { pdf, pages, textures, asked, text: pdf_text } = &mut self.state {
-            let width = laid.pages.first().map_or(0, |r| (r.right - r.left).round() as u32);
+            // Pages are drawn at a few set widths, a quarter octave apart and no wider than a
+            // big screen, so pinching doesn't ask for a new picture at every step; between
+            // them, the nearest is stretched to fit.
+            let shown = laid.pages.first().map_or(0.0, |r| r.right - r.left).max(1.0);
+            let width = 2f32.powf((shown.log2() * 4.0).ceil() / 4.0).min(4096.0).round() as u32;
+            let reach = if width > 2400 { 1 } else if width > 1600 { 2 } else { 4 };
             let mut visible = Vec::new();
             for (i, pr) in laid.pages.iter().enumerate() {
                 if pr.bottom < top - h || pr.top > bottom + h {
@@ -1054,8 +1112,8 @@ impl Doc {
             }
             let finding = self.finding.as_ref();
             if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
-                textures.retain(|&i, _| i + 4 >= first && i <= last + 4);
-                asked.retain(|&(i, _)| i + 4 >= first && i <= last + 4);
+                textures.retain(|&i, _| i + reach >= first && i <= last + reach);
+                asked.retain(|&(i, _)| i + reach >= first && i <= last + reach);
                 // Text is small: keep more of it, all of what's selected, and while finding,
                 // what's held for that and what's on its way.
                 let keep = |i: usize| (i + 8 >= first && i <= last + 8) || selection.is_some_and(|(a, b)| (a.piece..=b.piece).contains(&i)) || finding.is_some_and(|f| f.held.contains(&i) || f.waiting.contains(&i));
@@ -1085,7 +1143,7 @@ impl Doc {
 
     fn lay_out(&self, gpu: &Gpu, text: &Text, p: &Palette, w: f32, s: f32) -> Option<Laid> {
         let mut l = Lay { text, gpu, s, p, pieces: Vec::new(), brushes: HashMap::new() };
-        let mut laid = Laid { width: w, scale: s, dark: p.dark, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
+        let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
         let x = (PAD_X * s).round();
         let inner = (w - x * 2.0).max(40.0 * s);
         let mut y = (PAD_TOP * s).round();
@@ -1151,12 +1209,16 @@ impl Doc {
                 laid.grid = Some(grid);
             }
             State::Pdf { pages, .. } => {
+                // As wide as the window at a zoom of 1; centred when narrower, and scrolled
+                // across when wider.
                 let m = (12.0 * s).round();
-                let pw = (w - m * 2.0).max(40.0 * s).round();
+                let pw = ((w - m * 2.0).max(40.0 * s) * self.zoom).round();
+                let left = ((w - pw) / 2.0).round().max(m);
+                laid.wide = laid.wide.max(pw + m * 2.0);
                 y = m;
                 for &(dw, dh) in pages {
                     let ph = (pw * dh / dw).round();
-                    laid.pages.push(rect(m, y, pw, ph));
+                    laid.pages.push(rect(left, y, pw, ph));
                     y += ph + m;
                 }
                 laid.height = y;
@@ -1543,6 +1605,7 @@ struct Laid {
     width: f32,
     scale: f32,
     dark: bool,
+    zoom: f32,
     height: f32,
     /// How wide the content is: more than the window for a wide table.
     wide: f32,
