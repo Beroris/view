@@ -1,7 +1,7 @@
 //! Everything the user can ask View to do, from a key, a button or the menu.
 
 use view_core::folder::SortKey;
-use view_core::settings::{Backdrop, PeekMode, Theme, Toolbar, Transparency, Wheel};
+use view_core::settings::{Backdrop, FileIcons, PeekMode, Theme, Toolbar, Transparency, Wheel};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -51,6 +51,8 @@ pub enum Cmd {
     Wheel(Wheel),
     /// What the Space preview does when you click away from File Explorer.
     PeekMode(PeekMode),
+    /// How File Explorer's icons for View's files look.
+    FileIcons(FileIcons),
     UpscaleSmall,
     SmoothZoom,
     /// Open the next photo zoomed the way this one is.

@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::cmd::Cmd;
 use crate::popup::{Entry, Mark};
 use view_core::folder::SortKey;
-use view_core::settings::{Backdrop, PeekMode, Theme, Toolbar, Transparency, Wheel};
+use view_core::settings::{Backdrop, FileIcons, PeekMode, Theme, Toolbar, Transparency, Wheel};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCSTR, w};
 
@@ -126,6 +126,10 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
         Entry::Separator,
         check("Show the filmstrip", "", Cmd::Filmstrip, s.filmstrip),
         check("Hide the interface", "Tab", Cmd::ToggleUi, app.ui.hidden),
+        Entry::Separator,
+        radio("File icons in File Explorer: Match Windows", Cmd::FileIcons(FileIcons::System), s.file_icons == FileIcons::System),
+        radio("File icons in File Explorer: Light", Cmd::FileIcons(FileIcons::Light), s.file_icons == FileIcons::Light),
+        radio("File icons in File Explorer: Dark", Cmd::FileIcons(FileIcons::Dark), s.file_icons == FileIcons::Dark),
     ];
 
     let options = vec![

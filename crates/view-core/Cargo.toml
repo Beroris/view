@@ -14,6 +14,9 @@ kamadak-exif.workspace = true
 miniz_oxide = "0.8"
 # Checking a downloaded update against the SHA-256 its release lists.
 sha2 = "0.10"
+# Turning STEP files (exact CAD surfaces) into triangles for the 3D preview.
+truck-stepio = "0.3"
+truck-meshalgo = "0.4"
 
 [dev-dependencies]
 # Only for examples/fixtures.rs, which writes test images. None of this reaches View itself.
