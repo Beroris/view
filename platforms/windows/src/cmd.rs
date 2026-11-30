@@ -1,5 +1,6 @@
 //! Everything the user can ask View to do, from a key, a button or the menu.
 
+use crate::model::Preset;
 use view_core::folder::SortKey;
 use view_core::settings::{Backdrop, FileIcons, PeekMode, Theme, Toolbar, Transparency, Wheel};
 
@@ -127,6 +128,16 @@ pub enum Cmd {
     TrimDelete,
     /// Silence the part picked, or give it its sound back.
     TrimPartSound,
+    /// A 3D model: go to a named view, or (with none) the next of them.
+    ModelView(Option<Preset>),
+    /// Solid, solid with edges, or wireframe; with none, the next of them.
+    ModelShading(Option<crate::model::Shading>),
+    /// Perspective or flat (orthographic).
+    ModelOrtho,
+    /// Turn on its own like a turntable, or stop.
+    ModelSpin,
+    /// Pick two points to measure between, or stop.
+    ModelMeasure,
 }
 
 /// The speeds videos and songs can play at.
@@ -139,6 +150,31 @@ pub fn speed_label(rate: f64) -> String {
 }
 
 impl Cmd {
+    /// What a toolbar button does, with its key, for the label that comes up over it.
+    pub fn tip(self) -> Option<&'static str> {
+        Some(match self {
+            Cmd::Open => "Open  ·  Ctrl+O",
+            Cmd::OpenInView => "Open in its app  ·  Enter",
+            Cmd::Reveal => "Show in folder  ·  Ctrl+E",
+            Cmd::Info => "Information  ·  I",
+            Cmd::Delete => "Delete  ·  Del",
+            Cmd::Edit => "Edit  ·  E",
+            Cmd::Fullscreen => "Full screen  ·  F11",
+            Cmd::Grid => "All files as a grid  ·  G",
+            Cmd::Menu => "More",
+            Cmd::RotateCw => "Rotate right  ·  R",
+            Cmd::RotateCcw => "Rotate left  ·  Shift+R",
+            Cmd::ZoomIn => "Zoom in  ·  +",
+            Cmd::ZoomOut => "Zoom out  ·  −",
+            Cmd::ModelView(None) => "Next view: front, right, top, left, home  ·  V",
+            Cmd::ModelShading(None) => "Shading: solid, edges, wireframe  ·  W",
+            Cmd::ModelOrtho => "Orthographic or perspective  ·  P",
+            Cmd::ModelSpin => "Turntable  ·  Space",
+            Cmd::ModelMeasure => "Measure between two points  ·  M",
+            _ => return None,
+        })
+    }
+
     /// Whether it can be done while a photo is being edited: the editor's own, and the window's.
     /// Anything that would move to another file, or change this one, waits.
     pub fn while_editing(self) -> bool {

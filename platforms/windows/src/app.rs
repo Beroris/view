@@ -162,8 +162,9 @@ enum Drag {
     Press(ui::Hit),
     /// Dragging along a video's seek bar.
     Seek,
-    /// Turning a 3D model, from this point.
-    Orbit { x: i32, y: i32 },
+    /// Turning a 3D model, or moving it across (`pan`), from this point; pressed at `from`,
+    /// and `moved` once it went past a click.
+    Orbit { x: i32, y: i32, from: (i32, i32), pan: bool, moved: bool },
     /// Dragging the volume slider.
     Volume,
     /// Selecting text in a document.
@@ -469,6 +470,8 @@ impl App {
             || self.grid.as_ref().is_some_and(|g| (g.scroll - g.target).abs() > 0.5)
             || self.strip_moving()
             || self.trim.as_ref().is_some_and(|t| t.saving.is_some())
+            || self.peek.as_ref().and_then(|p| p.model.as_ref()).is_some_and(|m| m.moving())
+            || self.ui.tip_coming()
     }
 
     /// While text is being selected with the mouse past the top or bottom edge band of the
@@ -1641,8 +1644,13 @@ impl App {
                 if let Some(text) = words.or_else(|| self.peek.as_ref().and_then(|p| p.doc.as_ref()).and_then(|d| d.selected_text())) {
                     let ok = shell::copy_text(self.hwnd, &text);
                     self.say(if ok { "Copied" } else { "Couldn't copy the text" });
+                } else if let Some(text) = self.peek.as_ref().and_then(|p| p.model.as_ref()).and_then(|m| m.measurement()) {
+                    // A model's measurement, to paste elsewhere.
+                    let ok = shell::copy_text(self.hwnd, &text);
+                    self.say(if ok { "Measurement copied" } else { "Couldn't copy the measurement" });
                 }
             }
+            Cmd::ModelView(_) | Cmd::ModelShading(_) | Cmd::ModelOrtho | Cmd::ModelSpin | Cmd::ModelMeasure => self.model_command(cmd),
             Cmd::ShowText(text) => {
                 if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()) {
                     doc.show_text(text);
@@ -2236,6 +2244,7 @@ impl App {
         let started = Instant::now();
         gpu.begin();
         ui::draw(self, &mut gpu);
+        ui::tooltip(self, &mut gpu);
         let drawn = started.elapsed();
         let result = gpu.end();
         self.gpu = Some(gpu);
@@ -2383,13 +2392,33 @@ impl App {
             self.set_volume(v, v < 0.01);
             return;
         }
-        if let Some(Drag::Orbit { x: px, y: py }) = self.drag {
+        if let Some(Drag::Orbit { x: px, y: py, from, pan, moved }) = self.drag {
+            // Measuring, a press that hasn't moved past a click is a click.
+            let moved = moved || self.past_drag_threshold(from.0, from.1, x, y);
             if let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()) {
-                m.turn((x - px) as f32, (y - py) as f32);
+                if moved || !m.measuring {
+                    m.unhover();
+                    if pan {
+                        m.pan_by((x - px) as f32, (y - py) as f32);
+                    } else {
+                        m.turn((x - px) as f32, (y - py) as f32);
+                    }
+                }
             }
-            self.drag = Some(Drag::Orbit { x, y });
+            self.drag = Some(Drag::Orbit { x, y, from, pan, moved });
             self.invalidate();
             return;
+        }
+        // Measuring, the point under the mouse shows where a click would land.
+        if self.drag.is_none() && moved {
+            let over_ui = self.ui.hit(x as f32, y as f32).is_some();
+            let snap = 12.0 * self.scale();
+            if let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()).filter(|m| m.measuring) {
+                let changed = if over_ui { m.unhover() } else { m.hover_at(x as f32, y as f32, snap) };
+                if changed {
+                    self.invalidate();
+                }
+            }
         }
         if let Some(Drag::Select) = self.drag {
             // Past the top or bottom edge, painting scrolls the page to follow.
@@ -2607,7 +2636,9 @@ impl App {
                 return;
             }
             if peek.model.is_some() {
-                self.drag = Some(Drag::Orbit { x, y });
+                // Shift moves it across instead of turning it, as the middle button does.
+                let pan = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+                self.drag = Some(Drag::Orbit { x, y, from: (x, y), pan, moved: false });
                 return;
             }
             if let Some(doc) = peek.doc.as_mut().filter(|d| d.selectable()) {
@@ -2724,7 +2755,16 @@ impl App {
                     }
                 }
             }
-            Some(Drag::Scroll { .. }) | Some(Drag::Pan { .. }) | Some(Drag::Orbit { .. }) | Some(Drag::Volume) | Some(Drag::Field) | Some(Drag::Move { .. }) | Some(Drag::Out { .. }) => {}
+            Some(Drag::Orbit { moved, pan, .. }) => {
+                // A click while measuring picks a point.
+                let snap = 12.0 * self.scale();
+                if let (false, false, Some(m)) = (moved, pan, self.peek.as_mut().and_then(|p| p.model.as_mut())) {
+                    if m.click(x as f32, y as f32, snap) {
+                        self.invalidate();
+                    }
+                }
+            }
+            Some(Drag::Scroll { .. }) | Some(Drag::Pan { .. }) | Some(Drag::Volume) | Some(Drag::Field) | Some(Drag::Move { .. }) | Some(Drag::Out { .. }) => {}
             Some(Drag::Thumb { index, .. }) => {
                 if self.ui.hit(x as f32, y as f32) == Some(ui::Hit::Thumb(index as u32)) {
                     self.grid_open(index);
@@ -2817,7 +2857,7 @@ impl App {
         }
         let s = self.scale();
         if let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()) {
-            m.zoom_by(1.15f32.powf(delta as f32 / 120.0));
+            m.zoom_by(1.15f32.powf(delta as f32 / 120.0), Some((x as f32, y as f32)));
             self.invalidate();
             return;
         }
@@ -2891,7 +2931,7 @@ impl App {
             doc.zoom_by(factor, Some((pt.x as f32, pt.y as f32)), false);
             self.pdf_zoomed();
         } else if let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()) {
-            m.zoom_by(factor);
+            m.zoom_by(factor, Some((pt.x as f32, pt.y as f32)));
             self.invalidate();
         } else if self.peek.is_none() && self.shown.as_ref().is_some_and(|s| s.picture.is_some()) {
             self.zoom_about(factor as f64, pt.x as f64, pt.y as f64, false);
@@ -3899,6 +3939,98 @@ impl App {
         self.invalidate();
     }
 
+    /// Keys for a 3D model in a window of its own. True if the key was one of them.
+    ///
+    /// The arrows turn it, and with Shift move it across; + and − zoom. 1, 3 and 7 are the
+    /// front, right and top views as on a number pad in CAD programs, with Ctrl the opposite
+    /// side; 0 or Home goes back to the first view, and V steps through them. W changes the
+    /// shading, P the projection, M measures and Space turns it like a turntable.
+    fn model_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        use crate::model::Preset;
+        let s = self.scale();
+        let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()) else { return false };
+        // A sixteenth of a turn a press, at the drag's 0.008 radians a pixel.
+        let notch = std::f32::consts::PI / 8.0 / 0.008;
+        let cmd = match key {
+            VK_ESCAPE => {
+                if !m.escape() {
+                    return false;
+                }
+                self.invalidate();
+                return true;
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                let (dx, dy) = match key {
+                    VK_LEFT => (-1.0, 0.0),
+                    VK_RIGHT => (1.0, 0.0),
+                    VK_UP => (0.0, -1.0),
+                    _ => (0.0, 1.0),
+                };
+                if shift {
+                    m.pan_by(dx * 40.0 * s, dy * 40.0 * s);
+                } else {
+                    m.turn(dx * notch, dy * notch);
+                }
+                self.invalidate();
+                return true;
+            }
+            VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT => {
+                m.zoom_by(if matches!(key, VK_OEM_PLUS | VK_ADD) { 1.25 } else { 0.8 }, None);
+                self.invalidate();
+                return true;
+            }
+            VK_HOME | VK_0 | VK_NUMPAD0 => Cmd::ModelView(Some(Preset::Home)),
+            VK_1 | VK_NUMPAD1 => Cmd::ModelView(Some(if ctrl { Preset::Back } else { Preset::Front })),
+            VK_3 | VK_NUMPAD3 => Cmd::ModelView(Some(if ctrl { Preset::Left } else { Preset::Right })),
+            VK_7 | VK_NUMPAD7 => Cmd::ModelView(Some(if ctrl { Preset::Bottom } else { Preset::Top })),
+            VK_V if !ctrl => Cmd::ModelView(None),
+            VK_W if !ctrl => Cmd::ModelShading(None),
+            VK_P if !ctrl => Cmd::ModelOrtho,
+            VK_M if !ctrl => Cmd::ModelMeasure,
+            VK_SPACE => Cmd::ModelSpin,
+            _ => return false,
+        };
+        self.run(cmd);
+        true
+    }
+
+    /// The model commands: views, shading, projection, the turntable and measuring.
+    fn model_command(&mut self, cmd: Cmd) {
+        let snap = 12.0 * self.scale();
+        let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()).filter(|m| m.ready()) else { return };
+        let say = match cmd {
+            Cmd::ModelView(Some(p)) => {
+                m.show(p);
+                p.name().to_string()
+            }
+            Cmd::ModelView(None) => m.next_view().name().to_string(),
+            Cmd::ModelShading(to) => m.set_shading(to).name().to_string(),
+            Cmd::ModelOrtho => {
+                m.toggle_ortho();
+                if m.ortho { "Orthographic" } else { "Perspective" }.to_string()
+            }
+            Cmd::ModelSpin => {
+                m.toggle_spin();
+                if m.spinning() { "Turntable on" } else { "Turntable off" }.to_string()
+            }
+            Cmd::ModelMeasure => {
+                m.toggle_measure();
+                // Start from what's under the mouse, if the mouse is over it.
+                let (x, y) = (self.mouse.0 as f32, self.mouse.1 as f32);
+                if m.measuring && self.ui.mouse_inside && self.ui.hit(x, y).is_none() {
+                    m.hover_at(x, y, snap);
+                }
+                String::new()
+            }
+            _ => return,
+        };
+        if !say.is_empty() {
+            self.say(&say);
+        }
+        self.ui.show(true);
+        self.invalidate();
+    }
+
     fn standalone_key(&mut self, vk: u16, lp: isize) {
         use crate::spacebar::{KEY_CAPS, KEY_CTRL, KEY_SHIFT};
         let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
@@ -3912,6 +4044,9 @@ impl App {
             let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
             let flags = if shift { KEY_SHIFT } else { 0 } | if ctrl { KEY_CTRL } else { 0 } | if caps { KEY_CAPS } else { 0 } | (((lp >> 16) & 0xFF) << 16);
             return self.bar_key(vk, flags);
+        }
+        if self.peek.as_ref().is_some_and(|p| p.model.is_some()) && self.model_key(key, ctrl, shift) {
+            return;
         }
         let page = self.client_size().1 * 0.85;
         let line = 48.0 * self.scale();
@@ -4009,6 +4144,21 @@ impl App {
                 self.invalidate();
                 Some(LRESULT(0))
             }
+            // The middle button moves a model across, as in CAD programs.
+            WM_MBUTTONDOWN if self.peek.as_ref().is_some_and(|p| p.model.is_some()) => {
+                let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                unsafe { SetCapture(self.hwnd) };
+                self.mouse = (x, y);
+                self.drag = Some(Drag::Orbit { x, y, from: (x, y), pan: true, moved: true });
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONUP if matches!(self.drag, Some(Drag::Orbit { pan: true, .. })) => {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.drag = None;
+                Some(LRESULT(0))
+            }
             WM_CARD => {
                 self.take_card();
                 Some(LRESULT(0))
@@ -4040,8 +4190,13 @@ impl App {
                     self.drag = Some(Drag::Select);
                     self.selection_changed();
                 } else if let (false, Some(m)) = (on_ui, peek.model.as_mut()) {
-                    m.reset_view();
-                    self.invalidate();
+                    // Measuring, the second click of the two is just another click.
+                    if m.measuring {
+                        self.on_button_down(x, y);
+                    } else {
+                        m.reset_view();
+                        self.invalidate();
+                    }
                 } else if !on_ui {
                     if !peek.standalone {
                         self.run(Cmd::OpenInView);
@@ -4058,8 +4213,16 @@ impl App {
                 let words = self.ui.hit(x, y).is_none() && self.over_words(x as i32, y as i32);
                 let ui_text = self.ui.over_text(x, y) || self.ui.hit(x, y) == Some(ui::Hit::Field);
                 let folder = self.ui.hit(x, y).is_none() && self.peek.as_ref().and_then(|p| p.doc.as_ref()).is_some_and(|d| d.folder_at(x, y));
+                // A model shows a cross while measuring, and the four arrows while moving it.
+                let model = self.peek.as_ref().and_then(|p| p.model.as_ref()).filter(|m| m.ready());
+                let measuring = self.ui.hit(x, y).is_none() && model.is_some_and(|m| m.measuring);
+                let panning = matches!(self.drag, Some(Drag::Orbit { pan: true, .. }));
                 let cursor = if folder {
                     IDC_HAND
+                } else if panning {
+                    IDC_SIZEALL
+                } else if measuring {
+                    IDC_CROSS
                 } else if text || words || ui_text || matches!(self.drag, Some(Drag::Select | Drag::Words | Drag::Text | Drag::Field)) {
                     IDC_IBEAM
                 } else {
@@ -4087,6 +4250,8 @@ impl App {
             // A window of its own has View's menu, like the main window.
             WM_CONTEXTMENU if self.is_standalone() => None,
             WM_CONTEXTMENU | WM_KEYDOWN | WM_SYSKEYDOWN => Some(LRESULT(0)),
+            // As in the main window: a test build driven by posted messages stays "under" them.
+            WM_MOUSELEAVE if option_env!("VIEW_TEST_MOUSE_STAYS").is_some() => Some(LRESULT(0)),
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.ui.mouse_inside = false;

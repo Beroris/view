@@ -173,6 +173,10 @@ pub struct State {
     /// Each button's fill and ring, eased. Kept across screens, so the grid button's ring grows
     /// as the grid comes in.
     glows: std::cell::RefCell<Vec<Glow>>,
+    /// Toolbar buttons drawn this frame, for their labels.
+    tips: Vec<(D2D_RECT_F, Cmd)>,
+    /// The button the mouse is resting on, and since when.
+    tip: Option<(Hit, Instant)>,
 }
 
 impl State {
@@ -216,7 +220,19 @@ impl State {
             edit_frame: None,
             sliders: [None; 5],
             glows: std::cell::RefCell::new(Vec::new()),
+            tips: Vec::new(),
+            tip: None,
         }
+    }
+
+    /// How far a button's label has come up, from 0 to 1.
+    pub fn tip_amount(&self) -> f32 {
+        self.tip.map_or(0.0, |(_, at)| (at.elapsed().saturating_sub(TIP_DELAY).as_secs_f32() / TIP_FADE.as_secs_f32()).min(1.0))
+    }
+
+    /// Whether a button's label is still to come up, so painting should carry on.
+    pub fn tip_coming(&self) -> bool {
+        self.tip.is_some_and(|(_, at)| at.elapsed() < TIP_DELAY + TIP_FADE)
     }
 
     /// A button's fill and on-ness this frame, easing towards `fill` and `on`.
@@ -592,6 +608,7 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     let media = app.player().is_some();
     let audio = app.player().is_some_and(|pl| pl.ready && !pl.has_video());
     let has_model = app.peek.as_ref().is_some_and(|k| k.model.is_some());
+    let model_ready = app.peek.as_ref().and_then(|k| k.model.as_ref()).is_some_and(|m| m.ready());
     let has_font = app.peek.as_ref().is_some_and(|k| k.font.is_some());
     // Pages, players and models are drawn every frame, so they always go through the scene.
     let info = app.is_standalone() && app.settings.info_panel;
@@ -649,6 +666,10 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
             None => message(&cx, gpu, &mut app.ui.pick, &p, cw, ch, &name, "Loading…"),
         }
     }
+    // Measuring a model: the points and the distance stay up while the controls fade.
+    if let Some(o) = app.peek.as_ref().and_then(|k| k.model.as_ref()).and_then(|m| m.overlay()) {
+        measure_marks(app, gpu, &o);
+    }
     if let Some((msg, _)) = &app.toast {
         let msg = msg.clone();
         toast(app, gpu, cw, &msg);
@@ -658,24 +679,44 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     if info {
         info_panel(app, gpu, cw, ch);
     }
-    if alpha < 0.01 {
+    // Measuring, the hint about what to click stays up while the rest fades.
+    let hint = app.peek.as_ref().and_then(|k| k.model.as_ref()).and_then(|m| m.hint()).map(str::to_string);
+    let hidden = alpha < 0.01;
+    if hidden && hint.is_none() {
         return;
     }
     // A file in a window of its own has the main window's toolbar along the bottom, with what
     // there is to do with it: open it in another app, or find it in its folder.
     let mut floor = ch;
     let bar_open = app.peek.as_ref().is_some_and(|k| k.bar.is_some());
-    if app.is_standalone() && !bar_open && app.player().is_none() {
+    if hidden {
+        // Where the toolbar would be.
+        let cx = Ctx { text: &app.text, s };
+        floor = (ch - cx.px(48.0) - cx.px(20.0)).round() - (6.0 * s).round();
+    } else if app.is_standalone() && !bar_open && app.player().is_none() {
         let mut items = Vec::new();
         // A PDF zooms, as a photo does: out, how big, in.
         if is_pdf {
             items.extend([Item::Button(Cmd::ZoomOut, '\u{E71F}', false), Item::Zoom, Item::Button(Cmd::ZoomIn, '\u{E8A3}', false), Item::Gap]);
         }
+        // A model's tools come first. Home is the last of the views, and a double-click.
+        if model_ready {
+            items.extend(MODEL_TOOLS);
+            items.push(Item::Gap);
+        }
         items.extend([Item::Button(Cmd::OpenInView, '\u{E7AC}', false), Item::Button(Cmd::Reveal, '\u{ED25}', false), Item::Gap, Item::Button(Cmd::Info, '\u{E946}', false)]);
         floor = button_bar(app, gpu, &items, cw, ch, alpha) - (6.0 * s).round();
+    } else if model_ready && !bar_open {
+        // In the Space preview, the model's tools have a bar of their own.
+        floor = button_bar(app, gpu, &MODEL_TOOLS, cw, ch, alpha) - (6.0 * s).round();
     }
     // What the model is: triangles and size, under it, unless the information card says so.
-    if let Some(info) = app.peek.as_ref().filter(|_| !info).and_then(|k| k.model.as_ref()).and_then(|m| m.info()).map(str::to_string) {
+    // Measuring, what to do next instead.
+    let model = app.peek.as_ref().and_then(|k| k.model.as_ref());
+    let pill_alpha = if hint.is_some() { 1.0 } else { alpha };
+    if let Some(info) = hint.or_else(|| model.filter(|_| !info).and_then(|m| m.info()).map(str::to_string)) {
+        // A button's label comes up where this sits, so this gives way to it.
+        let alpha = pill_alpha * (1.0 - app.ui.tip_amount());
         let cx = Ctx { text: &app.text, s };
         let w = (measure(&cx, &info, 12.0, 500) + cx.px(32.0)).round().min(cw - cx.px(24.0));
         let h = cx.px(30.0);
@@ -683,6 +724,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         glass_box(gpu, &p, r, h / 2.0, s, alpha);
         let cx = Ctx { text: &app.text, s };
         label(&cx, gpu, &info, r, 12.0, 500, Align::Center, p.text, alpha);
+    }
+    if hidden {
+        return;
     }
     if app.player().is_some_and(|pl| pl.error.is_none()) {
         let m = (12.0 * s).round();
@@ -1177,7 +1221,33 @@ fn measure(cx: &Ctx, s: &str, dip: f32, weight: u32) -> f32 {
     cx.text.layout(s, &f, 10_000.0, 1000.0).map_or(0.0, |l| Text::size(&l).0)
 }
 
+/// Stands for a triangle mesh, which the system's icon font has no picture of: [`icon`] draws
+/// it by hand.
+const MESH: char = '\u{F8FF}';
+
+/// A triangle cut into four, with a dot at each corner: a mesh, as in a 3D model's triangles.
+fn mesh_icon(cx: &Ctx, gpu: &Gpu, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32) {
+    let (w, h) = (cx.px(dip * 1.04), cx.px(dip * 0.9));
+    let (mx, my) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let top = (mx, my - h / 2.0);
+    let left = (mx - w / 2.0, my + h / 2.0);
+    let right = (mx + w / 2.0, my + h / 2.0);
+    let mid = |p: (f32, f32), q: (f32, f32)| ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+    let (ml, mr, mb) = (mid(top, left), mid(top, right), mid(left, right));
+    let ink = c.d2d(a);
+    let stroke = cx.px(1.0);
+    for (p, q) in [(top, left), (left, right), (right, top), (ml, mr), (mr, mb), (mb, ml)] {
+        gpu.line(p, q, stroke, ink);
+    }
+    for (x, y) in [top, left, right, ml, mr, mb] {
+        gpu.fill_circle(x, y, cx.px(1.3), ink);
+    }
+}
+
 fn icon(cx: &Ctx, gpu: &Gpu, glyph: char, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32, mirrored: bool) {
+    if glyph == MESH {
+        return mesh_icon(cx, gpu, r, dip, c, a);
+    }
     let Some(f) = cx.text.icons(cx.px(dip)) else { return };
     let mut buf = [0u8; 4];
     let Some(l) = cx.text.layout(glyph.encode_utf8(&mut buf), &f, r.right - r.left, r.bottom - r.top) else { return };
@@ -1348,6 +1418,115 @@ fn caption_buttons(app: &mut App, gpu: &mut Gpu, cw: f32, alpha: f32) {
 
 // ---- The toolbar ----
 
+/// How long the mouse rests on a toolbar button before its label comes up, and how long the
+/// label takes to fade in.
+const TIP_DELAY: Duration = Duration::from_millis(450);
+const TIP_FADE: Duration = Duration::from_millis(120);
+
+/// The label over the toolbar button the mouse rests on: what it does, and its key. Drawn last,
+/// over everything.
+pub fn tooltip(app: &mut App, gpu: &mut Gpu) {
+    let tips = std::mem::take(&mut app.ui.tips);
+    let over = match app.ui.hover {
+        Some(hit @ Hit::Button(cmd)) if app.ui.pressed.is_none() && app.dialog.is_none() => tips.iter().find(|(_, c)| *c == cmd).map(|&(r, c)| (hit, r, c)),
+        _ => None,
+    };
+    let Some((hit, r, cmd)) = over else {
+        app.ui.tip = None;
+        return;
+    };
+    let since = match app.ui.tip {
+        Some((h, at)) if h == hit => at,
+        _ => {
+            let now = Instant::now();
+            app.ui.tip = Some((hit, now));
+            now
+        }
+    };
+    let waited = since.elapsed();
+    let alpha = app.ui.alpha();
+    let Some(text) = cmd.tip() else { return };
+    if waited < TIP_DELAY || alpha < 0.5 {
+        return;
+    }
+    // In the Space preview the keys go to File Explorer, so there are none to give.
+    let keys = app.peek.as_ref().is_none_or(|k| k.standalone);
+    let text = if keys { text } else { text.split("  ·  ").next().unwrap_or(text) };
+    let fade = ((waited - TIP_DELAY).as_secs_f32() / TIP_FADE.as_secs_f32()).min(1.0) * alpha;
+    let s = app.scale();
+    let p = app.palette;
+    let (cw, _) = app.client_size();
+    let cx = Ctx { text: &app.text, s };
+    let w = (measure(&cx, text, 12.0, 500) + cx.px(24.0)).round();
+    let h = cx.px(28.0);
+    // Over the toolbar, kept inside the window.
+    let mid = (r.left + r.right) / 2.0;
+    let left = (mid - w / 2.0).clamp(cx.px(6.0), (cw - w - cx.px(6.0)).max(cx.px(6.0))).round();
+    let top = (r.top - cx.px(6.0) - cx.px(14.0) - h).round();
+    let top = if top < cx.px(4.0) { (r.bottom + cx.px(14.0)).round() } else { top };
+    let b = rect(left, top, w, h);
+    glass_box(gpu, &p, b, cx.px(8.0), s, fade);
+    let cx = Ctx { text: &app.text, s };
+    label(&cx, gpu, text, b, 12.0, 500, Align::Center, p.text, fade);
+}
+
+/// A 3D model's tools: the named views, the shading and the projection, the turntable and
+/// measuring.
+const MODEL_TOOLS: [Item; 7] = [
+    Item::Button(Cmd::ModelView(None), '\u{F158}', false),
+    Item::Gap,
+    Item::Button(Cmd::ModelShading(None), MESH, false),
+    Item::Button(Cmd::ModelOrtho, '\u{E809}', false),
+    Item::Gap,
+    Item::Button(Cmd::ModelSpin, '\u{E7AD}', false),
+    Item::Button(Cmd::ModelMeasure, '\u{ED5E}', false),
+];
+
+/// Measuring a model: the points picked, the line between them and the distance over it, and
+/// a ring where the next click would land (larger when it snaps to a corner).
+fn measure_marks(app: &mut App, gpu: &mut Gpu, o: &crate::model::Overlay) {
+    let s = app.scale();
+    let p = app.palette;
+    let (cw, ch) = app.client_size();
+    let accent = p.accent.d2d(1.0);
+    let halo = if p.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) };
+    if let [a, b] = o.marks[..] {
+        gpu.line(a, b, 4.0 * s, halo.d2d(0.45));
+        gpu.line(a, b, 2.0 * s, accent);
+    }
+    if let (Some((x, y, _)), [a]) = (o.hover, &o.marks[..]) {
+        // The line it would make.
+        gpu.line(*a, (x, y), 1.5 * s, p.accent.d2d(0.55));
+    }
+    for &(x, y) in &o.marks {
+        gpu.fill_circle(x, y, 6.0 * s, halo.d2d(0.6));
+        gpu.fill_circle(x, y, 4.5 * s, accent);
+    }
+    if let Some((x, y, snapped)) = o.hover {
+        let r = if snapped { 7.0 } else { 5.0 } * s;
+        let ring = rect(x - r, y - r, r * 2.0, r * 2.0);
+        gpu.stroke_ellipse(ring, 3.5 * s, halo.d2d(0.45));
+        gpu.stroke_ellipse(ring, 1.75 * s, accent);
+        if snapped {
+            gpu.fill_circle(x, y, 2.0 * s, accent);
+        }
+    }
+    let (Some((big, small)), [a, b]) = (&o.label, &o.marks[..]) else { return };
+    let cx = Ctx { text: &app.text, s };
+    let w = (measure(&cx, big, 14.0, 600).max(measure(&cx, small, 11.0, 500)) + cx.px(28.0)).round();
+    let h = cx.px(48.0);
+    // Over the middle of the line, kept inside the window.
+    let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let left = (mx - w / 2.0).clamp(cx.px(8.0), (cw - w - cx.px(8.0)).max(cx.px(8.0))).round();
+    let top = (my - h - cx.px(14.0)).clamp(cx.px(8.0), (ch - h - cx.px(8.0)).max(cx.px(8.0))).round();
+    let r = rect(left, top, w, h);
+    glass_box(gpu, &p, r, cx.px(12.0), s, 1.0);
+    let cx = Ctx { text: &app.text, s };
+    label(&cx, gpu, big, rect(left, top + cx.px(6.0), w, cx.px(20.0)), 14.0, 600, Align::Center, p.text, 1.0);
+    label(&cx, gpu, small, rect(left, top + cx.px(26.0), w, cx.px(16.0)), 11.0, 500, Align::Center, p.dim, 1.0);
+}
+
+#[derive(Clone, Copy)]
 enum Item {
     Button(Cmd, char, bool),
     Zoom,
@@ -1702,8 +1881,17 @@ fn button_bar(app: &mut App, gpu: &mut Gpu, items: &[Item], aw: f32, ah: f32, al
         match item {
             Item::Button(cmd, glyph, mirrored) => {
                 let hit = Hit::Button(*cmd);
-                let active = *cmd == Cmd::Info && app.settings.info_panel;
+                let model = app.peek.as_ref().and_then(|k| k.model.as_ref());
+                let active = match cmd {
+                    Cmd::Info => app.settings.info_panel,
+                    Cmd::ModelShading(_) => model.is_some_and(|m| m.shading != crate::model::Shading::Solid),
+                    Cmd::ModelOrtho => model.is_some_and(|m| m.ortho),
+                    Cmd::ModelSpin => model.is_some_and(|m| m.spinning()),
+                    Cmd::ModelMeasure => model.is_some_and(|m| m.measuring),
+                    _ => false,
+                };
                 hover_fill(gpu, &app.ui, &p, r, hit, button / 2.0, alpha, active);
+                app.ui.tips.push((r, *cmd));
                 icon(&cx, gpu, *glyph, r, 15.0, p.text, alpha, *mirrored);
                 app.ui.targets.push((r, hit));
             }
