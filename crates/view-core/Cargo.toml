@@ -29,6 +29,9 @@ sha2 = "0.11"
 # tessellation: its defaults add reading VTK files, with a C xz library, which View never does.
 truck-stepio = "0.3"
 truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"] }
+# Reading and meshing a STEP file's parts side by side. Already part of the build through the
+# mesher, which uses it for the faces of each part.
+rayon = "1"
 
 [dev-dependencies]
 # Only for examples/fixtures.rs, which writes test images. None of this reaches View itself.
