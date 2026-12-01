@@ -11,8 +11,9 @@ use view_core::metadata::{self, Fact};
 use view_core::orient::{self, Orient};
 use view_core::picture::{self, Bitmap, Details, Frame, Picture};
 
-/// The formats this build opens. HEIC, AVIF, JPEG XL and camera RAW need codecs it doesn't carry.
-pub const FORMATS: [Format; 7] = [Format::Jpeg, Format::Png, Format::Gif, Format::WebP, Format::Bmp, Format::Tiff, Format::Ico];
+/// The formats this build opens. JPEG XL and camera RAW need codecs it doesn't carry.
+pub const FORMATS: [Format; 9] =
+    [Format::Jpeg, Format::Png, Format::Gif, Format::WebP, Format::Bmp, Format::Tiff, Format::Ico, Format::Heif, Format::Avif];
 
 pub fn opens(extension: &str) -> bool {
     Format::from_extension(&extension.to_ascii_lowercase()).is_some_and(|f| FORMATS.contains(&f))
@@ -49,7 +50,8 @@ pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Loaded, String> {
     let by_name = || path.extension().and_then(|e| e.to_str()).and_then(|e| Format::from_extension(&e.to_ascii_lowercase()));
     let format = formats::sniff(&data).or_else(by_name).ok_or("This isn't a picture View can open.")?;
     let camera = metadata::read(path).unwrap_or_default();
-    let mut picture = if decode::handles(format, &data, false) {
+    // AVIF has no platform codec to go to here, so View's own decoder takes it too.
+    let mut picture = if decode::handles(format, &data, false) || format == Format::Avif {
         decode::decode(&data, format, Limits::default(), cancel)?
     } else {
         let mut p = still(&data, format)?;

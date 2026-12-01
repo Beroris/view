@@ -114,10 +114,17 @@ pub fn sniff(head: &[u8]) -> Option<Format> {
     } else if starts(b"DDS ") {
         Some(Format::Dds)
     } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        // ISO base media: the major brand says AVIF or HEIF.
+        // ISO base media: the major brand says AVIF or HEIF. The general brands ("mif1") are
+        // used by both, and then the brands listed after it tell them apart.
         match &head[8..12] {
             b"avif" | b"avis" => Some(Format::Avif),
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => Some(Format::Heif),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" => Some(Format::Heif),
+            b"mif1" | b"msf1" | b"miaf" => {
+                let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+                let listed = head.get(16..len.min(head.len())).unwrap_or(&[]);
+                let avif = listed.chunks_exact(4).any(|b| b == b"avif" || b == b"avis");
+                Some(if avif { Format::Avif } else { Format::Heif })
+            }
             _ => None,
         }
     } else {
@@ -209,6 +216,10 @@ mod tests {
         assert_eq!(sniff(b"\x00\x00\x00\x1cftypavif\x00\x00"), Some(Format::Avif));
         assert_eq!(sniff(b"\x00\x00\x00\x18ftypheic\x00\x00"), Some(Format::Heif));
         assert_eq!(sniff(b"\x00\x00\x00\x18ftypmp42\x00\x00"), None);
+        // The general brand, then what else the file is.
+        assert_eq!(sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic"), Some(Format::Heif));
+        assert_eq!(sniff(b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avifmiaf"), Some(Format::Avif));
+        assert_eq!(sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00"), Some(Format::Heif));
         assert_eq!(sniff(b"hello world"), None);
         assert_eq!(sniff(b""), None);
     }

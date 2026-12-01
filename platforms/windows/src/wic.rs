@@ -35,6 +35,9 @@ pub struct Request {
     /// CPU. Above 1, a nearly screen-sized image skips the scaler and the GPU shrinks it as it
     /// draws, which is quicker and looks as good.
     pub slack: f64,
+    /// Nobody is likely to wait for it soon (a photo three or more away, decoded ahead): View's own decoders leave
+    /// most cores to the photo on screen.
+    pub background: bool,
 }
 
 #[derive(Debug)]
@@ -699,7 +702,7 @@ mod tests {
             frame.Commit().unwrap();
             enc.Commit().unwrap();
         }
-        let req = Request { max_width: 0, max_height: 0, max_pixels: u64::MAX, slack: 1.0 };
+        let req = Request { max_width: 0, max_height: 0, max_pixels: u64::MAX, slack: 1.0, background: false };
         let before = wic.decode(&path, None, req, &AtomicBool::new(false)).ok().unwrap();
         crate::shell::save_orientation(&path, 6).unwrap();
         let after = wic.decode(&path, None, req, &AtomicBool::new(false)).ok().unwrap();

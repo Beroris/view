@@ -2,7 +2,12 @@
 //! FreeCAD, Inventor and the rest. Unlike a mesh, a STEP file describes exact surfaces
 //! (planes, cylinders, B-splines) bounded by edges, so it's turned into triangles here, with
 //! the truck CAD kernel, finely enough that curves look smooth at the size it's shown.
+//!
+//! An assembly keeps each part once, drawn where it was modelled, and says separately where
+//! each copy of it goes. truck reads only the parts, so the assembly is read here: every part
+//! is turned into triangles once, then placed wherever the assembly uses it.
 
+use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::*;
 use truck_stepio::r#in::Table;
 
@@ -21,14 +26,26 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
     }
     let clean = tidy(&text);
     let table = Table::from_step(&clean).ok_or("View couldn't read this STEP file.")?;
-    let shells: Vec<_> = table.shell.values().filter_map(|s| table.to_compressed_shell(s).ok()).collect();
+    let shells: HashMap<u64, _> = table.shell.iter().filter_map(|(&id, s)| Some((id, table.to_compressed_shell(s).ok()?))).collect();
     if shells.is_empty() {
         return Err("There's no solid shape in this STEP file to show.".into());
     }
-    // How finely to cut curves: a small share of the part's size, whatever its units.
+    // Where each part goes. Shells the assembly doesn't mention, and every shell of a file
+    // with no assembly in it, are drawn where they are.
+    let (mut placed, mut covered) = layout(&entities(&clean));
+    if placed.is_empty() {
+        // Whatever the file says, show what's in it rather than nothing.
+        covered.clear();
+    }
+    let mut loose: Vec<u64> = shells.keys().copied().filter(|id| !covered.contains(id)).collect();
+    loose.sort_unstable();
+    placed.extend(loose.into_iter().map(|id| (id, IDENTITY)));
+    placed.retain(|(id, _)| shells.contains_key(id));
+
+    // How finely to cut curves: a small share of the parts' size, whatever its units.
     let mut lo = [f64::MAX; 3];
     let mut hi = [f64::MIN; 3];
-    for s in &shells {
+    for s in shells.values() {
         for p in &s.vertices {
             for i in 0..3 {
                 lo[i] = lo[i].min(p[i]);
@@ -39,21 +56,427 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
     let diagonal = (0..3).map(|i| (hi[i] - lo[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
     let tolerance = if diagonal.is_finite() && diagonal > 0.0 { diagonal / 20000.0 } else { 0.01 };
 
+    // Each part is cut into triangles once, however many times it's used.
+    let mut meshed: HashMap<u64, Vec<[f64; 3]>> = HashMap::new();
     let mut corners = Vec::new();
-    'shells: for s in shells {
-        let poly = s.robust_triangulation(tolerance).to_polygon();
-        let pos = poly.positions();
-        for t in poly.faces().triangle_iter() {
+    'placed: for (id, t) in placed {
+        let part = meshed.entry(id).or_insert_with(|| {
+            let poly = shells[&id].robust_triangulation(tolerance).to_polygon();
+            let pos = poly.positions();
+            poly.faces().triangle_iter().flat_map(|t| t.into_iter().map(|v| { let p = pos[v.pos]; [p[0], p[1], p[2]] }).collect::<Vec<_>>()).collect()
+        });
+        // A mirrored copy would turn its triangles inside out; swapping two corners turns them back.
+        let mirrored = det(&t) < 0.0;
+        for tri in part.chunks_exact(3) {
             if corners.len() >= max * 3 {
-                break 'shells;
+                break 'placed;
             }
-            for v in t {
-                let p = pos[v.pos];
+            let order = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+            for k in order {
+                let p = apply(&t, tri[k]);
                 corners.push([p[0] as f32, p[1] as f32, p[2] as f32]);
             }
         }
     }
     Ok(Triangles { corners, mm_per_unit: length_unit(&clean) })
+}
+
+// ---- The assembly ----
+
+/// A placement: a rotation in the first three columns and a move in the fourth.
+type Affine = [[f64; 4]; 3];
+const IDENTITY: Affine = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+/// How deep assemblies may nest, and how many parts may be placed: past either, the file is
+/// damaged or would never finish drawing.
+const MAX_DEPTH: usize = 32;
+const MAX_PLACED: usize = 200_000;
+
+fn mul(a: &Affine, b: &Affine) -> Affine {
+    let mut out = [[0.0; 4]; 3];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..3).map(|k| a[r][k] * b[k][c]).sum::<f64>() + if c == 3 { a[r][3] } else { 0.0 };
+        }
+    }
+    out
+}
+
+/// The opposite of a placement, which only turns and moves.
+fn invert(a: &Affine) -> Affine {
+    let mut out = [[0.0; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[c][r];
+        }
+        out[r][3] = -(0..3).map(|k| a[k][r] * a[k][3]).sum::<f64>();
+    }
+    out
+}
+
+fn apply(a: &Affine, p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| a[r][0] * p[0] + a[r][1] * p[1] + a[r][2] * p[2] + a[r][3])
+}
+
+fn det(a: &Affine) -> f64 {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+
+/// Each copy of each shell, and where it goes; and every shell the assembly accounts for.
+fn layout(ents: &HashMap<u64, &str>) -> (Vec<(u64, Affine)>, HashSet<u64>) {
+    let record = |id: u64| ents.get(&id).map(|r| records(r)).unwrap_or_default();
+    let simple = |id: u64, name: &str| record(id).into_iter().find(|(n, _)| *n == name).map(|(_, p)| params(p));
+
+    // Representations (a part's shape, an assembly's) and what's in them.
+    let mut items: HashMap<u64, Vec<u64>> = HashMap::new();
+    // Representations that share coordinates, joined: a part's outline and its solid, say.
+    let mut joined = Joined::default();
+    // Assembly links: the representation inside, the one it's placed in, and the two
+    // placements that say where.
+    let mut links: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    // Where assembly links are given which way round, from the product structure.
+    let mut shape_of: HashMap<u64, u64> = HashMap::new(); // a product definition's representation
+    let mut usage: Vec<(u64, u64)> = Vec::new(); // a link and the shape of the use it places
+    for (&id, rhs) in ents {
+        let recs = records(rhs);
+        if let [(name, p)] = recs[..] {
+            let p = params(p);
+            match name {
+                "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP" => {
+                    if let (Some(a), Some(b)) = (p.get(2).and_then(|s| one(s)), p.get(3).and_then(|s| one(s))) {
+                        joined.join(a, b);
+                    }
+                }
+                "SHAPE_DEFINITION_REPRESENTATION" => {
+                    if let (Some(pds), Some(rep)) = (p.first().and_then(|s| one(s)), p.get(1).and_then(|s| one(s))) {
+                        if let Some(def) = simple(pds, "PRODUCT_DEFINITION_SHAPE").and_then(|q| q.get(2).and_then(|s| one(s))) {
+                            shape_of.insert(def, rep);
+                        }
+                    }
+                }
+                "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" => {
+                    if let (Some(rel), Some(pds)) = (p.first().and_then(|s| one(s)), p.get(1).and_then(|s| one(s))) {
+                        usage.push((rel, pds));
+                    }
+                }
+                n if n.ends_with("REPRESENTATION") && !n.contains("RELATIONSHIP") && n != "DEFINITIONAL_REPRESENTATION" => {
+                    if let Some(list) = p.get(1) {
+                        items.insert(id, refs(list));
+                    }
+                }
+                _ => {}
+            }
+        } else if recs.iter().any(|(n, _)| *n == "REPRESENTATION_RELATIONSHIP") {
+            let rel = recs.iter().find(|(n, _)| *n == "REPRESENTATION_RELATIONSHIP").map(|(_, p)| params(p)).unwrap_or_default();
+            let (Some(a), Some(b)) = (rel.get(2).and_then(|s| one(s)), rel.get(3).and_then(|s| one(s))) else { continue };
+            let how = recs.iter().find(|(n, _)| *n == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").and_then(|(_, p)| params(p).first().and_then(|s| one(s)));
+            match how.and_then(|t| simple(t, "ITEM_DEFINED_TRANSFORMATION")) {
+                Some(t) => {
+                    if let (Some(i1), Some(i2)) = (t.get(2).and_then(|s| one(s)), t.get(3).and_then(|s| one(s))) {
+                        links.push((id, a, b, i1, i2));
+                    }
+                }
+                None if how.is_none() => joined.join(a, b),
+                None => {}
+            }
+        }
+    }
+    // Make sure every representation has a group, even one joined to nothing.
+    let group = |joined: &mut Joined, r: u64| joined.find(r);
+    let mut group_items: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for (&rep, list) in &items {
+        let g = group(&mut joined, rep);
+        group_items.entry(g).or_default().extend(list.iter().copied());
+    }
+
+    // Which way round each link goes, where the product structure says.
+    let mut flipped: HashSet<u64> = HashSet::new();
+    let ends: HashMap<u64, (u64, u64)> = links.iter().map(|l| (l.0, (l.1, l.2))).collect();
+    for (rel, pds) in usage {
+        let Some(nauo) = simple(pds, "PRODUCT_DEFINITION_SHAPE").and_then(|q| q.get(2).and_then(|s| one(s))) else { continue };
+        let Some(n) = simple(nauo, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") else { continue };
+        let parent = n.get(3).and_then(|s| one(s)).and_then(|d| shape_of.get(&d).copied());
+        let child = n.get(4).and_then(|s| one(s)).and_then(|d| shape_of.get(&d).copied());
+        if let Some(&(a, b)) = ends.get(&rel) {
+            let (ga, gb) = (group(&mut joined, a), group(&mut joined, b));
+            let p = parent.map(|r| group(&mut joined, r));
+            let c = child.map(|r| group(&mut joined, r));
+            if p == Some(ga) || c == Some(gb) {
+                flipped.insert(rel);
+            }
+        }
+    }
+
+    // The links as parent → (child, placement).
+    let mut children: HashMap<u64, Vec<(u64, Affine)>> = HashMap::new();
+    let mut has_parent: HashSet<u64> = HashSet::new();
+    let placement = |id: u64| axis(ents, id);
+    for &(rel, a, b, i1, i2) in &links {
+        // Unless it says otherwise, the first is the part and the second the assembly.
+        let (child, parent) = if flipped.contains(&rel) { (b, a) } else { (a, b) };
+        let (gc, gp) = (group(&mut joined, child), group(&mut joined, parent));
+        if gc == gp {
+            continue;
+        }
+        let in_child = |i| group_items.get(&gc).is_some_and(|s| s.contains(&i));
+        let in_parent = |i| group_items.get(&gp).is_some_and(|s| s.contains(&i));
+        // Only the part's: in the part and not the assembly. One placement can be in both.
+        let only_child = |i| in_child(i) && !in_parent(i);
+        let only_parent = |i| in_parent(i) && !in_child(i);
+        // The placement in the part's coordinates goes to the one in the assembly's.
+        let (from, to) = if only_child(i1) || only_parent(i2) {
+            (i1, i2)
+        } else if only_child(i2) || only_parent(i1) {
+            (i2, i1)
+        } else if child == a {
+            (i1, i2)
+        } else {
+            (i2, i1)
+        };
+        let (Some(f), Some(t)) = (placement(from), placement(to)) else { continue };
+        children.entry(gp).or_default().push((gc, mul(&t, &invert(&f))));
+        has_parent.insert(gc);
+    }
+    // Copies placed with a mapped item, in the representation that holds it.
+    let mut solids: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut groups: Vec<u64> = group_items.keys().copied().collect();
+    groups.sort_unstable();
+    for &g in &groups {
+        let mut shells = Vec::new();
+        let mut list: Vec<u64> = group_items[&g].iter().copied().collect();
+        list.sort_unstable();
+        for item in list {
+            for (name, p) in record(item) {
+                let p = params(p);
+                match name {
+                    "MANIFOLD_SOLID_BREP" | "FACETED_BREP" | "BREP_WITH_VOIDS" | "SHELL_BASED_SURFACE_MODEL" => {
+                        // A hollow's shell is given turned inside out, as an oriented shell of
+                        // the shell itself.
+                        let inner = |s: u64| match record(s).first() {
+                            Some(&(n, q)) if n.starts_with("ORIENTED_") => params(q).get(2).and_then(|r| one(r)).unwrap_or(s),
+                            _ => s,
+                        };
+                        shells.extend(p.iter().skip(1).flat_map(|s| refs(s)).map(inner));
+                    }
+                    "CLOSED_SHELL" | "OPEN_SHELL" => shells.push(item),
+                    "MAPPED_ITEM" => {
+                        let map = p.get(1).and_then(|s| one(s)).and_then(|m| simple(m, "REPRESENTATION_MAP"));
+                        let (Some(map), Some(to)) = (map, p.get(2).and_then(|s| one(s))) else { continue };
+                        let (Some(from), Some(rep)) = (map.first().and_then(|s| one(s)), map.get(1).and_then(|s| one(s))) else { continue };
+                        let (Some(f), Some(t)) = (placement(from), placement(to)) else { continue };
+                        let gc = group(&mut joined, rep);
+                        if gc != g {
+                            children.entry(g).or_default().push((gc, mul(&t, &invert(&f))));
+                            has_parent.insert(gc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !shells.is_empty() {
+            solids.insert(g, shells);
+        }
+    }
+
+    // What's drawn from the top: assemblies, and the shapes of products, that nothing places.
+    // A representation of neither (one made for working out a part's weight, say, which
+    // repeats its solid) isn't drawn on its own, unless the file names no products at all.
+    let products: HashSet<u64> = shape_of.values().map(|&r| group(&mut joined, r)).collect();
+    let top = |g: &u64| !has_parent.contains(g) && (products.is_empty() || products.contains(g) || children.contains_key(g));
+    let mut placed = Vec::new();
+    let mut steps = 0;
+    for &g in groups.iter().filter(|g| top(g)) {
+        walk(g, IDENTITY, &mut vec![], &solids, &children, &mut placed, &mut steps);
+    }
+    // Shells drawn somewhere; any others are drawn where they are.
+    let covered = placed.iter().map(|p| p.0).collect();
+    (placed, covered)
+}
+
+/// Place a group and everything in it. `path` is the groups it's inside: a damaged file can
+/// have assemblies that hold each other, and one already on the way down isn't gone into
+/// again. `steps` counts the groups visited, so even a huge web of them stops.
+fn walk(g: u64, t: Affine, path: &mut Vec<u64>, solids: &HashMap<u64, Vec<u64>>, children: &HashMap<u64, Vec<(u64, Affine)>>, out: &mut Vec<(u64, Affine)>, steps: &mut usize) {
+    *steps += 1;
+    if *steps > MAX_PLACED {
+        return;
+    }
+    for &s in solids.get(&g).into_iter().flatten() {
+        if out.len() < MAX_PLACED {
+            out.push((s, t));
+        }
+    }
+    if path.len() < MAX_DEPTH && out.len() < MAX_PLACED {
+        path.push(g);
+        for (c, e) in children.get(&g).into_iter().flatten() {
+            if !path.contains(c) {
+                walk(*c, mul(&t, e), path, solids, children, out, steps);
+            }
+        }
+        path.pop();
+    }
+}
+
+/// An AXIS2_PLACEMENT_3D: where it is, its Z axis and its X axis.
+fn axis(ents: &HashMap<u64, &str>, id: u64) -> Option<Affine> {
+    let (name, p) = records(ents.get(&id)?).into_iter().next()?;
+    if name != "AXIS2_PLACEMENT_3D" {
+        return None;
+    }
+    let p = params(p);
+    let numbers = |id: Option<u64>, name: &str| -> Option<[f64; 3]> {
+        let (n, q) = records(ents.get(&id?)?).into_iter().next()?;
+        if n != name {
+            return None;
+        }
+        let v: Vec<f64> = params(params(q).get(1)?.trim_start_matches('(').trim_end_matches(')')).iter().filter_map(|s| s.parse().ok()).collect();
+        let at = |i: usize| if i < v.len() { v[i] } else { 0.0 };
+        (!v.is_empty()).then(|| [v[0], at(1), at(2)])
+    };
+    let origin = numbers(p.get(1).and_then(|s| one(s)), "CARTESIAN_POINT")?;
+    let norm = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l > 1e-12).then(|| v.map(|x| x / l))
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let z = numbers(p.get(2).and_then(|s| one(s)), "DIRECTION").and_then(norm).unwrap_or([0.0, 0.0, 1.0]);
+    let want = numbers(p.get(3).and_then(|s| one(s)), "DIRECTION").unwrap_or([1.0, 0.0, 0.0]);
+    // X is the asked-for direction made square to Z; failing that, any direction that is.
+    let square = |v: [f64; 3]| norm(std::array::from_fn(|i| v[i] - dot(v, z) * z[i]));
+    let x = square(want).or_else(|| square([1.0, 0.0, 0.0])).or_else(|| square([0.0, 1.0, 0.0]))?;
+    let y = cross(z, x);
+    Some(std::array::from_fn(|r| [x[r], y[r], z[r], origin[r]]))
+}
+
+// ---- Reading entities ----
+
+/// Every entity, by number: what follows `#n=`.
+fn entities(s: &str) -> HashMap<u64, &str> {
+    let mut out = HashMap::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (i, c) in s.bytes().enumerate() {
+        if c == b'\'' {
+            quoted = !quoted;
+        } else if c == b';' && !quoted {
+            if let Some((n, rhs)) = s[start..i].trim().strip_prefix('#').and_then(|e| e.split_once('=')) {
+                if let Ok(n) = n.trim().parse() {
+                    out.insert(n, rhs.trim());
+                }
+            }
+            start = i + 1;
+        }
+    }
+    out
+}
+
+/// Where the bracket opened at `open` closes, skipping quoted text.
+fn close(s: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut quoted) = (0usize, false);
+    for (i, &c) in s.iter().enumerate().skip(open) {
+        match c {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An entity's records, by name, with what's in their brackets: one for `NAME(…)`, several
+/// for a complex entity, `(A(…)B(…))`.
+fn records(rhs: &str) -> Vec<(&str, &str)> {
+    let b = rhs.as_bytes();
+    let (mut at, end) = if b.first() == Some(&b'(') { (1, close(b, 0).unwrap_or(b.len())) } else { (0, b.len()) };
+    let mut out = Vec::new();
+    while at < end {
+        let Some(open) = rhs[at..end].find('(').map(|o| at + o) else { break };
+        let Some(shut) = close(b, open) else { break };
+        out.push((rhs[at..open].trim(), &rhs[open + 1..shut]));
+        at = shut + 1;
+    }
+    out
+}
+
+/// The parameters inside a record's brackets, split at the commas between them.
+fn params(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut quoted, mut start) = (Vec::new(), 0i32, false, 0);
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => depth -= 1,
+            b',' if !quoted && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !s.trim().is_empty() {
+        out.push(s[start..].trim());
+    }
+    out
+}
+
+/// Every `#n` in some text, outside quotes.
+fn refs(s: &str) -> Vec<u64> {
+    let b = s.as_bytes();
+    let (mut out, mut quoted, mut i) = (Vec::new(), false, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\'' => quoted = !quoted,
+            b'#' if !quoted => {
+                let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if let Ok(n) = s[i + 1..i + 1 + digits].parse() {
+                    out.push(n);
+                }
+                i += digits;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A parameter that is a single `#n`.
+fn one(s: &str) -> Option<u64> {
+    s.trim().strip_prefix('#')?.parse().ok()
+}
+
+/// Representations that share coordinates, as groups.
+#[derive(Default)]
+struct Joined(HashMap<u64, u64>);
+
+impl Joined {
+    fn find(&mut self, r: u64) -> u64 {
+        let mut root = r;
+        while let Some(&up) = self.0.get(&root).filter(|&&up| up != root) {
+            root = up;
+        }
+        // Point everything on the way straight at the root, so long chains stay quick.
+        let mut at = r;
+        while at != root {
+            let up = self.0.insert(at, root).unwrap_or(root);
+            at = up;
+        }
+        root
+    }
+
+    fn join(&mut self, a: u64, b: u64) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.0.insert(ra.max(rb), ra.min(rb));
+        }
+    }
 }
 
 /// What the parser needs: comments and white space (outside quoted text) taken out, and empty
@@ -134,5 +557,111 @@ mod tests {
         assert_eq!(length_unit("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));"), 1.0);
         assert_eq!(length_unit("#9=(CONVERSION_BASED_UNIT('INCH',#8)LENGTH_UNIT()NAMED_UNIT(#7));"), 25.4);
         assert_eq!(length_unit("nothing"), 1.0);
+    }
+
+    /// A one-millimetre cube, as a part on its own.
+    const CUBE: &str = include_str!("../tests/cube.step");
+
+    fn bounds(t: &Triangles) -> ([f32; 3], [f32; 3]) {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for c in &t.corners {
+            for i in 0..3 {
+                lo[i] = lo[i].min(c[i]);
+                hi[i] = hi[i].max(c[i]);
+            }
+        }
+        (lo, hi)
+    }
+
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
+    }
+
+    /// The cube part as an assembly would hold it, and an assembly with `extra` in it.
+    fn assembly(extra: &str) -> String {
+        let parts = "#2000=SHAPE_REPRESENTATION('part',(#2001),#11);\n\
+            #2001=AXIS2_PLACEMENT_3D('',#2002,#2003,#2004);\n\
+            #2002=CARTESIAN_POINT('',(0.,0.,0.));\n#2003=DIRECTION('',(0.,0.,1.));\n#2004=DIRECTION('',(1.,0.,0.));\n\
+            #2005=SHAPE_REPRESENTATION_RELATIONSHIP('','',#2000,#10);\n\
+            #2010=SHAPE_REPRESENTATION('assembly',(#2011,#2012,#2013),#11);\n\
+            #2011=AXIS2_PLACEMENT_3D('',#2002,#2003,#2004);\n\
+            #2012=AXIS2_PLACEMENT_3D('',#2014,#2003,#2004);\n#2014=CARTESIAN_POINT('',(10.,0.,0.));\n\
+            #2013=AXIS2_PLACEMENT_3D('',#2015,#2003,#2016);\n#2015=CARTESIAN_POINT('',(0.,20.,0.));\n#2016=DIRECTION('',(0.,1.,0.));\n";
+        let at = CUBE.rfind("ENDSEC;").unwrap();
+        format!("{}{parts}{extra}{}", &CUBE[..at], &CUBE[at..])
+    }
+
+    #[test]
+    fn a_part_on_its_own_stays_where_it_is() {
+        let t = read(CUBE.as_bytes(), 1_000_000).unwrap();
+        assert_eq!(t.corners.len(), 12 * 3);
+        assert_eq!(bounds(&t), ([0.0; 3], [1.0; 3]));
+    }
+
+    #[test]
+    fn an_assembly_places_each_copy_of_a_part() {
+        // Two copies: one moved along X, one turned a quarter about Z and moved along Y. The
+        // second link names its placements the other way round, as some programs write them.
+        let links = "#2020=(REPRESENTATION_RELATIONSHIP('','',#2000,#2010)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#2021)SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+            #2021=ITEM_DEFINED_TRANSFORMATION('','',#2001,#2012);\n\
+            #2030=(REPRESENTATION_RELATIONSHIP('','',#2000,#2010)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#2031)SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+            #2031=ITEM_DEFINED_TRANSFORMATION('','',#2013,#2001);\n";
+        let t = read(assembly(links).as_bytes(), 1_000_000).unwrap();
+        assert_eq!(t.corners.len(), 2 * 12 * 3, "each copy once, and none left at the part's own place");
+        let (lo, hi) = bounds(&t);
+        assert!(near(lo, [-1.0, 0.0, 0.0]) && near(hi, [11.0, 21.0, 1.0]), "{lo:?} {hi:?}");
+        // Nothing at the part's own place, between the two copies.
+        assert!(t.corners.iter().all(|c| c[0] >= 9.99 || c[1] >= 19.99));
+    }
+
+    /// A link placing representation `child` in `parent`, numbered `n` (and `n + 1`).
+    fn link(n: u32, child: u32, parent: u32, from: u32, to: u32) -> String {
+        format!("#{n}=(REPRESENTATION_RELATIONSHIP('','',#{child},#{parent})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());
+#{}=ITEM_DEFINED_TRANSFORMATION('','',#{from},#{to});
+", n + 1, n + 1)
+    }
+
+    #[test]
+    fn a_placement_in_both_still_goes_the_right_way() {
+        // The part's own placement is listed in the assembly too, as some programs do.
+        let links = String::from("#2050=SHAPE_REPRESENTATION('assembly',(#2001,#2013),#11);
+") + &link(2051, 2000, 2050, 2013, 2001);
+        let (lo, hi) = bounds(&read(assembly(&links).as_bytes(), 1_000_000).unwrap());
+        assert!(near(lo, [-1.0, 20.0, 0.0]) && near(hi, [0.0, 21.0, 1.0]), "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn assemblies_that_hold_each_other_still_finish() {
+        // Two assemblies each holding the other twice, which would be 2^32 paths, with the cube
+        // in the first, 10 along X. The top holds that loop and, beside it, the cube turned
+        // and 20 along Y: both copies must be drawn, each where it's placed.
+        let mut links = String::from("#2060=SHAPE_REPRESENTATION('a',(#2011),#11);
+#2061=SHAPE_REPRESENTATION('b',(#2011),#11);
+#2072=SHAPE_REPRESENTATION('top',(#2011,#2013),#11);
+");
+        for (n, child, parent) in [(2062, 2060, 2061), (2064, 2060, 2061), (2066, 2061, 2060), (2068, 2061, 2060), (2074, 2060, 2072)] {
+            links += &link(n, child, parent, 2011, 2011);
+        }
+        links += &link(2070, 2000, 2060, 2001, 2012);
+        links += &link(2076, 2000, 2072, 2001, 2013);
+        let start = std::time::Instant::now();
+        let t = read(assembly(&links).as_bytes(), 1_000_000).unwrap();
+        assert!(start.elapsed().as_secs() < 10);
+        assert_eq!(t.corners.len(), 2 * 12 * 3);
+        let (lo, hi) = bounds(&t);
+        assert!(near(lo, [-1.0, 0.0, 0.0]) && near(hi, [11.0, 21.0, 1.0]), "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn mapped_items_place_copies_too() {
+        let mapped = "#2040=SHAPE_REPRESENTATION('assembly',(#2011,#2041),#11);\n\
+            #2041=MAPPED_ITEM('',#2042,#2012);\n#2042=REPRESENTATION_MAP(#2001,#2000);\n";
+        let t = read(assembly(mapped).as_bytes(), 1_000_000).unwrap();
+        // The assembly from the other test is still in the file but places nothing: only the
+        // mapped copy, at 10 along X.
+        let (lo, hi) = bounds(&t);
+        assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [11.0, 1.0, 1.0]), "{lo:?} {hi:?}");
+        assert_eq!(t.corners.len(), 12 * 3);
     }
 }

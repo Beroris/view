@@ -10,8 +10,11 @@ use crate::theme::{Palette, Rgb};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use view_core::kind::{DocKind, Kind, Lang, TextKind};
+use view_core::settings::Transparency;
+use view_core::svg::Drawing;
 use view_core::markdown::{self, Block, Run};
 use view_core::picture::Bitmap;
 use view_core::slides::{self, Deck, ItemKind, Paint};
@@ -51,6 +54,15 @@ pub enum Suits {
     Slides(f32),
     /// A list this tall, in DIPs.
     List(f32),
+    /// A drawing this wide and tall, in DIPs.
+    Picture(f32, f32),
+}
+
+/// How many times its own size a small drawing is shown at, at most, to fit the window: 4, or
+/// whatever makes it 480 DIPs across. It's all curves, so it stays sharp, but an icon filling
+/// the screen is no way to look at one.
+pub fn drawing_reach(w: f32, h: f32) -> f32 {
+    (480.0 / w.max(h).max(1.0)).max(4.0)
 }
 
 pub enum Source {
@@ -60,8 +72,11 @@ pub enum Source {
     Table(Vec<Vec<String>>),
     /// PowerPoint slides, with their pictures decoded.
     Slides { deck: Deck, pictures: Vec<Option<Bitmap>> },
-    /// What's in a zip.
+    /// What's in a zip, or an archive of another kind.
     Archive(Tree),
+    /// An SVG, as the picture it draws: with it, a first drawing of it to show at once, and
+    /// how light what it draws is, from 0 to 1, for choosing what goes behind it.
+    Drawing { drawing: Arc<Drawing>, first: Option<Bitmap>, light: f32 },
 }
 
 struct Loaded {
@@ -125,7 +140,16 @@ pub struct Doc {
     other: Option<Source>,
     /// The text is showing, not the laid-out view.
     as_text: bool,
-    /// A PDF's zoom: 1 has its pages as wide as the window.
+    /// An SVG's drawing on the GPU, with the width it was drawn for; the size one is being
+    /// drawn at now, and where it will arrive; and the last width that did.
+    drawn: Option<(u32, Texture)>,
+    drawing: Option<(u32, Receiver<(u32, Option<Bitmap>)>)>,
+    tried: u32,
+    /// The window told when a drawing is ready.
+    hwnd: isize,
+    /// What goes behind the clear parts of a drawing: the setting for pictures.
+    pub backing: Transparency,
+    /// A PDF's zoom, or a drawing's: 1 has it fitted to the window.
     zoom: f32,
     /// Where zooming was about, to keep it in place once laid out again: the page, how far
     /// across and down it as shares, and the point in the view it was under.
@@ -166,6 +190,7 @@ struct Finding {
 
 impl Doc {
     pub fn open(path: &Path, kind: Kind, hwnd: HWND) -> Doc {
+        let window = hwnd.0 as isize;
         let state = match kind {
             Kind::Pdf => State::PdfLoading(pdf::open(path.to_path_buf(), hwnd, WM_DOC)),
             Kind::Text(_) | Kind::Document(_) => {
@@ -188,7 +213,7 @@ impl Doc {
             }
             _ => State::Failed("View can't show this file.".into()),
         };
-        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false, zoom: 1.0, anchor: None }
+        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false, drawn: None, drawing: None, tried: 0, hwnd: window, backing: Transparency::Checkerboard, zoom: 1.0, anchor: None }
     }
 
     /// For a file with two views, whether its text is the one showing. `None` for a file
@@ -218,6 +243,20 @@ impl Doc {
     /// Take what the loading threads have finished. True if the document changed shape (it
     /// opened, or failed), so the window may want a new size.
     pub fn poll(&mut self, gpu: Option<&Gpu>) -> bool {
+        // A drawing, drawn at the size it's showing at.
+        if let Some((_, rx)) = &self.drawing {
+            match rx.try_recv() {
+                Ok((width, bitmap)) => {
+                    self.drawing = None;
+                    self.tried = width;
+                    if let Some(t) = bitmap.and_then(|b| gpu.and_then(|g| g.upload(&b))) {
+                        self.drawn = Some((width, t));
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.drawing = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         match &mut self.state {
             State::Loading(rx) => match rx.try_recv() {
                 Ok(l) => {
@@ -317,6 +356,11 @@ impl Doc {
         matches!(self.state, State::Text(Source::Table(_)))
     }
 
+    /// It can be zoomed: a PDF, or a drawing.
+    pub fn zooms(&self) -> bool {
+        self.is_pdf() || matches!(self.state, State::Text(Source::Drawing { .. }))
+    }
+
     /// The window size that suits it, in DIPs, for slides and zips: slides by their shape
     /// (height over width), a zip by how many lines it shows.
     pub fn suits(&self) -> Option<Suits> {
@@ -326,6 +370,10 @@ impl Doc {
                 // Room for what's inside, so opening a folder doesn't leave it cramped.
                 let lines = tree.nodes.len().clamp(4, 14) as f32;
                 Some(Suits::List((PAD_TOP + LIST_HEAD + lines * ROW_H + PAD_BOTTOM).clamp(260.0, 640.0)))
+            }
+            State::Text(Source::Drawing { drawing, .. }) => {
+                let (w, h) = drawing.size();
+                Some(Suits::Picture(w, h))
             }
             _ => None,
         }
@@ -396,6 +444,8 @@ impl Doc {
         self.laid = None;
         if device_lost {
             self.textures.clear();
+            self.drawn = None;
+            self.tried = 0;
             if let State::Pdf { textures, asked, .. } = &mut self.state {
                 textures.clear();
                 asked.clear();
@@ -419,9 +469,11 @@ impl Doc {
         (self.scroll, self.scroll_x) = self.target;
     }
 
-    /// Dragging moves it: a table with more to see, since its text isn't there to select.
+    /// Dragging moves it: a table with more to see, since its text isn't there to select, or
+    /// a drawing zoomed past the window.
     pub fn draggable(&self) -> bool {
-        !self.selectable() && self.laid.as_ref().is_some_and(|l| l.grid.is_some() && (l.wide > self.view.0 + 1.0 || l.height > self.view.1 + 1.0))
+        let drawing = matches!(self.state, State::Text(Source::Drawing { .. }));
+        !self.selectable() && self.laid.as_ref().is_some_and(|l| (l.grid.is_some() || drawing) && (l.wide > self.view.0 + 1.0 || l.height > self.view.1 + 1.0))
     }
 
     /// All of its height is on screen, so the wheel has nothing to do but go sideways.
@@ -639,10 +691,15 @@ impl Doc {
         }
     }
 
-    /// How big a PDF's pages are shown, against their real size: 1 is 100%.
+    /// How big a PDF's pages, or a drawing, are shown, against their real size: 1 is 100%.
     pub fn pdf_zoom(&self) -> Option<f32> {
-        let (State::Pdf { pages, .. }, Some(laid)) = (&self.state, &self.laid) else { return None };
-        let (&(dw, _), r) = (pages.first()?, laid.pages.first()?);
+        let laid = self.laid.as_ref()?;
+        let dw = match &self.state {
+            State::Pdf { pages, .. } => pages.first()?.0,
+            State::Text(Source::Drawing { drawing, .. }) => drawing.size().0,
+            _ => return None,
+        };
+        let r = laid.pages.first()?;
         // Laid out at the zoom of a moment ago, perhaps: as it will be at this one.
         Some((r.right - r.left) * self.zoom / laid.zoom / (dw * laid.scale).max(1.0))
     }
@@ -650,7 +707,7 @@ impl Doc {
     /// Zoom a PDF by `factor`, keeping the point `at` in the window (or the middle of the view)
     /// where it is. `fit` goes back to pages as wide as the window instead.
     pub fn zoom_by(&mut self, factor: f32, at: Option<(f32, f32)>, fit: bool) {
-        let (State::Pdf { .. }, Some(laid)) = (&self.state, &self.laid) else { return };
+        let (true, Some(laid)) = (self.zooms(), &self.laid) else { return };
         let (vx, vy) = match at {
             Some((x, y)) => ((x - self.origin.0).clamp(0.0, self.view.0), (y - self.origin.1).clamp(0.0, self.view.1)),
             None => (self.view.0 / 2.0, self.view.1 / 2.0),
@@ -675,7 +732,7 @@ impl Doc {
 
     /// Zoomed in or out from fitting the window.
     pub fn zoomed(&self) -> bool {
-        self.is_pdf() && self.zoom != 1.0
+        self.zooms() && self.zoom != 1.0
     }
 
     /// Scroll to the top of page `n`, counting from 1.
@@ -911,7 +968,7 @@ impl Doc {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         self.view = (w, h);
         self.origin = (r.left, r.top);
-        let fresh = self.laid.as_ref().is_some_and(|l| (l.width - w).abs() < 0.5 && l.scale == s && l.dark == p.dark && l.zoom == self.zoom);
+        let fresh = self.laid.as_ref().is_some_and(|l| (l.width - w).abs() < 0.5 && l.scale == s && l.dark == p.dark && l.zoom == self.zoom && (l.tall == 0.0 || (l.tall - h).abs() < 0.5));
         if !fresh {
             // Laid out again at a new size: stay the same share of the way down.
             let share = self.laid.as_ref().filter(|l| l.height > 0.0).map(|l| (self.target.0 / l.height, self.target.1 / l.wide.max(1.0)));
@@ -1031,6 +1088,54 @@ impl Doc {
         if let (Some(grid), State::Text(Source::Table(rows))) = (&mut laid.grid, &self.state) {
             grid.draw(gpu, text, p, rows, s, sy, h, sx, w);
         }
+        if let (State::Text(Source::Drawing { drawing, first, light }), Some(&pr)) = (&self.state, laid.pages.first()) {
+            let (pw, ph) = (pr.right - pr.left, pr.bottom - pr.top);
+            // Behind its clear parts goes what goes behind a picture's. But a checkerboard
+            // that would hide the drawing (dark lines on the dark one, say) gives way to
+            // the other one.
+            match self.backing {
+                Transparency::Checkerboard => {
+                    let dark = (p.checker.0).0 < 128;
+                    let (a, b) = if dark && *light < 0.3 {
+                        (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD8, 0xD8, 0xDC))
+                    } else if !dark && *light > 0.8 {
+                        (Rgb(0x2A, 0x2A, 0x2F), Rgb(0x3A, 0x3A, 0x40))
+                    } else {
+                        p.checker
+                    };
+                    gpu.checkerboard(pr, (8.0 * s).round() as u32, (a.0, a.1, a.2), (b.0, b.1, b.2), 1.0);
+                }
+                Transparency::White => gpu.fill(pr, Rgb(255, 255, 255).d2d(1.0)),
+                Transparency::Black => gpu.fill(pr, Rgb(0, 0, 0).d2d(1.0)),
+                Transparency::Backdrop => {}
+            }
+            if self.drawn.is_none() {
+                self.drawn = first.as_ref().and_then(|b| gpu.upload(b)).map(|t| (0, t));
+            }
+            if let Some((_, t)) = &self.drawn {
+                gpu.draw_texture(t, pr, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, 1.0);
+            }
+            // Drawn again at just the size it's showing at, so it's sharp at any zoom; up to
+            // a point, past which the biggest is stretched. One at a time: while one's being
+            // drawn, the last is stretched to fit.
+            let k = (8192.0 / pw.max(ph)).min((16_000_000.0 / (pw * ph).max(1.0)).sqrt()).min(1.0);
+            let (rw, rh) = (((pw * k).round() as u32).max(1), ((ph * k).round() as u32).max(1));
+            if self.drawing.is_none() && self.tried != rw && self.drawn.as_ref().map(|(w, _)| *w) != Some(rw) {
+                let (send, recv) = channel();
+                let (drawing, hwnd) = (Arc::clone(drawing), self.hwnd);
+                let spawned = std::thread::Builder::new().name("svg".into()).spawn(move || {
+                    let bitmap = drawing.render(rw, rh);
+                    if send.send((rw, bitmap)).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DOC, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
+                if spawned.is_ok() {
+                    self.drawing = Some((rw, recv));
+                }
+            }
+        }
         if let State::Text(Source::Archive(tree)) = &self.state {
             let hover = self.hover.map(|(hx, hy)| (hx - r.left + sx, hy - r.top + sy));
             draw_rows(laid, tree, &self.rows, &self.open, hover, gpu, text, p, sy, h, w);
@@ -1143,7 +1248,7 @@ impl Doc {
 
     fn lay_out(&self, gpu: &Gpu, text: &Text, p: &Palette, w: f32, s: f32) -> Option<Laid> {
         let mut l = Lay { text, gpu, s, p, pieces: Vec::new(), brushes: HashMap::new() };
-        let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
+        let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, tall: 0.0, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
         let x = (PAD_X * s).round();
         let inner = (w - x * 2.0).max(40.0 * s);
         let mut y = (PAD_TOP * s).round();
@@ -1201,6 +1306,23 @@ impl Doc {
                         y += th;
                     }
                 }
+            }
+            State::Text(Source::Drawing { drawing, .. }) => {
+                // Fitted to the window under its name, in the middle of it; a small one
+                // bigger than it is, up to a point. Zoomed past the window, it scrolls.
+                let (dw, dh) = drawing.size();
+                let m = x;
+                let (aw, ah) = (inner, (self.view.1 - y - m).max(40.0 * s));
+                let fit = (aw / dw).min(ah / dh).min(drawing_reach(dw, dh) * s);
+                let k = fit * self.zoom;
+                let (pw, ph) = ((dw * k).round().max(1.0), (dh * k).round().max(1.0));
+                laid.wide = laid.wide.max(pw + m * 2.0);
+                laid.height = (y + ph + m).max(self.view.1);
+                laid.tall = self.view.1;
+                let left = ((laid.wide - pw) / 2.0).round();
+                let top = y + ((laid.height - y - m - ph) / 2.0).round();
+                laid.pages.push(rect(left, top, pw, ph));
+                return Some(laid);
             }
             State::Text(Source::Table(rows)) => {
                 let grid = Grid::measure(text, rows, x, y, s);
@@ -1266,8 +1388,28 @@ fn load_text(path: &Path, kind: TextKind) -> Loaded {
     // Markdown and web pages have two views: laid out to read, and the text they're written in.
     let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let page = matches!(extension.as_str(), "html" | "htm" | "xhtml") && matches!(kind, TextKind::Code(_));
+    // So does an SVG: the picture it draws, and the code that draws it.
+    let drawing = if extension == "svg" && matches!(kind, TextKind::Code(_)) {
+        // All of the file, when the text shown is only its start.
+        let whole = if cut && len <= view_core::svg::MAX_BYTES { std::fs::read(path).ok() } else { None };
+        let data = whole.as_deref().unwrap_or(&bytes);
+        if cut && whole.is_none() { None } else { Drawing::parse(data).ok() }
+    } else {
+        None
+    };
     let mut as_text = None;
     let source = match kind {
+        TextKind::Code(lang) if drawing.is_some() => {
+            let drawing = Arc::new(drawing.unwrap());
+            // A first go at it, to show at once; the window asks for it at its own size after.
+            let (w, h) = drawing.size();
+            let k = 1024.0 / w.max(h);
+            let first = drawing.render(((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1));
+            let light = first.as_ref().map_or(0.5, lightness);
+            let t = lines(text);
+            as_text = Some(Source::Code { spans: textfile::highlight(&t, lang), text: t, numbers: true });
+            Source::Drawing { drawing, first, light }
+        }
         TextKind::Markdown => {
             let blocks = markdown::parse(&text);
             let t = lines(text);
@@ -1319,9 +1461,61 @@ fn load_text(path: &Path, kind: TextKind) -> Loaded {
     Loaded { source: Ok(source), note, text: as_text }
 }
 
-/// A Word, Excel or PowerPoint file, or a zip, read for the preview.
+/// How light what a drawing draws is, from 0 (black) to 1 (white), going by how much of each
+/// pixel is there at all. Half when it draws nothing.
+fn lightness(b: &Bitmap) -> f32 {
+    let (mut light, mut there) = (0.0f64, 0.0f64);
+    for px in b.data.chunks_exact(4) {
+        // Blue, green, red, each already scaled by how solid the pixel is.
+        light += 0.0722 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.2126 * px[2] as f64;
+        there += px[3] as f64;
+    }
+    if there > 0.0 { (light / there) as f32 } else { 0.5 }
+}
+
+/// How long listing an archive may take. Only a big tarball packed whole comes near it: its
+/// names are spread all through it.
+const ARCHIVE_TIME: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// An archive that isn't a zip, listed. `None` if it doesn't start like one View knows, which
+/// leaves it to be tried as a zip.
+fn load_archive(path: &Path) -> Option<Loaded> {
+    use view_core::archive::{self, Problem};
+    let fail = |e: &str| Some(Loaded { source: Err(e.to_string()), note: None, text: None });
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let limits = archive::Limits { deadline: Some(Instant::now() + ARCHIVE_TIME), local: &crate::util::local_stamp };
+    match archive::list(&mut file, &name, &limits) {
+        Ok(l) if l.items.is_empty() => fail("This archive is empty."),
+        Ok(l) => {
+            let tree = view_core::zip::tree_of(&l.items, len, 50_000);
+            let note = l.partial.then(|| "This may not be all of it: View stopped reading part of the way through.".to_string());
+            Some(Loaded { source: Ok(Source::Archive(tree)), note, text: None })
+        }
+        Err(Problem::Locked) => fail("This archive is locked with a password, so even the names in it can't be read."),
+        Err(Problem::Damaged) => fail("This archive is damaged or incomplete."),
+        Err(Problem::Unknown) => None,
+    }
+}
+
+/// A Word, Excel or PowerPoint file, or an archive, read for the preview.
 fn load_document(path: &Path, kind: DocKind) -> Loaded {
     let fail = |e: String| Loaded { source: Err(e), note: None, text: None };
+    // Archives are read a little at a time, so their size doesn't matter. A zip is told last:
+    // its list is at its end, and anything may come before it.
+    if kind == DocKind::Archive {
+        if let Some(loaded) = load_archive(path) {
+            return loaded;
+        }
+        let tree = std::fs::File::open(path).ok().and_then(|f| view_core::zip::tree_from(&mut std::io::BufReader::new(f), 50_000));
+        return match tree {
+            Some(t) if t.nodes.is_empty() => fail("This zip is empty.".into()),
+            Some(t) => Loaded { source: Ok(Source::Archive(t)), note: None, text: None },
+            None if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) => fail("This zip is damaged, or isn't really a zip.".into()),
+            None => fail("This isn't an archive View can read, or it's damaged.".into()),
+        };
+    }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > 1 << 30) {
         return fail("This file is too big to preview.".into());
     }
@@ -1361,11 +1555,7 @@ fn load_document(path: &Path, kind: DocKind) -> Loaded {
             }
             Err(e) => fail(e),
         },
-        DocKind::Archive => match view_core::zip::tree(&data, 50_000) {
-            Some(t) if t.nodes.is_empty() => fail("This zip is empty.".into()),
-            Some(t) => Loaded { source: Ok(Source::Archive(t)), note: None, text: None },
-            None => fail("This zip is damaged, or isn't really a zip.".into()),
-        },
+        DocKind::Archive => unreachable!("archives are listed above"),
     }
 }
 
@@ -1603,6 +1793,9 @@ enum Piece {
 
 struct Laid {
     width: f32,
+    /// The window's height it was laid out for, for a drawing, which is fitted to it; 0 for
+    /// everything else, which only goes by the width.
+    tall: f32,
     scale: f32,
     dark: bool,
     zoom: f32,

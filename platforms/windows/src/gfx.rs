@@ -254,6 +254,19 @@ impl Gpu {
         true
     }
 
+    /// Let the scene layer go if the frame just shown didn't draw into it: no glass panel is up,
+    /// so it's a window-sized bitmap (33 MB at 4K) held for nothing. It's made again, once, when
+    /// a panel next appears.
+    pub fn release_unused_scene(&mut self) {
+        if self.scene.is_none() || self.scene_used.get() {
+            return;
+        }
+        self.scene = None;
+        if let Some((border, _, _)) = &self.blur {
+            unsafe { border.SetInput(0, None::<&ID2D1Image>, true) };
+        }
+    }
+
     /// Done with the kept scene.
     pub fn drop_kept(&mut self) {
         self.kept = None;
@@ -476,6 +489,22 @@ impl Gpu {
             y += th;
         }
         Some(Texture { width: w, height: h, tiles })
+    }
+
+    /// Put new pixels of the same size into a texture that is one bitmap, rather than making a
+    /// new one: for an animation's frames. `false` if it can't, and a new one is needed.
+    pub fn refill(&self, t: &Texture, b: &Bitmap) -> bool {
+        if t.width != b.width || t.height != b.height || t.tiles.len() != 1 {
+            return false;
+        }
+        unsafe { t.tiles[0].bitmap.CopyFromMemory(None, b.data.as_ptr() as *const _, b.width * 4) }.is_ok()
+    }
+
+    /// A frame's pixels on the GPU: in `slot`'s own bitmap if it's the same size, else a new one.
+    pub fn upload_into(&self, slot: &mut Option<Texture>, b: &Bitmap) {
+        if !slot.as_ref().is_some_and(|t| self.refill(t, b)) {
+            *slot = self.upload(b);
+        }
     }
 
     /// A Direct2D bitmap over a Direct3D texture, sharing its memory: for video frames.

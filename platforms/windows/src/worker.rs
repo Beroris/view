@@ -220,8 +220,8 @@ fn run(wic: Option<&Wic>, job: &Job, cancel: &AtomicBool) -> Option<Done> {
         Task::Metadata => finish(Quality::Full, Output::Camera(view_core::metadata::read(&job.path))),
         Task::Decode(quality) => {
             let req = match quality {
-                Quality::Screen => Request { max_width: job.screen.0, max_height: job.screen.1, max_pixels: job.max_pixels, slack: 2.25 },
-                Quality::Full => Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0 },
+                Quality::Screen => Request { max_width: job.screen.0, max_height: job.screen.1, max_pixels: job.max_pixels, slack: 2.25, background: job.priority > 12 },
+                Quality::Full => Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false },
             };
             match decode(wic, &job.path, req, cancel) {
                 Ok(p) => {
@@ -236,7 +236,7 @@ fn run(wic: Option<&Wic>, job: &Job, cancel: &AtomicBool) -> Option<Done> {
             }
         }
         Task::Copy => {
-            let req = Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0 };
+            let req = Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false };
             match decode(wic, &job.path, req, cancel) {
                 Ok(p) => {
                     let f = &p.frames[0].bitmap;
@@ -270,12 +270,19 @@ pub fn decode(wic: Option<&Wic>, path: &Path, req: Request, cancel: &AtomicBool)
     }
     let own = sniffed.filter(|&f| view_core::decode::handles(f, &head, true));
     if let Some(format) = own {
-        return decode_own(wic, path, format, req, cancel);
+        let first = decode_own(wic, path, format, req, cancel);
+        // A HEIC that View's own decoder can't manage: Windows' codec may, if it's installed.
+        if let (Format::Heif, Err(Failure::Broken(_)), Some(wic)) = (format, &first, wic) {
+            if let Ok(p) = wic.decode(path, sniffed, req, cancel) {
+                return Ok(p);
+            }
+        }
+        return first;
     }
     let Some(wic) = wic else { return Err(Failure::Broken("Windows' imaging component isn't available.".into())) };
     match wic.decode(path, sniffed, req, cancel) {
         // No Windows codec (or it failed) for a format View can decode itself: do that instead.
-        Err(Failure::NoCodec(_) | Failure::Broken(_)) if matches!(sniffed, Some(Format::WebP | Format::Png | Format::Gif)) => {
+        Err(Failure::NoCodec(_) | Failure::Broken(_)) if matches!(sniffed, Some(Format::WebP | Format::Png | Format::Gif | Format::Avif)) => {
             decode_own(Some(wic), path, sniffed.unwrap(), req, cancel)
         }
         other => other,
@@ -291,6 +298,8 @@ fn decode_own(wic: Option<&Wic>, path: &Path, format: Format, req: Request, canc
         max_width: req.max_width,
         max_height: req.max_height,
         max_pixels: req.max_pixels,
+        slack: req.slack,
+        background: req.background,
         ..Default::default()
     };
     let mut p = view_core::decode::decode(&data, format, limits, cancel).map_err(|e| if e == "cancelled" { Failure::Cancelled } else { Failure::Broken(e) })?;

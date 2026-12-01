@@ -1,8 +1,10 @@
-//! The decoders built into View, all pure Rust: GIF, WebP and PNG (with APNG). Everything else
-//! goes through the platform's codecs, which are faster at JPEG and know the system's extras.
+//! The decoders built into View, all pure Rust: GIF, WebP, PNG (with APNG), HEIC and AVIF.
+//! Everything else goes through the platform's codecs, which are faster at JPEG and know the
+//! system's extras.
 //!
 //! These cover what platform codecs do badly or not at all: animation (GIF, animated WebP,
-//! APNG), and WebP on a system without a WebP codec.
+//! APNG), WebP on a system without a WebP codec, and HEIC and AVIF, which Windows only opens
+//! with codecs from the Microsoft Store.
 
 use crate::formats::Format;
 use crate::orient::Orient;
@@ -24,13 +26,23 @@ pub struct Limits {
     pub max_pixels: u64,
     /// The most bytes all of an animation's frames may take before it plays by streaming.
     pub animation_bytes: usize,
+    /// How many times the wanted pixels a HEIC or AVIF may have and still be kept whole: one
+    /// only a little over is quicker left alone, and then needs no second decode to zoom in.
+    /// 1 always shrinks to fit.
+    pub slack: f64,
+    /// For a decode nobody is likely to wait for soon, such as a photo a few away: a HEIC then uses only a
+    /// couple of cores, and leaves the rest to the one on screen.
+    pub background: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_width: 0, max_height: 0, max_pixels: 256_000_000, animation_bytes: 256 << 20 }
+        Limits { max_width: 0, max_height: 0, max_pixels: 256_000_000, animation_bytes: 256 << 20, slack: 1.0, background: false }
     }
 }
+
+/// The most pixels a HEIC or AVIF may have: 16384 × 16384, a gigabyte once decoded.
+const HEIF_MAX_PIXELS: u64 = 1 << 28;
 
 /// Whether View decodes this file itself, rather than the platform's codecs. `head` is at least
 /// the first few kilobytes; the whole file is better for APNG, whose marker can come late.
@@ -39,6 +51,11 @@ pub fn handles(format: Format, data: &[u8], platform_has_webp: bool) -> bool {
         Format::Gif => true,
         Format::WebP => !platform_has_webp || crate::formats::is_animated_webp(data),
         Format::Png => crate::formats::is_apng(data),
+        // An iPhone photo is a grid of small tiles, decoded here on every core at once: several
+        // times quicker than Windows' codec, and there whether or not that is installed.
+        Format::Heif => true,
+        // AVIF is one big picture, which the platform's codec is quicker at when it has one.
+        // [`decode`] opens it when it hasn't.
         _ => false,
     }
 }
@@ -53,7 +70,7 @@ pub fn decode(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) 
         Format::Gif => {
             let d = GifDecoder::new(Cursor::new(data)).map_err(err)?;
             let (w, h) = d.dimensions();
-            let mut p = frames(d.into_frames(), w, h, limits, cancel)?;
+            let mut p = frames(d.into_frames(), w, h, gif_frames(data), limits, cancel)?;
             p.loops = gif_loops(data);
             p.details.format = Some(Format::Gif);
             p.details.bits_per_channel = Some(8);
@@ -67,7 +84,7 @@ pub fn decode(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) 
             let (w, h) = d.dimensions();
             let alpha = d.color_type().has_alpha();
             let mut p = if d.has_animation() {
-                let mut p = frames(d.into_frames(), w, h, limits, cancel)?;
+                let mut p = frames(d.into_frames(), w, h, webp_frames(data), limits, cancel)?;
                 p.loops = webp_loops(data);
                 p
             } else {
@@ -87,7 +104,7 @@ pub fn decode(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) 
             let (w, h) = d.dimensions();
             let (bits, channels) = describe_colour(d.original_color_type());
             let mut p = if d.is_apng().unwrap_or(false) {
-                let mut p = frames(d.apng().map_err(err)?.into_frames(), w, h, limits, cancel)?;
+                let mut p = frames(d.apng().map_err(err)?.into_frames(), w, h, apng_frames(data), limits, cancel)?;
                 p.loops = apng_loops(data);
                 p
             } else {
@@ -100,7 +117,88 @@ pub fn decode(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) 
             describe_icc(&mut p, icc);
             Ok(p)
         }
+        Format::Heif | Format::Avif => heif(data, format, limits, cancel),
         other => Err(format!("{} isn't decoded by View itself", other.name())),
+    }
+}
+
+/// A HEIC or AVIF still: the file's main picture, already turned and cropped as the file asks,
+/// so it needs no orientation of its own. Its colours are as stored; the profile goes along for
+/// the platform to apply.
+fn heif(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) -> Result<Picture> {
+    let info = heifer::read_info(data).map_err(heif_err)?;
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 {
+        return Err("The image has no pixels.".into());
+    }
+    if (w as u64) * (h as u64) > HEIF_MAX_PIXELS {
+        return Err(format!("The image is too large to open ({w} × {h})."));
+    }
+    let icc = heifer::read_metadata(data).ok().and_then(|m| m.icc_profile);
+    let options = heifer::Options::new().with_max_threads(if limits.background { 2 } else { 0 });
+    let (tw, th) = fit_within(w, h, limits.max_width, limits.max_height, limits.max_pixels);
+    let allowed = tw as f64 * th as f64 * limits.slack.max(1.0);
+    let shrink = (tw, th) != (w, h) && w as f64 * h as f64 > allowed;
+    // Shrunk, a phone's grid of tiles is decoded tile by tile straight into the smaller
+    // picture, never the whole photo, which at 48 megapixels takes 192 MB. Its colours stay as
+    // stored either way, for the platform to manage with the profile. Anything else heifer
+    // would decode whole anyway and then shrink without premultiplying, so that is left to
+    // View's own shrinking, below.
+    // Its buffers take about 24 bytes for each pixel it makes, against 4 for each of the photo's
+    // own when decoded whole, so it only saves memory when shrinking more than about six times.
+    // Only HEVC grids (HEIC) go tile by tile; heifer decodes an AVIF grid whole regardless.
+    let avif = ftyp_brands(data).any(|b| b == b"avif" || b == b"avis");
+    let tiled = shrink && &info.item_type.0 == b"grid" && !info.has_alpha && !avif && (w as u64 * h as u64) > 6 * (tw as u64 * th as u64);
+    let image = if tiled {
+        heifer::decode_preview_rgba8(data, &heifer::PreviewOptions::new(tw, th).with_decode_options(options).with_to_srgb(false))
+    } else {
+        heifer::decode_rgba8(data, &options)
+    }
+    .map_err(heif_err)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let (iw, ih) = (image.width, image.height);
+    let (w, h) = if shrink { (w, h) } else { (iw, ih) };
+    let mut pixels = image.data;
+    rgba_to_pbgra(&mut pixels);
+    let mut bitmap = Bitmap { width: iw, height: ih, data: pixels };
+    let has_alpha = image.has_alpha && bitmap.has_alpha();
+    if shrink && (iw > tw || ih > th) {
+        // Whole, or (rarely) a tiled preview that came out a pixel or so over.
+        bitmap = downscale(&bitmap, tw, th).ok_or("Not enough memory to open this image.")?;
+    }
+    // The picture inside says what it is more surely than the file's brand does.
+    let format = match &info.item_type.0 {
+        b"av01" => Format::Avif,
+        b"hvc1" | b"hev1" => Format::Heif,
+        _ => format,
+    };
+    let mut p = Picture {
+        width: w,
+        height: h,
+        frames: vec![Frame { bitmap, delay_ms: 0 }],
+        loops: 0,
+        orient: Orient::IDENTITY,
+        has_alpha,
+        details: Details {
+            format: Some(format),
+            bits_per_channel: Some(info.bit_depth as u32),
+            channels: Some(if image.has_alpha { "RGBA" } else { "RGB" }.into()),
+            frame_count: 1,
+            ..Details::default()
+        },
+        icc: None,
+        streams: false,
+    };
+    describe_icc(&mut p, icc);
+    Ok(p)
+}
+
+fn heif_err(e: heifer::Error) -> String {
+    match e {
+        heifer::Error::Unsupported(what) => format!("This kind of image isn't supported: {what}"),
+        other => format!("The file is damaged or incomplete: {other}"),
     }
 }
 
@@ -275,11 +373,37 @@ pub fn animation_delay(ms: u32) -> u32 {
     if ms < 20 { 100 } else { ms }
 }
 
-fn frames(it: image::Frames<'_>, w: u32, h: u32, limits: Limits, cancel: &AtomicBool) -> Result<Picture> {
+/// An animation's frames, all of them, or only the first if they'd take more than
+/// `limits.animation_bytes` together. `expected` is the frame count the file's own structure
+/// gives: when that already says it won't fit, only the first frame is decoded, so a big
+/// animation shows at once instead of after every frame has been decoded just to be counted.
+fn frames(it: image::Frames<'_>, w: u32, h: u32, expected: Option<u32>, limits: Limits, cancel: &AtomicBool) -> Result<Picture> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut bytes = 0usize;
     let mut streams = false;
     let mut count = 0u32;
+    let canvas = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let too_big = expected.filter(|&n| n > 1 && (n as usize).saturating_mul(canvas) > limits.animation_bytes);
+    if let Some(n) = too_big {
+        let mut it = it;
+        let first = match it.next() {
+            Some(Ok(f)) => to_frame(f),
+            Some(Err(e)) => return Err(err(e)),
+            None => return Err("The image has no frames.".into()),
+        };
+        let has_alpha = first.bitmap.has_alpha();
+        return Ok(Picture {
+            width: w,
+            height: h,
+            frames: vec![first],
+            loops: 0,
+            orient: Orient::IDENTITY,
+            has_alpha,
+            details: Details { frame_count: n, ..Details::default() },
+            icc: None,
+            streams: true,
+        });
+    }
     for frame in it {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -333,6 +457,87 @@ pub fn gif_loops(data: &[u8]) -> u32 {
         Some(_) => 0,
         None => 1,
     }
+}
+
+/// How many frames a GIF has, from walking its blocks without decoding any. `None` if the file
+/// ends early or doesn't parse; the frames are then counted by decoding them.
+pub fn gif_frames(data: &[u8]) -> Option<u32> {
+    // Colour table after the header and screen descriptor, if the flags say there is one.
+    let table = |flags: u8| if flags & 0x80 != 0 { 3usize << ((flags & 7) + 1) } else { 0 };
+    // A run of sub-blocks, each a length byte and that many bytes, ended by a zero length.
+    let skip_blocks = |mut at: usize| -> Option<usize> {
+        loop {
+            let n = *data.get(at)? as usize;
+            at += 1 + n;
+            if n == 0 {
+                return Some(at);
+            }
+        }
+    };
+    let mut at = 13 + table(*data.get(10)?);
+    let mut count = 0u32;
+    loop {
+        match *data.get(at)? {
+            0x21 => at = skip_blocks(at + 2)?,
+            0x2C => {
+                count += 1;
+                // Image descriptor, its colour table, the LZW code size, then the data.
+                at = skip_blocks(at + 10 + table(*data.get(at + 9)?) + 1)?;
+            }
+            0x3B => return Some(count),
+            _ => return None,
+        }
+    }
+}
+
+/// How many frames an animated WebP has: its ANMF chunks.
+pub fn webp_frames(data: &[u8]) -> Option<u32> {
+    // Only whole chunks inside the RIFF container count, not whatever follows it.
+    let riff = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    let end = data.len().min(riff.saturating_add(8));
+    let mut at = 12;
+    let mut count = 0;
+    while at + 8 <= end {
+        let len = u32::from_le_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]]) as usize;
+        if at + 8 + len > end {
+            break;
+        }
+        if &data[at..at + 4] == b"ANMF" {
+            count += 1;
+        }
+        at = at.saturating_add(8).saturating_add(len + (len & 1));
+    }
+    (count > 0).then_some(count)
+}
+
+/// A HEIF file's brands, from its ftyp box: the main one and those it's compatible with.
+fn ftyp_brands(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let size = data.get(0..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let ftyp = if data.get(4..8) == Some(b"ftyp") { &data[..size.min(data.len())] } else { &[] };
+    ftyp.get(8..12).into_iter().chain(ftyp.get(16..).unwrap_or(&[]).chunks_exact(4))
+}
+
+/// How many frames an APNG plays: the total its acTL claims, but no more than it has frame
+/// control chunks, since a damaged file can get the total wrong either way and the decoder
+/// stops at whichever comes first. `None` if the file ends early.
+pub fn apng_frames(data: &[u8]) -> Option<u32> {
+    let mut at = 8;
+    let mut count = 0;
+    let mut claimed = None;
+    while at + 8 <= data.len() {
+        let len = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+        match &data[at + 4..at + 8] {
+            // A second one is damage the decoder may read differently: let it count instead.
+            b"acTL" if claimed.is_some() => return None,
+            b"acTL" if at + 12 <= data.len() => claimed = Some(u32::from_be_bytes([data[at + 8], data[at + 9], data[at + 10], data[at + 11]])),
+            b"fcTL" => count += 1,
+            b"IEND" if len == 0 && at + 12 <= data.len() => return Some(count.min(claimed?)).filter(|&n| n > 0),
+            b"IEND" => return None,
+            _ => {}
+        }
+        at = at.saturating_add(12).saturating_add(len);
+    }
+    None
 }
 
 /// An animated WebP's loop count, from its ANIM chunk: 0 is for ever.
@@ -398,6 +603,37 @@ mod tests {
     }
 
     #[test]
+    fn frames_counted_without_decoding() {
+        for n in [1, 2, 7] {
+            assert_eq!(gif_frames(&gif(n, Some(Repeat::Infinite))), Some(n as u32));
+        }
+        assert_eq!(gif_frames(b"GIF89a"), None);
+        // Too big to keep: only the first frame is decoded, and the count comes from the file.
+        let data = gif(5, None);
+        let limits = Limits { animation_bytes: 4 * 3 * 4 + 1, ..Limits::default() };
+        let p = decode(&data, Format::Gif, limits, &AtomicBool::new(false)).unwrap();
+        assert!(p.streams);
+        assert_eq!((p.frames.len(), p.details.frame_count), (1, 5));
+
+        // An APNG's frames are counted from its chunks, not from the total it claims.
+        let mut apng = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng, 4, 3);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_animated(3, 0).unwrap();
+            let mut w = enc.write_header().unwrap();
+            for _ in 0..3 {
+                w.write_image_data(&[200; 4 * 3 * 4]).unwrap();
+            }
+        }
+        assert_eq!(apng_frames(&apng), Some(3));
+        let at = apng.windows(4).position(|w| w == b"acTL").unwrap();
+        apng[at + 4..at + 8].copy_from_slice(&1_000_000u32.to_be_bytes());
+        assert_eq!(apng_frames(&apng), Some(3));
+        assert_eq!(apng_frames(&apng[..apng.len() - 12]), None);
+    }
+
+    #[test]
     fn single_frame_gif_is_a_still() {
         let data = gif(1, None);
         assert!(!crate::formats::gif_has_many_frames(&data));
@@ -437,8 +673,46 @@ mod tests {
         assert_eq!(p.bitmap_scale(), 4.0);
     }
 
+    /// A HEIC of one flat colour, as straight RGBA.
+    fn heic(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let pixels: Vec<u8> = std::iter::repeat_n(rgba, (w * h) as usize).flatten().collect();
+        heifer::encode_rgba8(w, h, &pixels, &heifer::EncodeOptions::new().with_quality(95)).unwrap()
+    }
+
+    #[test]
+    fn decodes_heic_itself() {
+        let data = heic(64, 48, [200, 100, 20, 255]);
+        assert_eq!(crate::formats::sniff(&data), Some(Format::Heif));
+        assert!(handles(Format::Heif, &data, true));
+        let p = decode(&data, Format::Heif, Limits::default(), &AtomicBool::new(false)).unwrap();
+        assert_eq!((p.width, p.height), (64, 48));
+        assert_eq!(p.details.format, Some(Format::Heif));
+        assert_eq!(p.details.bits_per_channel, Some(8));
+        assert!(p.is_full() && !p.has_alpha);
+        // BGRA, and near enough the colour that went in.
+        let px = &p.frames[0].bitmap.data[0..4];
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 6;
+        assert!(near(px[0], 20) && near(px[1], 100) && near(px[2], 200) && px[3] == 255, "{px:?}");
+    }
+
+    #[test]
+    fn heic_shrinks_to_limits_unless_nearly_there() {
+        let data = heic(64, 32, [10, 20, 30, 255]);
+        // Far bigger than asked for, even a thumbnail's worth: decoded whole, then shrunk.
+        let small = Limits { max_width: 16, max_height: 16, max_pixels: 16 * 16, ..Limits::default() };
+        let p = decode(&data, Format::Heif, small, &AtomicBool::new(false)).unwrap();
+        assert_eq!((p.width, p.height), (64, 32));
+        assert_eq!((p.frames[0].bitmap.width, p.frames[0].bitmap.height), (16, 8));
+        // Only a little bigger than asked for: left whole.
+        let close = Limits { max_width: 48, max_height: 48, slack: 2.25, ..Limits::default() };
+        let p = decode(&data, Format::Heif, close, &AtomicBool::new(false)).unwrap();
+        assert!(p.is_full());
+    }
+
     #[test]
     fn garbage_fails_politely() {
+        let r = decode(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic garbage", Format::Heif, Limits::default(), &AtomicBool::new(false));
+        assert!(r.is_err());
         let r = decode(b"GIF89a garbage", Format::Gif, Limits::default(), &AtomicBool::new(false));
         assert!(r.is_err());
         let r = decode(b"\x89PNG\r\n\x1a\nxx", Format::Png, Limits::default(), &AtomicBool::new(false));

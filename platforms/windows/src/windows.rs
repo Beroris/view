@@ -153,8 +153,8 @@ mod bench {
         for f in files {
             let path = std::path::Path::new(f);
             for (name, req) in [
-                ("screen", Request { max_width: 2560, max_height: 1440, max_pixels: 2560 * 1440, slack: 2.25 }),
-                ("full", Request { max_width: 0, max_height: 0, max_pixels: 268_435_456, slack: 1.0 }),
+                ("screen", Request { max_width: 2560, max_height: 1440, max_pixels: 2560 * 1440, slack: 2.25, background: false }),
+                ("full", Request { max_width: 0, max_height: 0, max_pixels: 268_435_456, slack: 1.0, background: false }),
             ] {
                 let mut best = f64::MAX;
                 let mut size = (0, 0);

@@ -1274,7 +1274,7 @@ impl App {
         if let Some((rx, _)) = &a.stream {
             match rx.try_recv() {
                 Ok(frame) => {
-                    s.texture = gpu.upload(&frame.bitmap);
+                    gpu.upload_into(&mut s.texture, &frame.bitmap);
                     next_delay = frame.delay_ms.max(20);
                 }
                 Err(TryRecvError::Empty) => next_delay = 10, // decoder is behind: look again soon
@@ -1290,7 +1290,7 @@ impl App {
                 next = 0;
             }
             s.frame = next;
-            s.texture = gpu.upload(&p.frames[next].bitmap);
+            gpu.upload_into(&mut s.texture, &p.frames[next].bitmap);
             next_delay = p.frames[next].delay_ms.max(20);
         }
         // Keep time against the clock, not the timer, so slow frames don't drift.
@@ -2247,6 +2247,7 @@ impl App {
         ui::tooltip(self, &mut gpu);
         let drawn = started.elapsed();
         let result = gpu.end();
+        gpu.release_unused_scene();
         self.gpu = Some(gpu);
         if util::tracing() {
             trace(&format!("frame: drawn in {:.2} ms, shown after {:.2} ms", drawn.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0));
@@ -3744,6 +3745,13 @@ impl App {
                     }
                     (w.max(min_w), h.max(min_h))
                 }
+                // A drawing: the window it fits in, with room round it. A small one is shown
+                // bigger than it is, as far as the window showing it will take it.
+                (_, _, Some(crate::doc::Suits::Picture(pw, ph))) => {
+                    let (side, top) = (28.0 * s, 56.0 * s);
+                    let k = ((ww * 0.62 - side * 2.0) / pw).min((wh * 0.78 - top - side) / ph).min(crate::doc::drawing_reach(pw, ph) * s);
+                    ((pw * k + side * 2.0).max(560.0 * s), (ph * k + top + side).max(420.0 * s))
+                }
                 _ if table => ((1100.0 * s).min(ww * 0.75), (760.0 * s).min(wh * 0.8)),
                 _ => ((860.0 * s).min(ww * 0.7), (900.0 * s).min(wh * 0.85)),
             }
@@ -3905,9 +3913,9 @@ impl App {
 
     /// A key in a window of its own, which has the keyboard to itself: the find and page
     /// boxes, closing, copying, and scrolling a document.
-    /// The PDF on show, if there is one.
+    /// The PDF on show, if there is one; or a drawing, which zooms the same way.
     fn pdf(&mut self) -> Option<&mut crate::doc::Doc> {
-        self.peek.as_mut().and_then(|p| p.doc.as_mut()).filter(|d| d.is_pdf())
+        self.peek.as_mut().and_then(|p| p.doc.as_mut()).filter(|d| d.zooms())
     }
 
     /// Zoom a PDF's pages with a zoom command. False if there's no PDF.
@@ -4170,6 +4178,13 @@ impl App {
                     self.field_click(x as f32, false, true);
                     return Some(LRESULT(0));
                 }
+                if hit == Some(ui::Hit::Title) {
+                    // As in the main window: maximise, or back. The first click of the two
+                    // showed or hid the card: undo that.
+                    self.run(Cmd::Info);
+                    self.run(Cmd::Maximize);
+                    return Some(LRESULT(0));
+                }
                 if hit.is_none() && self.start_text(x, y, true) {
                     return Some(LRESULT(0));
                 }
@@ -4321,10 +4336,10 @@ fn full_pixel_limit() -> u64 {
     (util::available_memory() / 4 / 4).clamp(16_000_000, 268_435_456)
 }
 
-/// Extensions View opens: Windows' codecs, and View's own GIF, WebP and APNG.
+/// Extensions View opens: Windows' codecs, and View's own GIF, WebP, APNG, HEIC and AVIF.
 pub fn supported_extensions() -> Vec<String> {
     let mut exts = crate::wic::Wic::new().map(|w| w.extensions()).unwrap_or_default();
-    for own in ["gif", "webp", "png", "apng"] {
+    for own in ["gif", "webp", "png", "apng", "heic", "heif", "hif", "avif"] {
         if !exts.iter().any(|e| e == own) {
             exts.push(own.into());
         }
@@ -4343,7 +4358,9 @@ fn about_text(exts: &[String]) -> String {
     for f in Format::ALL {
         let decoder = f.extensions().iter().any(|e| exts.iter().any(|x| x == e));
         let extension = crate::wic::extension_installed(f, &packages).unwrap_or(true);
-        if decoder && extension {
+        // HEIC and AVIF open with View's own decoder, whatever Windows has.
+        let own = matches!(f, Format::Heif | Format::Avif);
+        if own || (decoder && extension) {
             open.push(f.name());
         } else if let Some(store) = crate::wic::extension_for(f) {
             missing.push(format!("{} (needs \"{store}\")", f.name()));
@@ -4604,8 +4621,11 @@ pub fn create(start: Start) -> Option<HWND> {
                 crate::filetypes::refresh_soon(app.settings.file_icons);
             }
             app.peek_open(anchor, path);
+            // A picture decodes on the pool, so it's worth a moment here for the window to
+            // appear with it. A PDF tells the window through a message instead, which only the
+            // message loop below hands over: waiting here would only hold it up.
             let deadline = Instant::now() + Duration::from_millis(220);
-            while Instant::now() < deadline && app.peek.as_ref().is_some_and(|p| p.pending) {
+            while Instant::now() < deadline && app.peek.as_ref().is_some_and(|p| p.pending && p.doc.is_none()) {
                 app.pool.wait_done(deadline - Instant::now());
                 app.take_done();
             }

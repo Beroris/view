@@ -633,7 +633,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         }
     } else if has_doc {
         let text = &app.text;
+        let backing = app.settings.transparency;
         if let Some(doc) = app.peek.as_mut().and_then(|k| k.doc.as_mut()) {
+            doc.backing = backing;
             match doc.failed() {
                 Some(e) => failure = Some(e.to_string()),
                 None => {
@@ -695,8 +697,8 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         floor = (ch - cx.px(48.0) - cx.px(20.0)).round() - (6.0 * s).round();
     } else if app.is_standalone() && !bar_open && app.player().is_none() {
         let mut items = Vec::new();
-        // A PDF zooms, as a photo does: out, how big, in.
-        if is_pdf {
+        // A PDF zooms, as a photo does, and so does a drawing: out, how big, in.
+        if app.peek.as_ref().and_then(|k| k.doc.as_ref()).is_some_and(|d| d.zooms()) {
             items.extend([Item::Button(Cmd::ZoomOut, '\u{E71F}', false), Item::Zoom, Item::Button(Cmd::ZoomIn, '\u{E8A3}', false), Item::Gap]);
         }
         // A model's tools come first. Home is the last of the views, and a double-click.
@@ -820,8 +822,10 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         app.ui.targets.push((copy, hit));
         left_edge = copy.left;
     }
-    // A card, a song or a font shows its own name. Drawn last, to keep clear of the buttons.
-    if !has_card && !audio && !has_font {
+    // In the preview, a card, a song or a font shows its own name. A window of its own always
+    // has the name along the top: it's what shows the information card, and what the window is
+    // held by. Drawn last, to keep clear of the buttons.
+    if app.is_standalone() || (!has_card && !audio && !has_font) {
         // In line with the window buttons, in a window of its own.
         let mid = (s * if app.is_standalone() { TITLE / 2.0 } else { 25.0 }).round();
         title(app, gpu, cw, mid, alpha, Some(left_edge - cx.px(8.0)));
@@ -1348,9 +1352,11 @@ fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32, limit: Opt
     let top = (mid - ph / 2.0).round();
     let pill = rect(x - pad, top, nw + cw + pad * 2.0, ph);
     glass_box(gpu, &p, pill, ph / 2.0, s, alpha);
-    // In the main window it shows or hides the information card. It lights up under the mouse,
-    // but looks the same whether the card is out or not.
-    if app.peek.is_none() && app.grid.is_none() && app.editor.is_none() && app.trim.is_none() {
+    // It shows or hides the information card, in the main window and for any file in a window
+    // of its own (the Space preview has no card). It lights up under the mouse, but looks the
+    // same whether the card is out or not.
+    let main = app.peek.is_none() && app.grid.is_none() && app.editor.is_none() && app.trim.is_none();
+    if main || app.is_standalone() {
         hover_fill(gpu, &app.ui, &p, pill, Hit::Title, ph / 2.0, alpha, false);
         app.ui.targets.push((pill, Hit::Title));
     }
