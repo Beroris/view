@@ -24,6 +24,7 @@
 //! - [`edit`]: crop, straighten and colour changes to a photo, for saving as a copy.
 //! - [`update`]: reading GitHub's answer about the latest release, and checking a download.
 
+pub mod archive;
 pub mod cache;
 pub mod decode;
 pub mod folder;
@@ -52,6 +53,7 @@ pub mod zip;
 pub mod office;
 pub mod slides;
 pub mod step;
+pub mod svg;
 pub mod edit;
 
 /// Format a byte count the way Explorer does: "1.4 MB", "820 KB", "12 bytes".

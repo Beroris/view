@@ -6,6 +6,15 @@
 /// The most one file in a zip may unpack to, so a small zip can't fill memory.
 pub const MAX_PART: usize = 512 << 20;
 
+/// The biggest central directory listed when reading a zip from a file.
+const MAX_DIRECTORY: u64 = 256 << 20;
+
+/// How deep an archive's folders are shown.
+const MAX_DEPTH: usize = 64;
+
+/// A moment as an archive records it: year, month, day, hour, minute.
+pub type Stamp = (u16, u8, u8, u8, u8);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The path inside the zip, with forward slashes. Folders end with one.
@@ -40,7 +49,7 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 }
 
 /// The time and date fields of a zip entry, which count from 1980 in two-second steps.
-fn dos_time(time: u16, date: u16) -> Option<(u16, u8, u8, u8, u8)> {
+pub(crate) fn dos_time(time: u16, date: u16) -> Option<Stamp> {
     let (day, month, year) = ((date & 31) as u8, ((date >> 5) & 15) as u8, 1980 + (date >> 9));
     let (minute, hour) = (((time >> 5) & 63) as u8, (time >> 11) as u8);
     (date != 0 && (1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && minute < 60).then_some((year, month, day, hour, minute))
@@ -53,22 +62,73 @@ pub fn is_zip(data: &[u8]) -> bool {
 
 /// The files in a zip, from its central directory. `None` if it isn't one or it's damaged.
 pub fn entries(data: &[u8]) -> Option<Vec<Entry>> {
-    let floor = data.len().saturating_sub(22 + 65535);
-    let end = (floor..=data.len().checked_sub(22)?).rev().find(|&i| u32_at(data, i) == Some(0x0605_4b50))?;
-    let mut count = u16_at(data, end + 10)? as u64;
-    let mut dir = u32_at(data, end + 16)? as u64;
+    let (count, dir, _) = directory(data, 0, &mut |_| None)?;
+    parse_directory(data.get(usize::try_from(dir).ok()?..)?, count)
+}
+
+/// Where the central directory is, from the end of a zip: how many entries it has, where it
+/// starts and how long it is. `tail` is the file from `base` on, holding at least its last
+/// 64 KB or so. `far` reads the 56 bytes at an offset before `base`, for a Zip64 record that
+/// starts further back than the tail reaches.
+fn directory(tail: &[u8], base: u64, far: &mut dyn FnMut(u64) -> Option<Vec<u8>>) -> Option<(u64, u64, u64)> {
+    let floor = tail.len().saturating_sub(22 + 65535);
+    let end = (floor..=tail.len().checked_sub(22)?).rev().find(|&i| u32_at(tail, i) == Some(0x0605_4b50))?;
+    let mut count = u16_at(tail, end + 10)? as u64;
+    let mut size = u32_at(tail, end + 12)? as u64;
+    let mut dir = u32_at(tail, end + 16)? as u64;
     // Zip64: the real numbers are in a record of their own.
-    if (count == 0xFFFF || dir == 0xFFFF_FFFF) && end >= 20 && u32_at(data, end - 20) == Some(0x0706_4b50) {
-        let at = u64_at(data, end - 12)? as usize;
-        if u32_at(data, at) == Some(0x0606_4b50) {
-            count = u64_at(data, at + 32)?;
-            dir = u64_at(data, at + 48)?;
+    if (count == 0xFFFF || size == 0xFFFF_FFFF || dir == 0xFFFF_FFFF) && end >= 20 && u32_at(tail, end - 20) == Some(0x0706_4b50) {
+        let at = u64_at(tail, end - 12)?;
+        let record = match at.checked_sub(base).and_then(|a| usize::try_from(a).ok()) {
+            Some(a) => tail.get(a..a.saturating_add(56)).map(<[u8]>::to_vec),
+            None => far(at),
+        };
+        if let Some(r) = record.filter(|r| u32_at(r, 0) == Some(0x0606_4b50)) {
+            count = u64_at(&r, 32)?;
+            size = u64_at(&r, 40)?;
+            dir = u64_at(&r, 48)?;
         }
     }
+    Some((count, dir, size))
+}
+
+/// A zip's entries read from the file a piece at a time: its end, then its central directory,
+/// and nothing of the files themselves, so a big zip lists as quickly as a small one.
+pub fn entries_from<R: std::io::Read + std::io::Seek>(file: &mut R) -> Option<Vec<Entry>> {
+    use std::io::{Read, SeekFrom};
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    let base = len.saturating_sub(22 + 65535 + 76);
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(base)).ok()?;
+    (&mut *file).take(len - base).read_to_end(&mut tail).ok()?;
+    let (count, dir, size) = directory(&tail, base, &mut |at| {
+        let mut r = Vec::new();
+        file.seek(SeekFrom::Start(at)).ok()?;
+        (&mut *file).take(56).read_to_end(&mut r).ok()?;
+        Some(r)
+    })?;
+    // Past what any real directory needs (a million entries with long names), or past the end
+    // of the file, the end record is damaged: reading that much could only fill memory.
+    if size > MAX_DIRECTORY || dir.checked_add(size)? > len {
+        return None;
+    }
+    // Most of the time the directory is already in the tail that was read.
+    if dir >= base {
+        let from = (dir - base) as usize;
+        return parse_directory(tail.get(from..from + size as usize)?, count);
+    }
+    let mut d = Vec::new();
+    file.seek(SeekFrom::Start(dir)).ok()?;
+    (&mut *file).take(size).read_to_end(&mut d).ok()?;
+    parse_directory(&d, count)
+}
+
+/// The entries of a central directory, which starts `data`.
+fn parse_directory(data: &[u8], count: u64) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
-    let mut i = dir as usize;
+    let mut i = 0;
     for _ in 0..count.min(1_000_000) {
-        if u32_at(data, i)? != 0x0201_4b50 {
+        if u32_at(data, i) != Some(0x0201_4b50) {
             break;
         }
         let flags = u16_at(data, i + 8)?;
@@ -106,12 +166,17 @@ pub fn entries(data: &[u8]) -> Option<Vec<Entry>> {
         out.push(Entry { name, method, packed, size, modified, encrypted: flags & 1 != 0, offset });
         i += 46 + n + e + c;
     }
+    // Entries promised and none found where they should be: not an empty zip, a damaged one. One
+    // cut off partway still lists what it has.
+    if out.is_empty() && count > 0 {
+        return None;
+    }
     Some(out)
 }
 
 /// A byte of the DOS code page zips used before UTF-8: ASCII as is, the rest as the nearest
 /// letter where there is one.
-fn cp437(b: u8) -> char {
+pub(crate) fn cp437(b: u8) -> char {
     const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}";
     if b < 0x80 { b as char } else { HIGH.chars().nth(b as usize - 0x80).unwrap_or('?') }
 }
@@ -175,17 +240,36 @@ pub struct Tree {
     pub cut: bool,
 }
 
-#[derive(Default)]
-struct Dir<'a> {
-    dirs: Vec<(String, Dir<'a>)>,
-    files: Vec<(String, &'a Entry)>,
+/// Something to go in a tree, from any kind of archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// Its path inside the archive, with forward slashes. A folder's ends with one.
+    pub name: String,
+    pub size: u64,
+    pub modified: Option<Stamp>,
+    pub locked: bool,
 }
 
-impl<'a> Dir<'a> {
-    fn dir(&mut self, name: &str) -> &mut Dir<'a> {
-        let i = match self.dirs.iter().position(|(n, _)| n == name) {
-            Some(i) => i,
+struct Leaf {
+    size: u64,
+    modified: Option<Stamp>,
+    locked: bool,
+}
+
+#[derive(Default)]
+struct Dir {
+    dirs: Vec<(String, Dir)>,
+    files: Vec<(String, Leaf)>,
+    // Where each folder is in `dirs`, so a folder holding a hundred thousand folders is still quick.
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl Dir {
+    fn dir(&mut self, name: &str) -> &mut Dir {
+        let i = match self.index.get(name) {
+            Some(&i) => i,
             None => {
+                self.index.insert(name.to_string(), self.dirs.len());
                 self.dirs.push((name.to_string(), Dir::default()));
                 self.dirs.len() - 1
             }
@@ -194,10 +278,10 @@ impl<'a> Dir<'a> {
     }
 
     /// Lay it out into `out`; returns its file count, size and newest date.
-    fn flatten(&mut self, depth: usize, out: &mut Vec<Node>, max: usize) -> (usize, u64, Option<(u16, u8, u8, u8, u8)>) {
+    fn flatten(&mut self, depth: usize, out: &mut Vec<Node>, max: usize) -> (usize, u64, Option<Stamp>) {
         self.dirs.sort_by(|a, b| crate::natural::compare(&a.0, &b.0));
         self.files.sort_by(|a, b| crate::natural::compare(&a.0, &b.0));
-        let (mut files, mut size, mut newest) = (0, 0, None);
+        let (mut files, mut size, mut newest) = (0, 0u64, None);
         for (name, d) in self.dirs.iter_mut() {
             let at = out.len();
             if at < max {
@@ -212,47 +296,67 @@ impl<'a> Dir<'a> {
                 n.end = end;
             }
             files += f;
-            size += s;
+            size = size.saturating_add(s);
             newest = newest.max(m);
         }
         for (name, e) in &self.files {
             if out.len() < max {
-                out.push(Node { name: name.clone(), depth, folder: false, size: e.size, modified: e.modified, end: out.len() + 1, files: 0, locked: e.encrypted });
+                out.push(Node { name: name.clone(), depth, folder: false, size: e.size, modified: e.modified, end: out.len() + 1, files: 0, locked: e.locked });
             }
             files += 1;
-            size += e.size;
+            size = size.saturating_add(e.size);
             newest = newest.max(e.modified);
         }
         (files, size, newest)
     }
 }
 
-/// A zip's contents as a tree, at most `max` lines of it. Mac clutter (`__MACOSX`,
-/// `.DS_Store`) is left out. `None` if it isn't a zip.
+/// A zip's contents as a tree, at most `max` lines of it. `None` if it isn't a zip.
 pub fn tree(data: &[u8], max: usize) -> Option<Tree> {
-    let list = entries(data)?;
+    tree_of_entries(entries(data)?, max)
+}
+
+/// The same, read from a file a piece at a time with [`entries_from`].
+pub fn tree_from<R: std::io::Read + std::io::Seek>(file: &mut R, max: usize) -> Option<Tree> {
+    tree_of_entries(entries_from(file)?, max)
+}
+
+fn tree_of_entries(list: Vec<Entry>, max: usize) -> Option<Tree> {
+    let packed: u64 = list.iter().filter(|e| !e.is_dir()).map(|e| e.packed).sum();
+    let items: Vec<Item> = list.into_iter().map(|e| Item { name: e.name, size: e.size, modified: e.modified, locked: e.encrypted }).collect();
+    Some(tree_of(&items, packed, max))
+}
+
+/// Any archive's contents as a tree, at most `max` lines of it, with `packed` the bytes they
+/// take up in the archive. Mac clutter (`__MACOSX`, `.DS_Store`) is left out.
+pub fn tree_of(items: &[Item], packed: u64, max: usize) -> Tree {
     let mut root = Dir::default();
-    for e in &list {
+    for e in items {
         let path = e.name.trim_start_matches('/');
         if path.starts_with("__MACOSX/") || path.rsplit('/').next() == Some(".DS_Store") {
             continue;
         }
-        let parts: Vec<&str> = path.trim_end_matches('/').split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let mut parts: Vec<String> = path.trim_end_matches('/').split('/').filter(|p| !p.is_empty() && *p != ".").map(str::to_string).collect();
+        // The tree is walked by recursion, so a name made of thousands of folders (a 64 KB
+        // name can be) would run out of stack: past MAX_DEPTH, the rest is one long name.
+        if parts.len() > MAX_DEPTH {
+            let rest = parts.split_off(MAX_DEPTH - 1).join("/");
+            parts.push(rest);
+        }
         let Some((last, dirs)) = parts.split_last() else { continue };
         let mut d = &mut root;
         for p in dirs {
             d = d.dir(p);
         }
-        if e.is_dir() {
+        if e.name.ends_with('/') {
             d.dir(last);
         } else {
-            d.files.push((last.to_string(), e));
+            d.files.push((last.clone(), Leaf { size: e.size, modified: e.modified, locked: e.locked }));
         }
     }
     let mut nodes = Vec::new();
     let (files, size, _) = root.flatten(0, &mut nodes, max);
     let folders = count_folders(&root);
-    let packed: u64 = list.iter().filter(|e| !e.is_dir()).map(|e| e.packed).sum();
     let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
     let mut summary = count(files, "file", "files");
     if folders > 0 {
@@ -265,15 +369,15 @@ pub fn tree(data: &[u8], max: usize) -> Option<Tree> {
         }
     }
     let cut = files + folders > nodes.len();
-    Some(Tree { nodes, summary, cut })
+    Tree { nodes, summary, cut }
 }
 
 fn count_folders(d: &Dir) -> usize {
     d.dirs.iter().map(|(_, sub)| 1 + count_folders(sub)).sum()
 }
 
-/// A zip's date as Explorer shows it in short: "2 Mar 2024".
-pub fn date_text(m: (u16, u8, u8, u8, u8)) -> String {
+/// An archive's date as Explorer shows it in short: "2 Mar 2024".
+pub fn date_text(m: Stamp) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("{} {} {}", m.2, MONTHS[(m.1 as usize).clamp(1, 12) - 1], m.0)
 }
@@ -341,6 +445,34 @@ pub(crate) mod tests {
         assert_eq!(read(&data, &list[0]).unwrap(), b"hello");
         assert_eq!(read_text(&data, &list, "/DIR/B.TXT").unwrap().len(), 600);
         assert!(entries(b"not a zip at all, just some words").is_none());
+    }
+
+    #[test]
+    fn listed_from_a_file_the_same_as_from_memory() {
+        let names: Vec<(String, Vec<u8>)> = (0..3000).map(|i| (format!("folder {}/file {i}.txt", i % 7), vec![b'x'; i % 50])).collect();
+        let parts: Vec<(&str, &[u8])> = names.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+        // Big enough that its directory starts well before the last 64 KB.
+        let data = zip(&parts);
+        assert!(data.len() > 200_000);
+        let from_file = entries_from(&mut std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(from_file, entries(&data).unwrap());
+        assert_eq!(from_file.len(), 3000);
+        let small = zip(&[("a.txt", b"hello")]);
+        assert_eq!(entries_from(&mut std::io::Cursor::new(&small)).unwrap(), entries(&small).unwrap());
+        assert!(entries_from(&mut std::io::Cursor::new(b"not a zip at all")).is_none());
+        // A damaged end record claiming a directory far bigger than the file: nothing is read.
+        let mut broken = data.clone();
+        let end = broken.len() - 22;
+        broken[end + 12..end + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        broken[end + 16..end + 20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(entries_from(&mut std::io::Cursor::new(&broken)).is_none());
+    }
+
+    #[test]
+    fn thousands_of_folders_deep_dont_run_out_of_stack() {
+        let name = "d/".repeat(30_000) + "file.txt";
+        let t = tree_of(&[Item { name, size: 1, modified: None, locked: false }], 1, 100);
+        assert_eq!(t.nodes.len(), MAX_DEPTH.min(100));
     }
 
     #[test]

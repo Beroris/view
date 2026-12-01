@@ -152,7 +152,7 @@ impl App {
             }
             let result = (|| -> Result<(), String> {
                 let wic = crate::wic::Wic::new().ok_or("Windows' picture codecs aren't working.")?;
-                let req = crate::wic::Request { max_width: 0, max_height: 0, max_pixels: full_pixel_limit(), slack: 1.0 };
+                let req = crate::wic::Request { max_width: 0, max_height: 0, max_pixels: full_pixel_limit(), slack: 1.0, background: false };
                 let p = crate::worker::decode(Some(&wic), &path, req, &AtomicBool::new(false)).map_err(|f| f.message())?;
                 let f = &p.frames[0].bitmap;
                 let (w, h, data) = view_core::orient::apply(p.orient.then(user), f.width, f.height, &f.data);
@@ -562,7 +562,7 @@ impl App {
             }
             let result = (|| -> Result<(PathBuf, Option<PathBuf>), String> {
                 let wic = crate::wic::Wic::new().ok_or("Windows' picture codecs aren't working.")?;
-                let req = crate::wic::Request { max_width: 0, max_height: 0, max_pixels: full_pixel_limit(), slack: 1.0 };
+                let req = crate::wic::Request { max_width: 0, max_height: 0, max_pixels: full_pixel_limit(), slack: 1.0, background: false };
                 let p = crate::worker::decode(Some(&wic), &path, req, &AtomicBool::new(false)).map_err(|f| f.message())?;
                 let f = &p.frames[0].bitmap;
                 let (w, h, data) = view_core::orient::apply(p.orient.then(turns), f.width, f.height, &f.data);

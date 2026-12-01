@@ -24,7 +24,7 @@ pub enum DocKind {
     Word,
     Sheet,
     Slides,
-    /// A zip, listed.
+    /// A zip, 7z, RAR or tarball, listed.
     Archive,
 }
 
@@ -106,13 +106,14 @@ pub fn from_extension(ext: &str, image: impl Fn(&str) -> bool) -> Kind {
     }
 }
 
-/// Office files and zips the preview reads itself. The old binary Office formats (.doc, .xls,
-/// .ppt) aren't among them.
+/// Office files and archives the preview reads itself. The old binary Office formats (.doc,
+/// .xls, .ppt) aren't among them. An archive is told by how it starts, not by its name, so
+/// `.gz` covers `.tar.gz` and a lone packed file alike.
 pub const DOC_TYPES: &[(DocKind, &[&str])] = &[
     (DocKind::Word, &["docx", "docm", "dotx", "dotm"]),
     (DocKind::Sheet, &["xlsx", "xlsm", "xltx", "xltm"]),
     (DocKind::Slides, &["pptx", "pptm", "ppsx", "ppsm", "potx", "potm"]),
-    (DocKind::Archive, &["zip", "jar", "nupkg", "vsix", "apk", "xpi"]),
+    (DocKind::Archive, &["zip", "jar", "nupkg", "vsix", "apk", "xpi", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst", "tzst"]),
 ];
 
 /// Font files, shown in themselves.

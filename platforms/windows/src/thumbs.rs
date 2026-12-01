@@ -195,7 +195,7 @@ fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
         return shrink(b);
     }
     if !crate::app::is_media(path) {
-        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0 };
+        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0, background: false };
         if let Ok(p) = crate::worker::decode(wic, path, req, &AtomicBool::new(false)) {
             let f = &p.frames[0].bitmap;
             let (w, h, data) = view_core::orient::apply(p.orient, f.width, f.height, &f.data);

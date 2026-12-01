@@ -118,6 +118,21 @@ fn process_start() -> Option<std::time::Instant> {
     std::time::Instant::now().checked_sub(std::time::Duration::from_nanos(ago * 100))
 }
 
+/// Seconds since 1970 as the date and time here: year, month, day, hour, minute. For the dates
+/// in archives that keep them as UTC.
+pub fn local_stamp(secs: i64) -> Option<(u16, u8, u8, u8, u8)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = u64::try_from(secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?).ok()?;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some((local.wYear, local.wMonth as u8, local.wDay as u8, local.wHour as u8, local.wMinute as u8))
+}
+
 /// A file time in the user's own date and time format, in local time: "12/11/2026 22:40".
 pub fn local_time(t: std::time::SystemTime) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};

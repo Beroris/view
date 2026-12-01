@@ -10,16 +10,33 @@ serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
+# HEIC and AVIF, in safe Rust, so iPhone photos open on a PC with no HEVC codec. Decoding only.
+heifer = { version = "0.10", default-features = false, features = ["avif"] }
 # Inflating 3MF packages. Already part of the build through the PNG decoder.
 miniz_oxide = "0.8"
+# Drawing SVG files as pictures: parsing, text with the system's fonts, and embedded images.
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+# Listing what's in archives other than zips. All of these only unpack, and only as far as the
+# list of names needs: gzip, bzip2, xz and Zstandard for tarballs, and 7z's packed headers.
+flate2 = "1"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "optimization", "xz"] }
+ruzstd = "0.9"
+sevenz-rust2 = { version = "0.27", default-features = false }
 # Checking a downloaded update against the SHA-256 its release lists.
-sha2 = "0.10"
-# Turning STEP files (exact CAD surfaces) into triangles for the 3D preview.
+sha2 = "0.11"
+# Turning STEP files (exact CAD surfaces) into triangles for the 3D preview. Only the mesher's
+# tessellation: its defaults add reading VTK files, with a C xz library, which View never does.
 truck-stepio = "0.3"
-truck-meshalgo = "0.4"
+truck-meshalgo = { version = "0.4", default-features = false, features = ["tessellation"] }
 
 [dev-dependencies]
 # Only for examples/fixtures.rs, which writes test images. None of this reaches View itself.
 image = { version = "0.25", default-features = false, features = ["gif", "webp", "png", "jpeg", "bmp", "tiff", "ico"] }
+# Its encoder writes the HEIC the decoder's tests read back. View itself only decodes.
+heifer = { version = "0.10", default-features = false, features = ["avif", "encoder"] }
+# Writers for the archives the listing tests read back. View itself only reads them.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "optimization", "xz", "encoder"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 png = "0.18"
 image-webp = "0.2"
