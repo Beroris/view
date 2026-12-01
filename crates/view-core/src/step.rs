@@ -7,6 +7,7 @@
 //! each copy of it goes. truck reads only the parts, so the assembly is read here: every part
 //! is turned into triangles once, then placed wherever the assembly uses it.
 
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::*;
 use truck_stepio::r#in::Table;
@@ -25,14 +26,35 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
         return Err("This isn't a STEP file View can read.".into());
     }
     let clean = tidy(&text);
-    let table = Table::from_step(&clean).ok_or("View couldn't read this STEP file.")?;
-    let shells: HashMap<u64, _> = table.shell.iter().filter_map(|(&id, s)| Some((id, table.to_compressed_shell(s).ok()?))).collect();
+    let ents = entities(&clean);
+    // Reading the text is most of the time a big file takes, and one part's shells don't need
+    // another's, so the shells are read side by side: each worker gets some of them and
+    // everything they refer to. Failing that, the whole file is read in one go.
+    let shells: HashMap<u64, _> = match apart(&clean, &ents) {
+        Some(texts) => {
+            let read: Option<Vec<Vec<_>>> = texts
+                .par_iter()
+                .map(|(ids, text)| {
+                    let table = Table::from_step(text)?;
+                    Some(ids.iter().filter_map(|id| Some((*id, table.to_compressed_shell(table.shell.get(id)?).ok()?))).collect())
+                })
+                .collect();
+            read.map(|parts| parts.into_iter().flatten().collect()).unwrap_or_default()
+        }
+        None => HashMap::new(),
+    };
+    let shells = if shells.is_empty() {
+        let table = Table::from_step(&clean).ok_or("View couldn't read this STEP file.")?;
+        table.shell.iter().filter_map(|(&id, s)| Some((id, table.to_compressed_shell(s).ok()?))).collect()
+    } else {
+        shells
+    };
     if shells.is_empty() {
         return Err("There's no solid shape in this STEP file to show.".into());
     }
     // Where each part goes. Shells the assembly doesn't mention, and every shell of a file
     // with no assembly in it, are drawn where they are.
-    let (mut placed, mut covered) = layout(&entities(&clean));
+    let (mut placed, mut covered) = layout(&ents);
     if placed.is_empty() {
         // Whatever the file says, show what's in it rather than nothing.
         covered.clear();
@@ -56,15 +78,21 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
     let diagonal = (0..3).map(|i| (hi[i] - lo[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
     let tolerance = if diagonal.is_finite() && diagonal > 0.0 { diagonal / 20000.0 } else { 0.01 };
 
-    // Each part is cut into triangles once, however many times it's used.
-    let mut meshed: HashMap<u64, Vec<[f64; 3]>> = HashMap::new();
-    let mut corners = Vec::new();
-    'placed: for (id, t) in placed {
-        let part = meshed.entry(id).or_insert_with(|| {
+    // Each part is cut into triangles once, however many times it's used, all side by side.
+    let mut used: Vec<u64> = placed.iter().map(|p| p.0).collect();
+    used.sort_unstable();
+    used.dedup();
+    let meshed: HashMap<u64, Vec<[f64; 3]>> = used
+        .par_iter()
+        .map(|&id| {
             let poly = shells[&id].robust_triangulation(tolerance).to_polygon();
             let pos = poly.positions();
-            poly.faces().triangle_iter().flat_map(|t| t.into_iter().map(|v| { let p = pos[v.pos]; [p[0], p[1], p[2]] }).collect::<Vec<_>>()).collect()
-        });
+            (id, poly.faces().triangle_iter().flat_map(|t| t.into_iter().map(|v| { let p = pos[v.pos]; [p[0], p[1], p[2]] }).collect::<Vec<_>>()).collect())
+        })
+        .collect();
+    let mut corners = Vec::new();
+    'placed: for (id, t) in placed {
+        let part = &meshed[&id];
         // A mirrored copy would turn its triangles inside out; swapping two corners turns them back.
         let mirrored = det(&t) < 0.0;
         for tri in part.chunks_exact(3) {
@@ -79,6 +107,66 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
         }
     }
     Ok(Triangles { corners, mm_per_unit: length_unit(&clean) })
+}
+
+/// The file split for reading side by side: groups of shells, each with a STEP text holding
+/// those shells and everything they refer to, with the file's own numbers. `None` when there's
+/// nothing to split.
+fn apart(clean: &str, ents: &HashMap<u64, &str>) -> Option<Vec<(Vec<u64>, String)>> {
+    let header = &clean[..clean.find("ENDSEC;")? + "ENDSEC;".len()];
+    let mut shells: Vec<u64> = ents.iter().filter(|(_, r)| r.starts_with("CLOSED_SHELL(") || r.starts_with("OPEN_SHELL(")).map(|(&id, _)| id).collect();
+    if shells.is_empty() {
+        return None;
+    }
+    shells.sort_unstable();
+    // Each shell's entities, and how much text they are, to share the work out evenly.
+    let needs: Vec<(u64, Vec<u64>, usize)> = shells
+        .par_iter()
+        .map(|&shell| {
+            let mut seen = HashSet::from([shell]);
+            let mut todo = vec![shell];
+            let mut size = 0;
+            while let Some(id) = todo.pop() {
+                let Some(rhs) = ents.get(&id) else { continue };
+                size += rhs.len();
+                todo.extend(refs(rhs).into_iter().filter(|r| seen.insert(*r)));
+            }
+            (shell, seen.into_iter().collect(), size)
+        })
+        .collect();
+    // Biggest first, each to the group with least so far. A few groups more than there are
+    // cores, so a group of big parts doesn't leave the others waiting.
+    let count = (rayon::current_num_threads() * 2).min(needs.len()).max(1);
+    let mut order: Vec<usize> = (0..needs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(needs[i].2));
+    let mut groups: Vec<(Vec<u64>, HashSet<u64>, usize)> = (0..count).map(|_| (Vec::new(), HashSet::new(), 0)).collect();
+    for i in order {
+        let g = groups.iter_mut().min_by_key(|g| g.2)?;
+        g.0.push(needs[i].0);
+        g.1.extend(needs[i].1.iter().copied());
+        g.2 += needs[i].2;
+    }
+    Some(
+        groups
+            .into_par_iter()
+            .filter(|g| !g.0.is_empty())
+            .map(|(ids, set, size)| {
+                let mut set: Vec<u64> = set.into_iter().collect();
+                set.sort_unstable();
+                let mut text = String::with_capacity(header.len() + size + set.len() * 12 + 40);
+                text.push_str(header);
+                text.push_str("\nDATA;\n");
+                for id in set {
+                    if let Some(rhs) = ents.get(&id) {
+                        use std::fmt::Write;
+                        let _ = writeln!(text, "#{id}={rhs};");
+                    }
+                }
+                text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+                (ids, text)
+            })
+            .collect(),
+    )
 }
 
 // ---- The assembly ----
@@ -663,5 +751,30 @@ mod tests {
         let (lo, hi) = bounds(&t);
         assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [11.0, 1.0, 1.0]), "{lo:?} {hi:?}");
         assert_eq!(t.corners.len(), 12 * 3);
+    }
+
+    #[test]
+    fn parts_read_side_by_side_come_out_the_same() {
+        // A 3 m shed: a floor, a door, and walls, gables and roof sheets each placed twice.
+        let shed = include_str!("../tests/shed.step");
+        let clean = tidy(shed);
+        let ents = entities(&clean);
+        let split = apart(&clean, &ents).unwrap();
+        let mut ids: Vec<u64> = split.iter().flat_map(|g| g.0.iter().copied()).collect();
+        ids.sort_unstable();
+        let whole = Table::from_step(&clean).unwrap();
+        let mut all: Vec<u64> = whole.shell.keys().copied().collect();
+        all.sort_unstable();
+        assert_eq!(ids, all, "every shell goes to exactly one group");
+        for (ids, text) in &split {
+            let table = Table::from_step(text).unwrap();
+            for id in ids {
+                assert!(table.to_compressed_shell(&table.shell[id]).is_ok());
+            }
+        }
+        let t = read(shed.as_bytes(), 1_000_000).unwrap();
+        assert_eq!(t.corners.len(), 104 * 3);
+        let (lo, hi) = bounds(&t);
+        assert!((lo[0] + 100.0).abs() < 0.01 && (hi[0] - 3100.0).abs() < 0.01 && lo[2].abs() < 0.01 && (hi[2] - 2758.55).abs() < 0.1, "{lo:?} {hi:?}");
     }
 }
