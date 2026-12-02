@@ -4,16 +4,18 @@
 //!
 //! Drag to turn the model, Shift+drag or the middle button to move it, and the wheel zooms
 //! towards the mouse. It can be drawn solid, with its edges, or as a see-through wireframe, in
-//! perspective or flat (orthographic), from named views, or turning on its own. Measuring picks
-//! two points on its surface, snapping to corners, and gives the distance between them.
+//! perspective or flat (orthographic), from named views, or turning on its own, and stood on
+//! whichever of its axes is up. Measuring picks two points on its surface, snapping to corners,
+//! and gives the distance between them.
 //!
 //! It's drawn again only when the view changes, so a still model costs nothing.
 
 use crate::gfx::Gpu;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
-use view_core::mesh::{self, Mesh};
+use view_core::mesh::{self, Axis, Mesh};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -144,17 +146,31 @@ pub struct Overlay {
 struct Loaded {
     /// Three corners per triangle, centred on the model, sorted so near triangles sit together.
     positions: Vec<[f32; 3]>,
+    /// The surface normal at each of them, from files that have them; empty to light each
+    /// triangle flat.
+    normals: Vec<[f32; 3]>,
     /// The bounds of each run of [`PER_BOX`] triangles.
     boxes: Vec<([f32; 3], [f32; 3])>,
     /// The farthest corner from the centre.
     radius: f32,
     mm_per_unit: f32,
-    info: String,
+    facts: Facts,
+    /// Which way was up in the file as it was read.
+    was: Axis,
+}
+
+/// What the line at the bottom says about a model.
+struct Facts {
+    triangles: usize,
+    /// Along the model's own X, Y and Z, in millimetres.
+    size_mm: [f32; 3],
+    /// Triangles were left out.
+    cut: bool,
 }
 
 enum State {
     Loading(Receiver<Result<Loaded, String>>),
-    Ready { info: String, radius: f32, mm_per_unit: f32, positions: Vec<[f32; 3]>, boxes: Vec<([f32; 3], [f32; 3])>, scene: Option<Scene> },
+    Ready { info: String, facts: Facts, was: Axis, radius: f32, mm_per_unit: f32, positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, boxes: Vec<([f32; 3], [f32; 3])>, scene: Option<Scene> },
     Failed(String),
 }
 
@@ -173,6 +189,10 @@ pub struct Model {
     /// The next named view the views button goes to.
     next_preset: usize,
     pub measuring: bool,
+    /// Which of the model's axes it stands on.
+    pub up: Axis,
+    /// The axis to stand it on once it's read, if not the one its file was read with.
+    wanted: Option<Axis>,
     /// The points picked for measuring, in the model's centred units.
     marks: Vec<[f32; 3]>,
     /// The point under the mouse while measuring, and whether it snapped to a corner.
@@ -186,7 +206,9 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn open(path: &Path, hwnd: HWND) -> Model {
+    /// Read a model, to stand on `up` if given (as remembered for its kind of file), or else
+    /// the way its file was read.
+    pub fn open(path: &Path, hwnd: HWND, up: Option<Axis>) -> Model {
         let mut m = Model {
             path: path.to_path_buf(),
             hwnd: hwnd.0 as isize,
@@ -198,6 +220,8 @@ impl Model {
             shading: Shading::Solid,
             next_preset: 0,
             measuring: false,
+            up: up.unwrap_or_default(),
+            wanted: up,
             marks: Vec::new(),
             hover: None,
             size: (1, 1),
@@ -212,6 +236,10 @@ impl Model {
         let (send, recv) = channel();
         let path = self.path.clone();
         let hwnd = self.hwnd;
+        // The first model's shaders are compiled while it's read, not after.
+        if SHADERS.get().is_none() {
+            let _ = std::thread::Builder::new().name("shaders".into()).spawn(shaders);
+        }
         let _ = std::thread::Builder::new().name("model".into()).spawn(move || {
             let result = read(&path);
             if send.send(result).is_ok() {
@@ -227,7 +255,11 @@ impl Model {
     pub fn poll(&mut self) -> bool {
         let State::Loading(rx) = &self.state else { return false };
         self.state = match rx.try_recv() {
-            Ok(Ok(l)) => State::Ready { info: l.info, radius: l.radius, mm_per_unit: l.mm_per_unit, positions: l.positions, boxes: l.boxes, scene: None },
+            Ok(Ok(l)) => {
+                self.up = self.wanted.unwrap_or(l.was);
+                let info = describe(&l.facts, mesh::reorient(l.was, self.up));
+                State::Ready { info, facts: l.facts, was: l.was, radius: l.radius, mm_per_unit: l.mm_per_unit, positions: l.positions, normals: l.normals, boxes: l.boxes, scene: None }
+            }
             Ok(Err(e)) => State::Failed(e),
             Err(TryRecvError::Disconnected) => State::Failed("View couldn't read this model.".into()),
             Err(TryRecvError::Empty) => return false,
@@ -360,6 +392,19 @@ impl Model {
         self.dirty = true;
     }
 
+    /// Stand it on this axis, or (with none) the next. The camera stays where it is, so the
+    /// front view is still the front.
+    pub fn set_up(&mut self, to: Option<Axis>) -> Axis {
+        self.up = to.unwrap_or(self.up.next());
+        self.wanted = Some(self.up);
+        self.hover = None;
+        if let State::Ready { info, facts, was, .. } = &mut self.state {
+            *info = describe(facts, mesh::reorient(*was, self.up));
+        }
+        self.dirty = true;
+        self.up
+    }
+
     /// Draw it this way, or (with none) the next way.
     pub fn set_shading(&mut self, to: Option<Shading>) -> Shading {
         self.shading = to.unwrap_or(self.shading.next());
@@ -488,9 +533,9 @@ impl Model {
         }
         let cam = self.camera();
         let (shading, dirty) = (self.shading, self.dirty);
-        let State::Ready { positions, scene, .. } = &mut self.state else { return };
+        let State::Ready { positions, normals, scene, .. } = &mut self.state else { return };
         if scene.is_none() {
-            match Scene::new(device, positions) {
+            match Scene::new(device, positions, normals) {
                 Some(s) => *scene = Some(s),
                 None => {
                     self.state = State::Failed("View couldn't draw this model on this graphics card.".into());
@@ -532,7 +577,8 @@ impl Model {
     }
 
     fn camera(&self) -> Option<Camera> {
-        let radius = self.radius()?;
+        let State::Ready { radius, was, .. } = &self.state else { return None };
+        let (radius, stand) = (*radius, mesh::reorient(*was, self.up));
         let pose = self.now();
         let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         let aspect = width / height;
@@ -541,13 +587,16 @@ impl Model {
         // Flat, the camera stays back past the model, and zooming widens or narrows what it
         // sees instead; at zoom 1 it frames the model as the perspective view does.
         let (depth, near, far) = if self.ortho { (radius * 2.0, radius * 0.5, radius * 3.5) } else { (dist, (dist - radius * 1.5).max(dist * 0.002), dist + radius * 1.5) };
+        // First stood on the axis chosen as up, if that isn't the one it was read with.
+        let [a, b, c] = stand;
+        let stand = [a[0], a[1], a[2], 0.0, b[0], b[1], b[2], 0.0, c[0], c[1], c[2], 0.0, 0.0, 0.0, 0.0, 1.0];
         // Models are Z-up; the camera looks along +Z with +Y up. Swapping Y and Z does both.
         let swap = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let (sy, cy) = pose.yaw.sin_cos();
         let (sp, cp) = pose.pitch.sin_cos();
         let ry = [cy, 0.0, -sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0];
         let rx = [1.0, 0.0, 0.0, 0.0, 0.0, cp, -sp, 0.0, 0.0, sp, cp, 0.0, 0.0, 0.0, 0.0, 1.0];
-        let m = mul(&mul(&swap, &ry), &rx);
+        let m = mul(&mul(&mul(&stand, &swap), &ry), &rx);
         let r = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
         Some(Camera { r, t: [pose.pan[0], pose.pan[1], depth], ys, aspect, ortho: self.ortho, half: dist / ys, near, far, width, height })
     }
@@ -725,7 +774,9 @@ fn read(path: &Path) -> Result<Loaded, String> {
         return Err("This model is too big to preview.".into());
     }
     // With any files beside it that it names, such as a glTF's buffers.
+    let started = Instant::now();
     let mesh = mesh::read_path(path)?;
+    crate::util::trace(&format!("model: {} triangles read in {:.1} ms", mesh.triangles(), started.elapsed().as_secs_f64() * 1000.0));
     Ok(prepare_mesh(mesh))
 }
 
@@ -754,6 +805,8 @@ fn prepare_mesh(m: Mesh) -> Loaded {
             positions.push(p);
         }
     }
+    let smooth = m.normals.len() == m.corners.len();
+    let normals = if smooth { order.iter().flat_map(|&(_, t)| m.normals[t as usize * 3..t as usize * 3 + 3].iter().copied()).collect() } else { Vec::new() };
     let boxes = positions
         .chunks(PER_BOX * 3)
         .map(|run| {
@@ -767,13 +820,20 @@ fn prepare_mesh(m: Mesh) -> Loaded {
             (lo, hi)
         })
         .collect();
-    let [w, d, h] = m.size_mm();
+    let facts = Facts { triangles: m.triangles(), size_mm: m.size_mm(), cut: m.cut };
+    Loaded { positions, normals, boxes, radius: radius.max(1e-6), mm_per_unit: m.mm_per_unit, facts, was: m.up }
+}
+
+/// "54,076 triangles · 55.8 × 71.7 × 18.2 mm": width, depth and height as it stands, after
+/// `stand` turns it.
+fn describe(f: &Facts, stand: [[f32; 3]; 3]) -> String {
+    let [w, d, h] = [0, 1, 2].map(|j| (0..3).map(|i| f.size_mm[i] * stand[i][j].abs()).sum::<f32>());
     let size = |v: f32| if v >= 1000.0 { format!("{v:.0}") } else if v >= 10.0 { format!("{v:.1}") } else { format!("{v:.2}") };
-    let mut info = format!("{} triangles  ·  {} × {} × {} mm", group(m.triangles()), size(w), size(d), size(h));
-    if m.cut {
+    let mut info = format!("{} triangles  ·  {} × {} × {} mm", group(f.triangles), size(w), size(d), size(h));
+    if f.cut {
         info.push_str("  ·  the rest left out");
     }
-    Loaded { positions, boxes, radius: radius.max(1e-6), mm_per_unit: m.mm_per_unit, info }
+    info
 }
 
 /// Ten bits, with two zero bits after each, for a Morton code.
@@ -823,8 +883,12 @@ float4 ps(Out i) : SV_TARGET {
     float3 n = normalize(i.n);
     // Flat, the eye is straight back, not at a point.
     float3 e = mode.y > 0.5 ? float3(0, 0, -1) : normalize(-i.v);
-    // Files often get their triangles' winding wrong: light whichever side faces the eye.
-    if (dot(n, e) < 0) n = -n;
+    // Files often get their triangles' winding wrong: light whichever side faces the eye. The
+    // triangle's own plane says which side that is; a smooth normal can lean past the edge of
+    // a curve and seem to face away when it doesn't.
+    float3 g = cross(ddx(i.v), ddy(i.v));
+    if (dot(g, e) < 0) g = -g;
+    if (dot(n, g) < 0) n = -n;
     float3 key = normalize(float3(-0.5, 0.8, -0.6));
     float3 fill = normalize(float3(0.7, -0.2, -0.6));
     float d = saturate(dot(n, key)) * 0.72 + saturate(dot(n, fill)) * 0.22;
@@ -868,6 +932,14 @@ struct Target {
     bitmap: ID2D1Bitmap1,
 }
 
+/// The vertex and pixel shaders, compiled once per run.
+static SHADERS: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+
+/// The compiled shaders, waiting for them if they're being compiled.
+fn shaders() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+    SHADERS.get_or_init(|| Some((compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?))).as_ref()
+}
+
 fn compile(entry: PCSTR, target: PCSTR) -> Option<Vec<u8>> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -884,30 +956,33 @@ fn compile(entry: PCSTR, target: PCSTR) -> Option<Vec<u8>> {
 }
 
 impl Scene {
-    fn new(device: &ID3D11Device, positions: &[[f32; 3]]) -> Option<Scene> {
+    /// `normals`, one per corner, or empty to light each triangle flat.
+    fn new(device: &ID3D11Device, positions: &[[f32; 3]], normals: &[[f32; 3]]) -> Option<Scene> {
         unsafe {
-            let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
-            let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
+            let (vs_code, ps_code) = shaders()?;
             let mut vs = None;
-            device.CreateVertexShader(&vs_code, None, Some(&mut vs)).ok()?;
+            device.CreateVertexShader(vs_code, None, Some(&mut vs)).ok()?;
             let mut ps = None;
-            device.CreatePixelShader(&ps_code, None, Some(&mut ps)).ok()?;
+            device.CreatePixelShader(ps_code, None, Some(&mut ps)).ok()?;
             let elements = [
                 D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("POSITION"), SemanticIndex: 0, Format: DXGI_FORMAT_R32G32B32_FLOAT, InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 },
                 D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("NORMAL"), SemanticIndex: 0, Format: DXGI_FORMAT_R32G32B32_FLOAT, InputSlot: 0, AlignedByteOffset: 12, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 },
             ];
             let mut layout = None;
-            device.CreateInputLayout(&elements, &vs_code, Some(&mut layout)).ok()?;
+            device.CreateInputLayout(&elements, vs_code, Some(&mut layout)).ok()?;
             let mut buffers = Vec::new();
-            // Corners with their triangle's normal, for flat shading the way slicers show
-            // models; a buffer's worth at a time, so there's never a second whole copy.
-            for chunk in positions.chunks(PER_BUFFER) {
+            // Corners with their normals: the surface's where the file has them, or else the
+            // triangle's, for flat shading the way slicers show models. A buffer's worth at a
+            // time, so there's never a second whole copy.
+            for (at, chunk) in positions.chunks(PER_BUFFER).enumerate() {
                 let mut v = Vec::with_capacity(chunk.len() * 6);
-                for t in chunk.chunks_exact(3) {
+                for (i, t) in chunk.chunks_exact(3).enumerate() {
                     let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
                     let len = dot(n, n).sqrt();
-                    let n = if len > 0.0 { n.map(|x| x / len) } else { [0.0, 0.0, 1.0] };
-                    for p in t {
+                    let flat = if len > 0.0 { n.map(|x| x / len) } else { [0.0, 0.0, 1.0] };
+                    let first = at * PER_BUFFER + i * 3;
+                    for (k, p) in t.iter().enumerate() {
+                        let n = normals.get(first + k).unwrap_or(&flat);
                         v.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2]]);
                     }
                 }

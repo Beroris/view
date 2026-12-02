@@ -138,6 +138,9 @@ pub enum Cmd {
     ModelSpin,
     /// Pick two points to measure between, or stop.
     ModelMeasure,
+    /// Stand the model on this axis, or (with none) the next; remembered for files of its kind
+    /// that don't say which way is up.
+    ModelUp(Option<view_core::mesh::Axis>),
 }
 
 /// The speeds videos and songs can play at.

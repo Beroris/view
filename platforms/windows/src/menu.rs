@@ -205,6 +205,8 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
             view(Preset::Bottom, "Ctrl+7"),
         ]));
         entries.push(sub("Shading", [Shading::Solid, Shading::Edges, Shading::Wire].iter().map(|&sh| radio(sh.name(), Cmd::ModelShading(Some(sh)), m.shading == sh)).collect()));
+        // SolidWorks, Inventor and Creo draw Y up; slicers, Onshape and FreeCAD, Z.
+        entries.push(sub("Up axis", view_core::mesh::Axis::ALL.iter().map(|&a| radio(a.name(), Cmd::ModelUp(Some(a)), m.up == a)).collect()));
         entries.push(check("Orthographic", "P", Cmd::ModelOrtho, m.ortho));
         entries.push(check("Turntable", "Space", Cmd::ModelSpin, m.spinning()));
         entries.push(check("Measure", "M", Cmd::ModelMeasure, m.measuring));

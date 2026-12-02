@@ -1,7 +1,8 @@
 //! STEP (ISO 10303-21), the file CAD programs swap parts in: Fusion, SolidWorks, Onshape,
 //! FreeCAD, Inventor and the rest. Unlike a mesh, a STEP file describes exact surfaces
 //! (planes, cylinders, B-splines) bounded by edges, so it's turned into triangles here, with
-//! the truck CAD kernel, finely enough that curves look smooth at the size it's shown.
+//! the truck CAD kernel. Each corner keeps the exact surface's normal, so curves are lit
+//! smooth without being cut into so many triangles that they'd look smooth lit flat.
 //!
 //! An assembly keeps each part once, drawn where it was modelled, and says separately where
 //! each copy of it goes. truck reads only the parts, so the assembly is read here: every part
@@ -11,11 +12,13 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::*;
 use truck_stepio::r#in::Table;
+use truck_stepio::r#in::alias::{BoundedCurve, Curve2D, Curve3D, Cut, KnotVec, MetricSpace, ParametricCurve, Point3, SearchNearestParameter};
 
-/// The corners of the triangles (three per triangle) and how many millimetres one unit of
-/// them is.
+/// The corners of the triangles (three per triangle), the surface's normal at each, and how
+/// many millimetres one unit of them is.
 pub struct Triangles {
     pub corners: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
     pub mm_per_unit: f32,
 }
 
@@ -43,12 +46,22 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
         }
         None => HashMap::new(),
     };
-    let shells = if shells.is_empty() {
+    let mut shells = if shells.is_empty() {
         let table = Table::from_step(&clean).ok_or("View couldn't read this STEP file.")?;
         table.shell.iter().filter_map(|(&id, s)| Some((id, table.to_compressed_shell(s).ok()?))).collect()
     } else {
         shells
     };
+    for shell in shells.values_mut() {
+        for edge in &mut shell.edges {
+            let ends = (shell.vertices.get(edge.vertices.0), shell.vertices.get(edge.vertices.1));
+            if clamp(&mut edge.curve)
+                && let (Some(from), Some(to)) = ends
+            {
+                fit(&mut edge.curve, from, to);
+            }
+        }
+    }
     if shells.is_empty() {
         return Err("There's no solid shape in this STEP file to show.".into());
     }
@@ -64,7 +77,9 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
     placed.extend(loose.into_iter().map(|id| (id, IDENTITY)));
     placed.retain(|(id, _)| shells.contains_key(id));
 
-    // How finely to cut curves: a small share of the parts' size, whatever its units.
+    // How finely to cut curves: a small share of the parts' size, whatever its units. Lit by
+    // the surface's own normals, a 5000th looks as smooth as a 20000th did lit flat, close up,
+    // with a quarter of the triangles, in half the time.
     let mut lo = [f64::MAX; 3];
     let mut hi = [f64::MIN; 3];
     for s in shells.values() {
@@ -76,21 +91,36 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
         }
     }
     let diagonal = (0..3).map(|i| (hi[i] - lo[i]).max(0.0).powi(2)).sum::<f64>().sqrt();
-    let tolerance = if diagonal.is_finite() && diagonal > 0.0 { diagonal / 20000.0 } else { 0.01 };
+    let tolerance = if diagonal.is_finite() && diagonal > 0.0 { diagonal / 5000.0 } else { 0.01 };
 
     // Each part is cut into triangles once, however many times it's used, all side by side.
     let mut used: Vec<u64> = placed.iter().map(|p| p.0).collect();
     used.sort_unstable();
     used.dedup();
-    let meshed: HashMap<u64, Vec<[f64; 3]>> = used
+    let meshed: HashMap<u64, Vec<_>> = used
         .par_iter()
         .map(|&id| {
             let poly = shells[&id].robust_triangulation(tolerance).to_polygon();
-            let pos = poly.positions();
-            (id, poly.faces().triangle_iter().flat_map(|t| t.into_iter().map(|v| { let p = pos[v.pos]; [p[0], p[1], p[2]] }).collect::<Vec<_>>()).collect())
+            let (pos, nor) = (poly.positions(), poly.normals());
+            let mut part = Vec::new();
+            for t in poly.faces().triangle_iter() {
+                let p = t.map(|v| [pos[v.pos][0], pos[v.pos][1], pos[v.pos][2]]);
+                let face = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+                for (v, p) in t.iter().zip(p) {
+                    // The surface's normal, unless it has none there (the tip of a cone) or
+                    // it's far from the triangle's own.
+                    let n = v.nor.and_then(|i| nor.get(i)).and_then(|n| unit([n[0], n[1], n[2]]));
+                    let n = match (n, face) {
+                        (Some(n), Some(f)) if dot(n, f) > 0.5 => n,
+                        (n, f) => f.or(n).unwrap_or([0.0, 0.0, 1.0]),
+                    };
+                    part.push((p, n));
+                }
+            }
+            (id, part)
         })
         .collect();
-    let mut corners = Vec::new();
+    let (mut corners, mut normals) = (Vec::new(), Vec::new());
     'placed: for (id, t) in placed {
         let part = &meshed[&id];
         // A mirrored copy would turn its triangles inside out; swapping two corners turns them back.
@@ -101,12 +131,96 @@ pub fn read(data: &[u8], max: usize) -> Result<Triangles, String> {
             }
             let order = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
             for k in order {
-                let p = apply(&t, tri[k]);
-                corners.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+                let (p, n) = tri[k];
+                let p = apply(&t, p);
+                let n = unit(turn(&t, n)).unwrap_or(n);
+                corners.push(p.map(|v| v as f32));
+                normals.push(n.map(|v| v as f32));
             }
         }
     }
-    Ok(Triangles { corners, mm_per_unit: length_unit(&clean) })
+    Ok(Triangles { corners, normals, mm_per_unit: length_unit(&clean) })
+}
+
+/// Cut an edge's B-spline back to where it's defined. A B-spline of degree p runs from its
+/// p-th knot to its p-th from the end, but truck takes it from its first knot to its last. Open
+/// CASCADE, and so FreeCAD and many others, writes closed curves "unclamped", with knots past
+/// those ends; at the first, the curve is nowhere at all, and cutting it into lines from there
+/// never finishes. Clamped curves, as most CAD programs write, are left as they are. True if it
+/// was cut.
+fn clamp(curve: &mut Curve3D) -> bool {
+    let range = match &*curve {
+        Curve3D::BSplineCurve(c) => defined(c.knot_vec(), c.degree()),
+        Curve3D::NurbsCurve(c) => defined(c.knot_vec(), c.degree()),
+        Curve3D::PCurve(p) => match &**p.curve() {
+            Curve2D::BSplineCurve(c) => defined(c.knot_vec(), c.degree()),
+            Curve2D::NurbsCurve(c) => defined(c.knot_vec(), c.degree()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(range) = range else { return false };
+    trim(curve, range);
+    true
+}
+
+/// Cut an edge's curve to run just between its corners. Open CASCADE writes half a circle,
+/// say, as the whole circle and the half's two corners, and truck would draw the whole circle.
+/// Left as it is if its ends are the corners already, or if the edge runs round through them.
+fn fit(curve: &mut Curve3D, from: Point3, to: Point3) {
+    let (a, b) = curve.range_tuple();
+    let points: Vec<Point3> = (0..=16).map(|i| curve.subs(a + (b - a) * i as f64 / 16.0)).collect();
+    let size = points.iter().map(|p| p.distance(points[0])).fold(0.0, f64::max);
+    let near = |p: Point3, q: Point3| p.distance(q) <= size * 1e-4;
+    let at = |corner: Point3, end: f64| match near(curve.subs(end), corner) {
+        true => Some(end),
+        false => curve.search_nearest_parameter(corner, None, 16).filter(|&t| near(curve.subs(t), corner)),
+    };
+    if let (Some(s), Some(t)) = (at(from, a), at(to, b))
+        && s < t
+        && (s, t) != (a, b)
+    {
+        trim(curve, (s, t));
+    }
+}
+
+/// Where a B-spline of `degree` with these knots is defined, if that's short of its knots' ends.
+fn defined(knots: &KnotVec, degree: usize) -> Option<(f64, f64)> {
+    let n = knots.len();
+    if knots.is_clamped(degree) || n < 2 * degree + 2 {
+        return None;
+    }
+    let (a, b) = (knots[degree], knots[n - 1 - degree]);
+    (a < b).then_some((a, b))
+}
+
+fn trim<C: Cut>(c: &mut C, (a, b): (f64, f64)) {
+    let mut kept = c.cut(a);
+    kept.cut(b);
+    *c = kept;
+}
+
+/// Which way a direction points once placed: turned, not moved.
+fn turn(a: &Affine, d: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| a[r][0] * d[0] + a[r][1] * d[1] + a[r][2] * d[2])
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// One long, the same way; none for no direction at all.
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = dot(v, v).sqrt();
+    (len > 0.0 && len.is_finite()).then(|| v.map(|x| x / len))
 }
 
 /// The file split for reading side by side: groups of shells, each with a STEP text holding
@@ -631,6 +745,7 @@ fn length_unit(s: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use truck_stepio::r#in::alias::{BSplineCurve, BoundedCurve, EuclideanSpace, InnerSpace, NurbsCurve, ParametricCurve, Point3, Vector4};
 
     #[test]
     fn tidies_what_the_parser_trips_on() {
@@ -701,6 +816,74 @@ mod tests {
         assert!(near(lo, [-1.0, 0.0, 0.0]) && near(hi, [11.0, 21.0, 1.0]), "{lo:?} {hi:?}");
         // Nothing at the part's own place, between the two copies.
         assert!(t.corners.iter().all(|c| c[0] >= 9.99 || c[1] >= 19.99));
+    }
+
+    #[test]
+    fn normals_turn_with_each_copy() {
+        let links = "#2020=(REPRESENTATION_RELATIONSHIP('','',#2000,#2010)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#2021)SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+            #2021=ITEM_DEFINED_TRANSFORMATION('','',#2001,#2012);\n\
+            #2030=(REPRESENTATION_RELATIONSHIP('','',#2000,#2010)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#2031)SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+            #2031=ITEM_DEFINED_TRANSFORMATION('','',#2013,#2001);\n";
+        let t = read(assembly(links).as_bytes(), 1_000_000).unwrap();
+        assert_eq!(t.normals.len(), t.corners.len());
+        for (c, n) in t.corners.chunks_exact(3).zip(t.normals.chunks_exact(3)) {
+            let f = |p: [f32; 3]| p.map(f64::from);
+            let (a, b, d) = (f(c[0]), f(c[1]), f(c[2]));
+            let face = unit(cross(sub(b, a), sub(d, a))).unwrap();
+            // Each copy's middle: the one moved along X, or the one turned and moved along Y.
+            let middle = if a[0] > 5.0 { [10.5, 0.5, 0.5] } else { [-0.5, 20.5, 0.5] };
+            let out = sub([(a[0] + b[0] + d[0]) / 3.0, (a[1] + b[1] + d[1]) / 3.0, (a[2] + b[2] + d[2]) / 3.0], middle);
+            for n in n {
+                let n = f(*n);
+                assert!((dot(n, n) - 1.0).abs() < 1e-5, "one long: {n:?}");
+                // A cube's sides are flat, so the surface's normal is the triangle's, and out.
+                assert!(dot(n, face) > 0.999, "{n:?} against {face:?}");
+                assert!(dot(n, out) > 0.0, "{n:?} points in");
+            }
+        }
+    }
+
+    #[test]
+    fn unclamped_curves_are_cut_back_to_where_theyre_defined() {
+        // A whole circle as Open CASCADE writes it: three arcs, its knots running a third of a
+        // turn past each end. At its first knot it's nowhere at all, and cutting it into lines
+        // from there never finished (Open CASCADE's own sample linkrods.step).
+        let r = 0.270284707521;
+        let third = 2.0 * std::f64::consts::PI / 3.0;
+        let knots = KnotVec::from(vec![-third, 0.0, 0.0, third, third, 2.0 * third, 2.0 * third, 3.0 * third, 3.0 * third, 4.0 * third]);
+        let points: Vec<Vector4> = (0..7)
+            .map(|i| {
+                let (angle, w) = (i as f64 * third / 2.0, if i % 2 == 0 { 1.0 } else { 0.5 });
+                let reach = if i % 2 == 0 { r } else { 2.0 * r };
+                Vector4::new(reach * angle.cos() * w, reach * angle.sin() * w, 0.0, w)
+            })
+            .collect();
+        let circle = Curve3D::NurbsCurve(NurbsCurve::new(BSplineCurve::new(knots, points)));
+        let off = |c: &Curve3D, t: f64| (c.subs(t).to_vec().magnitude() - r).abs();
+        assert!(!off(&circle, circle.range_tuple().0).is_finite());
+        let mut curve = circle.clone();
+        assert!(clamp(&mut curve));
+        let (a, b) = curve.range_tuple();
+        assert!(a.abs() < 1e-9 && (b - 3.0 * third).abs() < 1e-9, "{a} {b}");
+        for i in 0..=100 {
+            assert!(off(&curve, a + (b - a) * i as f64 / 100.0) < 1e-9);
+        }
+        // Each half of the circle, written as the whole circle and the half's corners, runs
+        // just between them.
+        let (right, left) = (Point3::new(r, 0.0, 0.0), Point3::new(-r, 0.0, 0.0));
+        for (from, to, start) in [(right, left, 0.0), (left, right, 1.5 * third)] {
+            let mut half = circle.clone();
+            clamp(&mut half);
+            fit(&mut half, from, to);
+            let (a, b) = half.range_tuple();
+            assert!((a - start).abs() < 1e-6 && (b - a - 1.5 * third).abs() < 1e-6, "{a} {b}");
+            assert!(half.subs(a).distance(from) < 1e-9 && half.subs(b).distance(to) < 1e-9);
+        }
+        // A clamped curve is left as it is.
+        let line = BSplineCurve::new(KnotVec::bezier_knot(1), vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)]);
+        let mut same = Curve3D::BSplineCurve(line.clone());
+        clamp(&mut same);
+        assert_eq!(same, Curve3D::BSplineCurve(line));
     }
 
     /// A link placing representation `child` in `parent`, numbered `n` (and `n + 1`).
