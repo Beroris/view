@@ -1650,7 +1650,7 @@ impl App {
                     self.say(if ok { "Measurement copied" } else { "Couldn't copy the measurement" });
                 }
             }
-            Cmd::ModelView(_) | Cmd::ModelShading(_) | Cmd::ModelOrtho | Cmd::ModelSpin | Cmd::ModelMeasure => self.model_command(cmd),
+            Cmd::ModelView(_) | Cmd::ModelShading(_) | Cmd::ModelOrtho | Cmd::ModelSpin | Cmd::ModelMeasure | Cmd::ModelUp(_) => self.model_command(cmd),
             Cmd::ShowText(text) => {
                 if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()) {
                     doc.show_text(text);
@@ -1947,7 +1947,13 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SAVE);
         }
-        let _ = self.settings.save(&util::settings_file());
+        let file = util::settings_file();
+        // Which way is up in models is saved the moment it's picked, perhaps by a preview in
+        // another process, so the file's copy is the one to keep.
+        if file.exists() {
+            self.settings.model_up = Settings::load(&file).model_up;
+        }
+        let _ = self.settings.save(&file);
     }
 
     fn restyle(&mut self) {
@@ -3538,7 +3544,11 @@ impl App {
                 self.animation = None;
                 self.shown = None;
                 self.folder = Folder::single(&path);
-                let model = Model::open(&path, self.hwnd);
+                // Which way is up, if it was picked for this kind of file before. From the
+                // file, as the window that picked it may not be this one.
+                let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                let up = view_core::mesh::up_unsaid(&ext).and_then(|kind| Settings::load(&util::settings_file()).model_up.get(kind).copied());
+                let model = Model::open(&path, self.hwnd, up);
                 if let Some(peek) = &mut self.peek {
                     peek.model = Some(model);
                 }
@@ -3952,7 +3962,8 @@ impl App {
     /// The arrows turn it, and with Shift move it across; + and − zoom. 1, 3 and 7 are the
     /// front, right and top views as on a number pad in CAD programs, with Ctrl the opposite
     /// side; 0 or Home goes back to the first view, and V steps through them. W changes the
-    /// shading, P the projection, M measures and Space turns it like a turntable.
+    /// shading, P the projection, U which axis is up, M measures and Space turns it like a
+    /// turntable.
     fn model_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         use crate::model::Preset;
         let s = self.scale();
@@ -3994,6 +4005,7 @@ impl App {
             VK_V if !ctrl => Cmd::ModelView(None),
             VK_W if !ctrl => Cmd::ModelShading(None),
             VK_P if !ctrl => Cmd::ModelOrtho,
+            VK_U if !ctrl => Cmd::ModelUp(None),
             VK_M if !ctrl => Cmd::ModelMeasure,
             VK_SPACE => Cmd::ModelSpin,
             _ => return false,
@@ -4002,10 +4014,12 @@ impl App {
         true
     }
 
-    /// The model commands: views, shading, projection, the turntable and measuring.
+    /// The model commands: views, shading, projection, which way is up, the turntable and
+    /// measuring.
     fn model_command(&mut self, cmd: Cmd) {
         let snap = 12.0 * self.scale();
         let Some(m) = self.peek.as_mut().and_then(|p| p.model.as_mut()).filter(|m| m.ready()) else { return };
+        let mut remember = None;
         let say = match cmd {
             Cmd::ModelView(Some(p)) => {
                 m.show(p);
@@ -4016,6 +4030,20 @@ impl App {
             Cmd::ModelOrtho => {
                 m.toggle_ortho();
                 if m.ortho { "Orthographic" } else { "Perspective" }.to_string()
+            }
+            Cmd::ModelUp(to) => {
+                let up = m.set_up(to);
+                // Files that don't say which way is up are usually all one way where they come
+                // from, so the choice holds for every file of the kind; others say, so it's
+                // only for this one.
+                let ext = m.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                match view_core::mesh::up_unsaid(&ext) {
+                    Some(kind) => {
+                        remember = Some((kind, up));
+                        format!("{} for {kind} files", up.name())
+                    }
+                    None => up.name().to_string(),
+                }
             }
             Cmd::ModelSpin => {
                 m.toggle_spin();
@@ -4032,11 +4060,29 @@ impl App {
             }
             _ => return,
         };
+        if let Some((kind, up)) = remember {
+            self.remember_up(kind, up);
+        }
         if !say.is_empty() {
             self.say(&say);
         }
         self.ui.show(true);
         self.invalidate();
+    }
+
+    /// Remember which way is up in a kind of model. Saved straight into the settings file as it
+    /// is now, since this preview may have been open a while and the main window may have
+    /// changed other settings since.
+    fn remember_up(&mut self, kind: &str, up: view_core::mesh::Axis) {
+        let file = util::settings_file();
+        let mut saved = Settings::load(&file);
+        if up == view_core::mesh::Axis::Z {
+            saved.model_up.remove(kind);
+        } else {
+            saved.model_up.insert(kind.to_string(), up);
+        }
+        self.settings.model_up = saved.model_up.clone();
+        let _ = saved.save(&file);
     }
 
     fn standalone_key(&mut self, vk: u16, lp: isize) {

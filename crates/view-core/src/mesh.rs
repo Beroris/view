@@ -12,8 +12,10 @@
 //! - STEP (`.step`, `.stp`), from CAD programs: exact surfaces, turned into triangles by
 //!   [`crate::step`].
 //!
-//! Formats made Y-up are stood on Z like the rest. Parts are placed where their files put them,
-//! and sizes come out in millimetres where the file says its unit. Faces with more than three
+//! Formats made Y-up are stood on Z like the rest. Many files don't say which way is up, and
+//! are taken as Z-up; [`Axis`] and [`reorient`] let the viewer stand them on another axis.
+//! Parts are placed where their files put them, and sizes come out in millimetres where the
+//! file says its unit. Faces with more than three
 //! corners become fans of triangles. No OS calls but reading the files a glTF names beside it,
 //! in [`read_path`]: drawing is the platform's business.
 
@@ -34,17 +36,86 @@ const MAX_DEPTH: usize = 64;
 pub struct Mesh {
     /// Three corners per triangle.
     pub corners: Vec<[f32; 3]>,
+    /// The surface's own normal at each corner, for files that describe exact surfaces (STEP),
+    /// so curves are lit smooth. Empty when each triangle is lit flat.
+    pub normals: Vec<[f32; 3]>,
     pub min: [f32; 3],
     pub max: [f32; 3],
     /// Millimetres per unit of the coordinates: STL and OBJ don't say, and are taken as 1.
     pub mm_per_unit: f32,
     /// Triangles were left out past [`MAX_TRIANGLES`].
     pub cut: bool,
+    /// Which way was up in the file, as it was read: the corners have been stood on Z from it.
+    pub up: Axis,
+}
+
+/// Which of a model's axes points up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Axis {
+    #[default]
+    Z,
+    Y,
+    X,
+}
+
+impl Axis {
+    pub const ALL: [Axis; 3] = [Axis::Z, Axis::Y, Axis::X];
+
+    pub fn next(self) -> Axis {
+        match self {
+            Axis::Z => Axis::Y,
+            Axis::Y => Axis::X,
+            Axis::X => Axis::Z,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Axis::Z => "Z up",
+            Axis::Y => "Y up",
+            Axis::X => "X up",
+        }
+    }
+
+    /// The turn that stands a model with this axis up on Z.
+    fn stand(self) -> Transform {
+        match self {
+            Axis::Z => IDENTITY,
+            Axis::Y => Y_UP,
+            Axis::X => X_UP,
+        }
+    }
+}
+
+/// The turn from a model read as `was` up, and so stood on Z, to the same model stood on Z from
+/// `up` instead: rows a point is multiplied by, as `p · m`.
+pub fn reorient(was: Axis, up: Axis) -> [[f32; 3]; 3] {
+    let s = was.stand();
+    // The stands are turns, so turning back is the transpose.
+    let back: Transform = [s[0], s[3], s[6], s[1], s[4], s[7], s[2], s[5], s[8], 0.0, 0.0, 0.0];
+    let m = then(&back, &up.stand());
+    [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]]
+}
+
+/// The kind of model, as "STEP" or "STL", for remembering which way is up in it, if its files
+/// don't say. None for kinds that do, in the file or in their standard, such as glTF and 3MF.
+pub fn up_unsaid(ext: &str) -> Option<&'static str> {
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "step" | "stp" => "STEP",
+        "stl" => "STL",
+        "obj" => "OBJ",
+        "ply" => "PLY",
+        "off" => "OFF",
+        "amf" => "AMF",
+        "3ds" => "3DS",
+        _ => return None,
+    })
 }
 
 impl Mesh {
     fn new() -> Mesh {
-        Mesh { corners: Vec::new(), min: [f32::MAX; 3], max: [f32::MIN; 3], mm_per_unit: 1.0, cut: false }
+        Mesh { corners: Vec::new(), normals: Vec::new(), min: [f32::MAX; 3], max: [f32::MIN; 3], mm_per_unit: 1.0, cut: false, up: Axis::Z }
     }
 
     pub fn triangles(&self) -> usize {
@@ -770,6 +841,7 @@ pub fn gltf(data: &[u8], load: Companion) -> Result<Mesh, String> {
 
     let mut mesh = Mesh::new();
     mesh.mm_per_unit = 1000.0; // metres
+    mesh.up = Axis::Y;
     let nodes = doc["nodes"].as_array().map_or(&[][..], |n| n.as_slice());
     let ids = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_u64).map(|i| i as usize).collect::<Vec<_>>();
     let scene = doc["scene"].as_u64().unwrap_or(0) as usize;
@@ -1509,11 +1581,12 @@ pub fn fbx(data: &[u8]) -> Result<Mesh, String> {
     let mut mesh = Mesh::new();
     // Centimetres unless it says otherwise.
     mesh.mm_per_unit = setting("UnitScaleFactor").filter(|&u| u > 0.0 && u.is_finite()).map_or(10.0, |u| (u * 10.0) as f32);
-    let root = match setting("UpAxis").map(|v| v as i64) {
-        Some(2) => IDENTITY,
-        Some(0) => X_UP,
-        _ => Y_UP,
+    mesh.up = match setting("UpAxis").map(|v| v as i64) {
+        Some(2) => Axis::Z,
+        Some(0) => Axis::X,
+        _ => Axis::Y,
     };
+    let root = mesh.up.stand();
     let objects = nodes.iter().find(|n| n.name == "Objects").map_or(&[][..], |o| o.children.as_slice());
     let mut geometries: Vec<(i64, &FbxNode)> = Vec::new();
     let mut models: HashMap<i64, &FbxNode> = HashMap::new();
@@ -1749,11 +1822,12 @@ pub fn collada(data: &[u8]) -> Result<Mesh, String> {
     });
     let mut mesh = Mesh::new();
     mesh.mm_per_unit = meter * 1000.0;
-    let root = match up.as_str() {
-        "Z_UP" => IDENTITY,
-        "X_UP" => X_UP,
-        _ => Y_UP,
+    mesh.up = match up.as_str() {
+        "Z_UP" => Axis::Z,
+        "X_UP" => Axis::X,
+        _ => Axis::Y,
     };
+    let root = mesh.up.stand();
     // Corners, by the <vertices> or <source> that names them.
     let mut points: HashMap<&str, Vec<[f32; 3]>> = HashMap::new();
     for p in geometries.iter().flat_map(|g| &g.1) {
@@ -2178,6 +2252,7 @@ struct SceneState {
 fn scene_mesh(scene: &SceneNode, v1: bool) -> Result<Mesh, String> {
     let mut mesh = Mesh::new();
     mesh.mm_per_unit = 1000.0; // metres
+    mesh.up = Axis::Y;
     let mut state = SceneState { place: Y_UP, points: Rc::new(Vec::new()) };
     let mut placed = 0;
     visit_scene(&mut mesh, scene, &mut state, v1, 0, &mut placed);
@@ -2627,6 +2702,7 @@ mod tests {
             // Scaled by 3, moved 5 along X, then the parent turns X into Y.
             assert!(near(m.min, [-3.0, 5.0, 0.0]) && near(m.max, [0.0, 8.0, 0.0]), "{:?} {:?}", m.min, m.max);
             assert!((m.mm_per_unit - 1.0).abs() < 1e-6);
+            assert_eq!(m.up, Axis::Z);
         }
     }
 
@@ -2655,6 +2731,7 @@ Objects:  {
         // Y-up, stood on Z; centimetres.
         assert!(near(m.max, [2.0, 0.0, 2.0]));
         assert_eq!(m.mm_per_unit, 10.0);
+        assert_eq!(m.up, Axis::Y);
     }
 
     fn chunk(id: u16, body: &[u8]) -> Vec<u8> {
@@ -2783,6 +2860,30 @@ ROUTE A.b TO C.d
         // The turned one runs along -Z, that is +Y once stood on Z; the last reaches 3 along -Z.
         assert!(near(m.min, [0.0, 0.0, 0.0]) && near(m.max, [2.0, 3.0, 2.0]), "{:?} {:?}", m.min, m.max);
     }
+
+    fn turn(m: [[f32; 3]; 3], p: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|j| p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j])
+    }
+
+    #[test]
+    fn standing_on_another_axis() {
+        // A Y-up CAD part read as Z-up: its Y goes up, and its Z, towards the viewer of its
+        // front view, comes towards the viewer of View's front view, which looks along +Y.
+        assert!(near(turn(reorient(Axis::Z, Axis::Y), [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]));
+        assert!(near(turn(reorient(Axis::Z, Axis::Y), [0.0, 0.0, 1.0]), [0.0, -1.0, 0.0]));
+        assert!(near(turn(reorient(Axis::Z, Axis::X), [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]));
+        // Whatever it was read as, choosing an axis stands the file's own corners on it.
+        let p = [0.3, -0.7, 1.9];
+        for was in Axis::ALL {
+            for up in Axis::ALL {
+                let read = apply(&was.stand(), p);
+                assert!(near(turn(reorient(was, up), read), apply(&up.stand(), p)), "{was:?} to {up:?}");
+            }
+            assert!(near(turn(reorient(was, was), p), p));
+        }
+        assert_eq!(up_unsaid("STP"), Some("STEP"));
+        assert_eq!(up_unsaid("glb"), None);
+    }
 }
 
 // ---- STEP ----
@@ -2792,9 +2893,13 @@ fn step(data: &[u8]) -> Result<Mesh, String> {
     let t = crate::step::read(data, MAX_TRIANGLES)?;
     let mut mesh = Mesh::new();
     mesh.mm_per_unit = t.mm_per_unit;
-    for c in t.corners.chunks_exact(3) {
+    for (c, n) in t.corners.chunks_exact(3).zip(t.normals.chunks_exact(3)) {
+        let had = mesh.corners.len();
         if !mesh.push(c[0], c[1], c[2]) {
             break;
+        }
+        if mesh.corners.len() > had {
+            mesh.normals.extend_from_slice(n);
         }
     }
     mesh.done()

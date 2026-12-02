@@ -2,7 +2,9 @@
 //! still loads, and anything unknown is ignored.
 
 use crate::folder::SortKey;
+use crate::mesh::Axis;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -135,6 +137,8 @@ pub struct Settings {
     /// Look for a new version once a day, and install it when View closes.
     pub check_updates: bool,
     pub file_icons: FileIcons,
+    /// Which way is up in 3D models whose files don't say, by kind ("STEP"), where it isn't Z.
+    pub model_up: BTreeMap<String, Axis>,
 }
 
 impl Default for Settings {
@@ -166,6 +170,7 @@ impl Default for Settings {
             grid_size: 170,
             check_updates: true,
             file_icons: FileIcons::System,
+            model_up: BTreeMap::new(),
         }
     }
 }
@@ -212,7 +217,7 @@ mod tests {
     #[test]
     fn round_trips_through_a_file() {
         let path = std::env::temp_dir().join(format!("view-settings-{}.json", std::process::id()));
-        let s = Settings { sort: SortKey::Modified, accent: "#4c8dff".into(), ..Settings::default() };
+        let s = Settings { sort: SortKey::Modified, accent: "#4c8dff".into(), model_up: [("STEP".to_string(), Axis::Y)].into(), ..Settings::default() };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         assert_eq!(s.accent_rgb(), Some((0x4c, 0x8d, 0xff)));
