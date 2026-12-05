@@ -150,6 +150,14 @@ pub struct State {
     strip_out: bool,
     strip_from: f32,
     strip_at: Instant,
+    /// The name at the top goes away while a document shows under it, and comes back with the
+    /// mouse near: out or not, and how far (0 to 1) since when.
+    name_out: bool,
+    name_from: f32,
+    name_at: Instant,
+    /// Where the mouse brings the name back, while it's away for a document, and whether the
+    /// mouse was there when it was last drawn.
+    name_zone: Option<(D2D_RECT_F, bool)>,
     /// The mark on the chosen speed slides to it: the row it left, the row it's going to, and
     /// since when.
     speed_mark: (f32, f32),
@@ -205,6 +213,10 @@ impl State {
             strip_out: false,
             strip_from: 0.0,
             strip_at: long_ago,
+            name_out: true,
+            name_from: 1.0,
+            name_at: long_ago,
+            name_zone: None,
             speed_mark: (0.0, 0.0),
             speed_mark_at: long_ago,
             view_mark: None,
@@ -279,7 +291,28 @@ impl State {
             || self.speed_mark_at.elapsed() < SLIDE
             || self.view_mark_at.elapsed() < VIEW_SLIDE
             || self.strip_at.elapsed() < SLIDE
+            || self.name_at.elapsed() < SLIDE
             || self.glows.borrow().iter().any(Glow::moving)
+    }
+
+    /// Bring the name at the top back, or let it go, and say how far out it is, from 0 to 1.
+    fn show_name(&mut self, out: bool) -> f32 {
+        let now = {
+            let t = ease_out(self.name_at.elapsed().as_secs_f32() / SLIDE.as_secs_f32());
+            let to = if self.name_out { 1.0 } else { 0.0 };
+            self.name_from + (to - self.name_from) * t
+        };
+        if out != self.name_out {
+            self.name_from = now;
+            self.name_out = out;
+            self.name_at = Instant::now();
+        }
+        now
+    }
+
+    /// The mouse has moved to or from where it brings the name back: paint again.
+    pub fn name_stirred(&self, x: f32, y: f32) -> bool {
+        self.name_zone.is_some_and(|(r, was)| (x >= r.left && x < r.right && y >= r.top && y < r.bottom) != was)
     }
 
     /// Bring the filmstrip up, or let it go.
@@ -1351,6 +1384,31 @@ fn title(app: &mut App, gpu: &mut Gpu, aw: f32, mid: f32, alpha: f32, limit: Opt
     let ph = cx.px(PILL);
     let top = (mid - ph / 2.0).round();
     let pill = rect(x - pad, top, nw + cw + pad * 2.0, ph);
+    // Over a document, the name keeps out of the way of what's under it: a page, or text
+    // scrolled up to it. The mouse near it brings it back, and so does the information card.
+    let covered = app.peek.as_ref().and_then(|k| k.doc.as_ref()).is_some_and(|d| d.behind(pill));
+    let alpha = if covered {
+        let reach = cx.px(56.0);
+        let zone = D2D_RECT_F { left: pill.left - reach, top: 0.0, right: pill.right + reach, bottom: pill.bottom + cx.px(36.0) };
+        let (mx, my) = (app.mouse.0 as f32, app.mouse.1 as f32);
+        let near = app.ui.mouse_inside && mx >= zone.left && mx < zone.right && my >= zone.top && my < zone.bottom;
+        app.ui.name_zone = Some((zone, near));
+        let held = matches!(app.ui.pressed, Some(Hit::Title | Hit::Button(Cmd::GoToPage)));
+        let card = app.is_standalone() && app.settings.info_panel;
+        alpha * app.ui.show_name(near || held || card)
+    } else {
+        app.ui.name_zone = None;
+        app.ui.show_name(true);
+        alpha
+    };
+    // Away, it's not in the way of the mouse either: the text under it can be selected.
+    if alpha < 0.3 {
+        if alpha > 0.01 {
+            glass_box(gpu, &p, pill, ph / 2.0, s, alpha);
+            label(&cx, gpu, entry, rect(x, top, nw + cx.px(2.0), ph), 13.0, 600, Align::Left, p.text, alpha);
+        }
+        return;
+    }
     glass_box(gpu, &p, pill, ph / 2.0, s, alpha);
     // It shows or hides the information card, in the main window and for any file in a window
     // of its own (the Space preview has no card). It lights up under the mouse, but looks the
