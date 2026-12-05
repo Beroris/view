@@ -2379,6 +2379,10 @@ impl App {
             if let Some(g) = &mut self.grid {
                 g.keyed = false;
             }
+            // Near the name a document has pushed away, it comes back.
+            if self.ui.name_stirred(x as f32, y as f32) {
+                self.invalidate();
+            }
             // A zip's folder lights up under the mouse.
             if let Some(doc) = self.peek.as_mut().and_then(|p| p.doc.as_mut()).filter(|d| d.suits().is_some()) {
                 doc.hover = Some((x as f32, y as f32));
@@ -2646,6 +2650,15 @@ impl App {
                 // Shift moves it across instead of turning it, as the middle button does.
                 let pan = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
                 self.drag = Some(Drag::Orbit { x, y, from: (x, y), pan, moved: false });
+                return;
+            }
+            // With Alt held, a PDF or a drawing is dragged about by hand instead of its text
+            // being selected: the way round a page zoomed past the window.
+            if alt_held() && peek.doc.as_ref().is_some_and(|d| d.pannable()) {
+                self.drag = Some(Drag::Scroll { x, y });
+                unsafe {
+                    SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                }
                 return;
             }
             if let Some(doc) = peek.doc.as_mut().filter(|d| d.selectable()) {
@@ -4278,7 +4291,10 @@ impl App {
                 let model = self.peek.as_ref().and_then(|p| p.model.as_ref()).filter(|m| m.ready());
                 let measuring = self.ui.hit(x, y).is_none() && model.is_some_and(|m| m.measuring);
                 let panning = matches!(self.drag, Some(Drag::Orbit { pan: true, .. }));
-                let cursor = if folder {
+                // The hand, while Alt is held over a page it would drag, and while dragging.
+                let doc = self.peek.as_ref().and_then(|p| p.doc.as_ref());
+                let hand = doc.is_some_and(|d| d.zooms()) && (matches!(self.drag, Some(Drag::Scroll { .. })) || (self.drag.is_none() && self.ui.hit(x, y).is_none() && alt_held() && doc.is_some_and(|d| d.pannable())));
+                let cursor = if folder || hand {
                     IDC_HAND
                 } else if panning {
                     IDC_SIZEALL
@@ -4306,6 +4322,14 @@ impl App {
                 self.standalone_key(wp.0 as u16, lp.0);
                 Some(LRESULT(0))
             }
+            // Alt going down or up changes the cursor over a page, to the hand and back, without
+            // waiting for the mouse to move. The key itself is handled as it always was.
+            WM_SYSKEYDOWN | WM_SYSKEYUP | WM_KEYUP if wp.0 as u16 == VK_MENU.0 && self.ui.mouse_inside && self.is_standalone() && {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_SETCURSOR, WPARAM(self.hwnd.0 as usize), LPARAM(HTCLIENT as isize));
+                }
+                false
+            } => None,
             // Alt+F4, Alt+Space and the rest are for Windows to handle.
             WM_SYSKEYDOWN if self.is_standalone() => None,
             // A window of its own has View's menu, like the main window.
@@ -4805,4 +4829,9 @@ mod tests {
         assert_eq!(typed, "àt``s");
         assert!(dead.is_none());
     }
+}
+/// Alt is down right now, whichever window has the keyboard: the Space preview never does.
+fn alt_held() -> bool {
+    // A test build driven by posted messages has no keyboard to hold Alt on.
+    option_env!("VIEW_TEST_ALT").is_some() || (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) }) < 0
 }

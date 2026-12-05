@@ -476,6 +476,12 @@ impl Doc {
         !self.selectable() && self.laid.as_ref().is_some_and(|l| (l.grid.is_some() || drawing) && (l.wide > self.view.0 + 1.0 || l.height > self.view.1 + 1.0))
     }
 
+    /// A PDF or a drawing with more of it than the window shows, zoomed in or just long: held
+    /// with Alt, the mouse drags it about by hand.
+    pub fn pannable(&self) -> bool {
+        self.zooms() && self.laid.as_ref().is_some_and(|l| l.wide > self.view.0 + 1.0 || l.height > self.view.1 + 1.0)
+    }
+
     /// All of its height is on screen, so the wheel has nothing to do but go sideways.
     pub fn fits_height(&self) -> bool {
         self.laid.as_ref().is_some_and(|l| l.height <= self.view.1 + 1.0)
@@ -730,6 +736,22 @@ impl Doc {
         }
     }
 
+    /// Whether some of the document shows under `r`, a part of the window: a page or a slide
+    /// there, or text scrolled up to it. The name at the top gets out of its way.
+    pub fn behind(&self, r: D2D_RECT_F) -> bool {
+        let Some(laid) = &self.laid else { return false };
+        if !matches!(self.state, State::Text(_) | State::Pdf { .. }) {
+            return false;
+        }
+        let (dx, dy) = (self.origin.0 - self.scroll_x, self.origin.1 - self.scroll);
+        let sheets = if laid.pages.is_empty() { &laid.slides } else { &laid.pages };
+        if sheets.is_empty() {
+            // Text starts below the name, and only runs under it once scrolled.
+            return self.scroll > 4.0 * laid.scale;
+        }
+        sheets.iter().any(|p| p.left + dx < r.right && p.right + dx > r.left && p.top + dy < r.bottom && p.bottom + dy > r.top)
+    }
+
     /// Zoomed in or out from fitting the window.
     pub fn zoomed(&self) -> bool {
         self.zooms() && self.zoom != 1.0
@@ -972,7 +994,13 @@ impl Doc {
         if !fresh {
             // Laid out again at a new size: stay the same share of the way down.
             let share = self.laid.as_ref().filter(|l| l.height > 0.0).map(|l| (self.target.0 / l.height, self.target.1 / l.wide.max(1.0)));
+            let first = self.laid.is_none() && self.target.0 == 0.0 && self.scroll == 0.0;
             self.laid = self.lay_out(gpu, text, p, w, s);
+            // A PDF opens with its first page at the top, the room above it out of sight.
+            if let (true, Some(laid)) = (first, &self.laid) {
+                self.target.0 = laid.lead;
+                self.scroll = laid.lead;
+            }
             if let (Some((fy, fx)), Some(laid), None) = (share, &self.laid, self.resume) {
                 self.target = (fy * laid.height, fx * laid.wide);
                 self.scroll = self.target.0;
@@ -1248,7 +1276,7 @@ impl Doc {
 
     fn lay_out(&self, gpu: &Gpu, text: &Text, p: &Palette, w: f32, s: f32) -> Option<Laid> {
         let mut l = Lay { text, gpu, s, p, pieces: Vec::new(), brushes: HashMap::new() };
-        let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, tall: 0.0, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
+        let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, tall: 0.0, lead: 0.0, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
         let x = (PAD_X * s).round();
         let inner = (w - x * 2.0).max(40.0 * s);
         let mut y = (PAD_TOP * s).round();
@@ -1337,13 +1365,31 @@ impl Doc {
                 let pw = ((w - m * 2.0).max(40.0 * s) * self.zoom).round();
                 let left = ((w - pw) / 2.0).round().max(m);
                 laid.wide = laid.wide.max(pw + m * 2.0);
-                y = m;
-                for &(dw, dh) in pages {
-                    let ph = (pw * dh / dw).round();
+                // Room above the first page to scroll up into, as far as has that page in
+                // the middle of the window. It opens scrolled past it, the page at the top.
+                let tall = |&(dw, dh): &(f32, f32)| (pw * dh / dw).round();
+                let all: f32 = m + pages.iter().map(|p| tall(p) + m).sum::<f32>();
+                if all >= self.view.1 {
+                    laid.lead = pages.first().map_or(0.0, |p| ((self.view.1 - tall(p)) / 2.0 - m).round().max(0.0));
+                }
+                y = m + laid.lead;
+                for page in pages {
+                    let ph = tall(page);
                     laid.pages.push(rect(left, y, pw, ph));
                     y += ph + m;
                 }
                 laid.height = y;
+                // Zoomed out to less than the window is tall: in the middle of it, not
+                // left up at the top.
+                laid.tall = self.view.1;
+                if y < self.view.1 {
+                    let down = ((self.view.1 - y) / 2.0).round();
+                    for r in &mut laid.pages {
+                        r.top += down;
+                        r.bottom += down;
+                    }
+                    laid.height = self.view.1;
+                }
                 return Some(laid);
             }
             _ => return None,
@@ -1796,6 +1842,8 @@ struct Laid {
     /// The window's height it was laid out for, for a drawing, which is fitted to it; 0 for
     /// everything else, which only goes by the width.
     tall: f32,
+    /// The room above a PDF's first page, to scroll up into.
+    lead: f32,
     scale: f32,
     dark: bool,
     zoom: f32,
