@@ -191,6 +191,75 @@ pub fn copy_file(hwnd: HWND, path: &Path) -> bool {
     })
 }
 
+/// Put several files on the clipboard, to copy or (with `cut`) to move when they're pasted.
+pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    if paths.is_empty() {
+        return false;
+    }
+    let header = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, pt: POINT::default(), fNC: BOOL(0), fWide: BOOL(1) };
+    let mut bytes = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, size_of::<DROPFILES>()) }.to_vec();
+    for path in paths {
+        for u in wide_path(path) {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }.0.to_le_bytes();
+    with_clipboard(hwnd, || {
+        let ok = set(CF_HDROP.0 as u32, &bytes);
+        let f = registered("Preferred DropEffect");
+        if f != 0 {
+            set(f, &effect);
+        }
+        ok
+    })
+}
+
+/// Whether there are files on the clipboard to paste.
+pub fn has_files() -> bool {
+    unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+}
+
+/// The files on the clipboard, and whether they were cut (so pasting moves them).
+pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    if !has_files() || !open(hwnd) {
+        return None;
+    }
+    let found = unsafe {
+        GetClipboardData(CF_HDROP.0 as u32).ok().map(|h| {
+            let drop = HDROP(h.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut paths = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let len = DragQueryFileW(drop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(drop, i, Some(&mut buf));
+                paths.push(PathBuf::from(crate::util::from_wide(&buf)));
+            }
+            let f = registered("Preferred DropEffect");
+            let cut = f != 0
+                && GetClipboardData(f).ok().is_some_and(|h| {
+                    let h = HGLOBAL(h.0);
+                    let p = GlobalLock(h) as *const u32;
+                    if p.is_null() {
+                        return false;
+                    }
+                    let effect = p.read_unaligned();
+                    let _ = GlobalUnlock(h);
+                    effect & DROPEFFECT_MOVE.0 != 0
+                });
+            (paths, cut)
+        })
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    found.filter(|(paths, _)| !paths.is_empty())
+}
+
 // ---- Files ----
 
 /// Show the file selected in an Explorer window.
@@ -330,7 +399,7 @@ pub fn thumbnail(path: &Path, px: i32) -> Option<view_core::picture::Bitmap> {
 
 /// A bitmap handle's pixels, as premultiplied BGRA. The shell's bitmaps carry alpha when they
 /// have any; ones that don't leave it at zero, which here means opaque.
-fn hbitmap_pixels(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<view_core::picture::Bitmap> {
+pub fn hbitmap_pixels(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<view_core::picture::Bitmap> {
     use windows::Win32::Graphics::Gdi::*;
     unsafe {
         let mut bm = BITMAP::default();

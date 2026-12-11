@@ -1,0 +1,2311 @@
+//! The file browser: `view.exe --files [folder]`, or `view.exe <folder>`. A window of its own,
+//! drawn the way the rest of View is (Direct2D, Geist), meant to be what File Explorer isn't:
+//! up at once, and never waiting on anything. Folders are read on a thread of their own, icons
+//! come from the file's extension rather than the file, and thumbnails are only made in the grid.
+//!
+//! Nothing waits to move, either: scrolling, highlights and a folder's arrival are eased over a
+//! few frames, and stop being so when Windows' own animations are turned off.
+//!
+//! Typing searches: the folder's own files at once, then the folders below it (`search.rs`),
+//! listed after them with where each one is. Enter opens with Windows' default app; Space shows the file in
+//! View. Copying, moving and deleting go through the shell (see `fileops.rs`), so they behave
+//! as they do in Explorer.
+//!
+//! The drawing is in `files_draw.rs`.
+
+use crate::cmd::Cmd;
+use crate::gfx::{Gpu, Texture, rect};
+use crate::popup::{Entry, Mark};
+use crate::text::Text;
+use crate::theme::{self, Palette, Rgb};
+use crate::util::{self, Wide};
+use crate::{fileops, shell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use view_core::field::Field;
+use view_core::picture::Bitmap;
+use view_core::settings::{FilesSort, FilesView, Placement, Settings};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+#[path = "files_draw.rs"]
+mod draw;
+
+pub const CLASS: &str = "View.Files";
+
+/// A folder has been read.
+const WM_LISTED: u32 = WM_APP + 20;
+/// Something in the folder changed on disk.
+const WM_CHANGED: u32 = WM_APP + 21;
+/// Icons read from files are ready.
+const WM_ICONS: u32 = WM_APP + 22;
+/// The list of drives is ready.
+const WM_DRIVES: u32 = WM_APP + 23;
+/// A copy, move or delete has finished.
+const WM_OPDONE: u32 = WM_APP + 24;
+/// The search has found some more.
+const WM_FOUND: u32 = WM_APP + 25;
+
+/// Read the folder again, a moment after it last changed.
+const TIMER_RELIST: usize = 1;
+/// Say "Loading" if the folder is taking a while.
+const TIMER_LOADING: usize = 2;
+/// Take the message in the status bar away.
+const TIMER_TOAST: usize = 3;
+/// Let go of what the search read, once it's gone unused for a while.
+const TIMER_FORGET: usize = 4;
+
+// Sizes in DIPs.
+const TOOLBAR: f32 = 50.0;
+const SIDEBAR: f32 = 220.0;
+const HEADER: f32 = 32.0;
+const ROW: f32 = 32.0;
+const STATUS: f32 = 28.0;
+const CELL_W: f32 = 124.0;
+const CELL_H: f32 = 150.0;
+
+/// What the browser can be asked to do, from a key, a click or a menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Open,
+    /// Show the file in View.
+    Preview,
+    OpenWith,
+    Cut,
+    Copy,
+    Paste,
+    CopyPath,
+    Rename,
+    /// To the Recycle Bin, or with `true` for good.
+    Delete(bool),
+    Properties,
+    NewFolder,
+    Refresh,
+    Sort(FilesSort),
+    Layout(FilesView),
+    Hidden,
+    Terminal,
+    Explorer,
+    NewWindow,
+    SelectAll,
+    Back,
+    Forward,
+    Up,
+    EditPath,
+    ClearFilter,
+    /// Go to the folder a file found by searching is in.
+    Reveal,
+}
+
+/// One file or folder.
+pub struct Item {
+    pub name: String,
+    pub path: PathBuf,
+    pub dir: bool,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub hidden: bool,
+    /// Lower case, without the dot; empty for folders and files with none.
+    pub ext: String,
+    /// A computer or a share, which aren't folders to Windows though they open like them.
+    special: Option<&'static str>,
+    /// The date as it's shown, worked out the first time it's drawn.
+    date: std::cell::OnceCell<String>,
+}
+
+impl Item {
+    fn date(&self) -> &str {
+        self.date.get_or_init(|| self.modified.map(util::local_time).unwrap_or_default())
+    }
+
+    /// What its icon and type are filed under.
+    fn kind_key(&self) -> &str {
+        match self.special {
+            Some(kind) => kind,
+            None if self.dir => fileops::KIND_FOLDER,
+            None => &self.ext,
+        }
+    }
+}
+
+/// A folder as read from disk, for the window to take.
+struct Listing {
+    generation: u64,
+    result: Result<Vec<Item>, String>,
+    /// This is what's known so far, and a fuller one is on its way.
+    more: bool,
+}
+
+/// Where the user has been, to go back to.
+struct Visit {
+    dir: PathBuf,
+    focus: Option<String>,
+    scroll: f32,
+}
+
+/// What's known about a kind of file: its icon and what Windows calls it.
+struct Kind {
+    type_name: String,
+    icon: Option<Texture>,
+    /// When the icon arrived, to fade it in.
+    born: Option<Instant>,
+}
+
+/// An icon to fetch, off the window's thread.
+enum Ask {
+    /// The one all files of a kind share.
+    Kind(String),
+    /// One file's own.
+    File(PathBuf),
+}
+
+enum Got {
+    Kind(String, Option<Bitmap>),
+    File(PathBuf, Option<Bitmap>),
+}
+
+/// What's easing in or out: highlights under the mouse, the selection, and the like. Each is
+/// asked for by key while it's drawn, and moves a step towards where it's headed every frame.
+#[derive(Default)]
+pub struct Fades {
+    values: HashMap<u64, (f32, u64)>,
+    frame: u64,
+    dt: f32,
+    on: bool,
+    busy: bool,
+}
+
+impl Fades {
+    fn begin(&mut self, dt: f32, on: bool) {
+        self.frame += 1;
+        self.dt = dt;
+        self.on = on;
+        self.busy = false;
+    }
+
+    /// How far along `key` is, from 0 to 1, on its way to being lit or not. `ms` is how long
+    /// fading out takes; fading in takes half that, so the window answers faster than it lets go.
+    /// Something not drawn last frame starts where it's headed: only a change in view is eased.
+    fn get(&mut self, key: u64, lit: bool, ms: f32) -> f32 {
+        let to = if lit { 1.0 } else { 0.0 };
+        if !self.on {
+            return to;
+        }
+        let e = self.values.entry(key).or_insert((to, 0));
+        if e.1 + 1 < self.frame {
+            e.0 = to;
+        }
+        e.1 = self.frame;
+        if e.0 < to {
+            e.0 = (e.0 + self.dt * 2000.0 / ms).min(to);
+        } else if e.0 > to {
+            e.0 = (e.0 - self.dt * 1000.0 / ms).max(to);
+        }
+        if e.0 != to {
+            self.busy = true;
+        }
+        // Eased at both ends.
+        e.0 * e.0 * (3.0 - 2.0 * e.0)
+    }
+
+    /// Forget what wasn't drawn this frame. True if anything is still on its way.
+    fn end(&mut self) -> bool {
+        let frame = self.frame;
+        self.values.retain(|_, e| e.1 == frame);
+        self.busy
+    }
+}
+
+enum Edit {
+    /// Typing a path in the address box.
+    Path(Field),
+    /// Renaming a file, in place.
+    Rename { item: usize, field: Field },
+}
+
+/// What the mouse was pressed on, while it's held.
+enum Press {
+    /// A file: dragged far enough, it's dragged out. `collapse` is for a press on one of several
+    /// selected files, which only becomes the whole selection if it's let go without dragging.
+    Row { row: usize, x: f32, y: f32, collapse: bool },
+    /// The scroll bar's thumb, held this far below its top.
+    Thumb { grab: f32 },
+    /// The text box, to select by dragging.
+    Field,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Crumb(usize),
+    PathBox,
+    FilterBox,
+    ClearFilter,
+    ViewToggle,
+    More,
+    Place(usize),
+    Drive(usize),
+    Network,
+    Header(FilesSort),
+    Scroll,
+    Row(usize),
+    /// The list, off any file.
+    List,
+    /// The text box being typed in.
+    Field,
+}
+
+/// The browser's colours: pure greys, with the accent for what's selected.
+#[derive(Clone, Copy)]
+struct Colors {
+    dark: bool,
+    /// The title bar, toolbar and sidebar.
+    chrome: Rgb,
+    /// Behind the files.
+    content: Rgb,
+    /// Text boxes.
+    field: Rgb,
+    text: Rgb,
+    dim: Rgb,
+    /// Hairlines and hover fills are this colour, thinly.
+    edge: Rgb,
+    line: f32,
+    hover: f32,
+    accent: Rgb,
+}
+
+impl Colors {
+    fn new(p: &Palette) -> Colors {
+        if p.dark {
+            Colors { dark: true, chrome: Rgb(0x18, 0x18, 0x18), content: Rgb(0x20, 0x20, 0x20), field: Rgb(0x27, 0x27, 0x27), text: Rgb(0xEC, 0xEC, 0xEC), dim: Rgb(0x9C, 0x9C, 0x9C), edge: Rgb(255, 255, 255), line: 0.08, hover: 0.06, accent: p.accent }
+        } else {
+            Colors { dark: false, chrome: Rgb(0xF1, 0xF1, 0xF1), content: Rgb(0xFC, 0xFC, 0xFC), field: Rgb(0xFF, 0xFF, 0xFF), text: Rgb(0x1A, 0x1A, 0x1A), dim: Rgb(0x66, 0x66, 0x66), edge: Rgb(0, 0, 0), line: 0.10, hover: 0.05, accent: p.accent }
+        }
+    }
+}
+
+/// Where everything is, for drawing and for the mouse: worked out the same way by both.
+#[derive(Clone, Copy)]
+struct Geo {
+    s: f32,
+    w: f32,
+    h: f32,
+    /// The sidebar's width; none when the window is narrow.
+    side: f32,
+    /// The toolbar's bottom.
+    top: f32,
+    header: D2D_RECT_F,
+    list: D2D_RECT_F,
+    status: D2D_RECT_F,
+    grid: bool,
+    cols: usize,
+    cell_w: f32,
+    row_h: f32,
+    pad_x: f32,
+    pad_top: f32,
+    count: usize,
+}
+
+impl Geo {
+    fn view_h(&self) -> f32 {
+        self.list.bottom - self.list.top
+    }
+
+    fn content_h(&self) -> f32 {
+        self.pad_top * 2.0 + self.count.div_ceil(self.cols) as f32 * self.row_h
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_h() - self.view_h()).max(0.0)
+    }
+
+    /// Where row `row` is drawn.
+    fn cell(&self, row: usize, scroll: f32) -> D2D_RECT_F {
+        let (col, line) = (row % self.cols, row / self.cols);
+        rect(self.list.left + self.pad_x + col as f32 * self.cell_w, self.list.top + self.pad_top + line as f32 * self.row_h - scroll, self.cell_w, self.row_h)
+    }
+
+    fn row_at(&self, x: f32, y: f32, scroll: f32) -> Option<usize> {
+        let l = self.list;
+        if x < l.left || x >= l.right || y < l.top || y >= l.bottom {
+            return None;
+        }
+        let (lx, ly) = (x - l.left - self.pad_x, y - l.top - self.pad_top + scroll);
+        if lx < 0.0 || ly < 0.0 || lx >= self.cols as f32 * self.cell_w {
+            return None;
+        }
+        let row = (ly / self.row_h) as usize * self.cols + (lx / self.cell_w) as usize;
+        (row < self.count).then_some(row)
+    }
+
+    /// The rows at least partly in view.
+    fn visible(&self, scroll: f32) -> std::ops::Range<usize> {
+        let first = ((scroll - self.pad_top) / self.row_h).floor().max(0.0) as usize;
+        let last = ((scroll + self.view_h()) / self.row_h).ceil().max(0.0) as usize;
+        (first * self.cols).min(self.count)..((last + 1) * self.cols).min(self.count)
+    }
+
+    /// The scroll bar's track and thumb, when there's more than fits.
+    fn scroll_bar(&self, scroll: f32) -> Option<(D2D_RECT_F, D2D_RECT_F)> {
+        let max = self.max_scroll();
+        if max <= 0.0 {
+            return None;
+        }
+        let w = (12.0 * self.s).round();
+        let track = rect(self.list.right - w, self.list.top, w, self.view_h());
+        let thumb_h = (self.view_h() * self.view_h() / self.content_h()).max(36.0 * self.s).min(self.view_h());
+        let thumb = rect(track.left, track.top + (self.view_h() - thumb_h) * (scroll / max), w, thumb_h);
+        Some((track, thumb))
+    }
+
+    /// The details view's columns after the name: left edge and width of date, type and size.
+    /// The first two go when there's no room for them.
+    fn columns(&self) -> (Option<(f32, f32)>, Option<(f32, f32)>, (f32, f32)) {
+        let px = |d: f32| (d * self.s).round();
+        let lw = self.list.right - self.list.left;
+        let right = self.list.right - px(26.0);
+        let size = (right - px(84.0), px(84.0));
+        let kind = (lw > px(680.0)).then(|| (size.0 - px(160.0), px(160.0)));
+        let date = (lw > px(460.0)).then(|| (kind.map_or(size.0, |k| k.0) - px(150.0), px(150.0)));
+        (date, kind, size)
+    }
+}
+
+fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub struct Browser {
+    hwnd: HWND,
+    dpi: u32,
+    settings: Settings,
+    palette: Palette,
+    colors: Colors,
+    d3d: Option<ID3D11Device>,
+    gpu: Option<Gpu>,
+    text: Text,
+
+    dir: PathBuf,
+    /// The folder's own files, then from `here` on those the search found in the folders below.
+    items: Vec<Item>,
+    here: usize,
+    /// The items shown, in order: `items` filtered and sorted.
+    rows: Vec<usize>,
+    /// Selected items, the one the keyboard is on, and where a Shift selection starts. All index
+    /// `items`.
+    selected: HashSet<usize>,
+    focus: Option<usize>,
+    anchor: Option<usize>,
+    loading: bool,
+    /// Whether to say so: only once it's taken a moment.
+    loading_shown: bool,
+    /// The network is still being searched for computers, beyond the ones listed.
+    searching: bool,
+    error: Option<String>,
+    /// Counts folders entered, so a slow folder's listing can't land in the next one.
+    generation: u64,
+    listed: Arc<(Mutex<Option<Listing>>, Condvar)>,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+    /// A file to select once the folder is read, and how far down to start.
+    select_after: Option<String>,
+    scroll_after: Option<f32>,
+    /// Start renaming the file selected then: a new folder.
+    rename_after: bool,
+    /// How far down the list is headed, and how far it's drawn: the second eases to the first.
+    scroll: f32,
+    scroll_shown: f32,
+    /// Whether to ease things at all: Windows' "animation effects" setting.
+    motion: bool,
+    fades: Fades,
+    /// The next listing is a folder just entered, not a refresh, and comes in from this side:
+    /// 1 for going deeper, -1 for coming back out.
+    arriving: bool,
+    heading: f32,
+    /// A folder's contents easing in: since when, and from which side (0 to fade in place).
+    arrive: Option<(Instant, f32)>,
+    /// Where the sidebar's marker is drawn, on its way to the place the window is showing.
+    side_mark: Option<f32>,
+    /// When the last frame was drawn, while frames are following one another.
+    last_frame: Option<Instant>,
+    /// What's been typed to narrow the folder down.
+    filter: Field,
+    search: crate::search::Search,
+    /// The search that's still running, and what was typed for the last one.
+    finding: Option<u64>,
+    sought: String,
+    /// What the running search has found in the tree as it is now: all that stays when it ends.
+    found_fresh: HashSet<PathBuf>,
+    /// How many matched below, counting those past what's listed, and whether Everything said.
+    found_total: usize,
+    by_everything: bool,
+    /// Everything doesn't keep track of this folder, so it isn't asked again here.
+    own_engine: bool,
+    /// The match selected for the user, ready for Enter: the first one. While it's still the
+    /// selection, a better first match takes its place as the search finds more.
+    first_pick: Option<PathBuf>,
+    edit: Option<Edit>,
+    field_scroll: f32,
+    /// The text box as last drawn, for placing the caret with the mouse.
+    field_hit: Option<(IDWriteTextLayout, f32, D2D_RECT_F)>,
+    /// A key that was acted on also types a character, to be left out.
+    eat_char: bool,
+    /// The first half of a character that comes in two.
+    high_surrogate: Option<u16>,
+
+    places: Vec<fileops::Place>,
+    drives: Vec<fileops::Drive>,
+    drives_slot: Arc<Mutex<Option<Vec<fileops::Drive>>>>,
+    kinds: HashMap<String, Kind>,
+    /// Icons of files that have their own, and those asked for.
+    file_icons: HashMap<PathBuf, Option<(Texture, Instant)>>,
+    icon_asked: HashSet<PathBuf>,
+    icon_tx: mpsc::Sender<Ask>,
+    icon_done: Arc<Mutex<Vec<Got>>>,
+    thumbs: crate::thumbs::Thumbs,
+
+    /// The buttons and boxes as last drawn.
+    hits: Vec<(D2D_RECT_F, Hit)>,
+    hover: Option<Hit>,
+    tracking: bool,
+    press: Option<Press>,
+    /// Files are being dragged out of this window, so a drop on it isn't a new arrival.
+    dragging: bool,
+    watcher: Option<Watcher>,
+    toast: Option<String>,
+}
+
+// ---- Reading folders ----
+
+/// What's in a folder. `search` is for the network's list of computers: without it, only the
+/// ones Windows knows of already.
+fn read_folder(dir: &Path, search: bool) -> Result<Vec<Item>, String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::Storage::FileSystem::*;
+    let place = |name: String, path: String, kind: &'static str| Item { name, path: PathBuf::from(path), dir: true, size: 0, modified: None, hidden: false, ext: String::new(), special: Some(kind), date: std::cell::OnceCell::new() };
+    match fileops::net(dir) {
+        Some(fileops::Net::Root) => return Ok(fileops::computers(search).into_iter().map(|name| place(name.clone(), format!("\\\\{name}"), fileops::KIND_SERVER)).collect()),
+        Some(fileops::Net::Server(server)) => return Ok(fileops::shares(&server)?.into_iter().map(|name| place(name.clone(), format!("\\\\{server}\\{name}"), fileops::KIND_SHARE)).collect()),
+        None => {}
+    }
+    let sep = b'\\' as u16;
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    // Past Windows' old limit on a path's length, it has to be asked for in its long form.
+    if pattern.len() > 240 && !pattern.starts_with(&[sep, sep, b'?' as u16]) {
+        pattern = if pattern.starts_with(&[sep, sep]) { "\\\\?\\UNC".encode_utf16().chain(pattern[1..].iter().copied()).collect() } else { "\\\\?\\".encode_utf16().chain(pattern.iter().copied()).collect() };
+    }
+    if pattern.last() != Some(&sep) {
+        pattern.push(sep);
+    }
+    pattern.extend([b'*' as u16, 0]);
+    let mut found = WIN32_FIND_DATAW::default();
+    // Names, sizes and dates all come with the listing itself, many to a round trip and without
+    // the old short names: nothing more is read from disk per file.
+    let handle = match unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoBasic, &mut found as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) } {
+        Ok(handle) => handle,
+        Err(e) => {
+            return match e.code().0 as u32 & 0xFFFF {
+                2 | 18 => Ok(Vec::new()),
+                5 => Err("Windows won't let View open this folder.".to_string()),
+                3 | 53 | 67 => Err("This folder isn't there any more.".to_string()),
+                21 => Err("There's nothing in this drive.".to_string()),
+                _ => Err(format!("Windows couldn't open this folder: {}", e.message())),
+            };
+        }
+    };
+    let mut items = Vec::new();
+    loop {
+        let len = found.cFileName.iter().position(|&u| u == 0).unwrap_or(found.cFileName.len());
+        let wide = &found.cFileName[..len];
+        if wide != [b'.' as u16] && wide != [b'.' as u16, b'.' as u16] {
+            let name = std::ffi::OsString::from_wide(wide);
+            let path = dir.join(&name);
+            let attrs = found.dwFileAttributes;
+            let is_dir = attrs & 0x10 != 0;
+            let ext = if is_dir { String::new() } else { path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
+            // Windows counts in tenths of a microsecond from 1601.
+            let ticks = ((found.ftLastWriteTime.dwHighDateTime as u64) << 32) | found.ftLastWriteTime.dwLowDateTime as u64;
+            let modified = ticks.checked_sub(116_444_736_000_000_000).map(|t| std::time::UNIX_EPOCH + Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100));
+            let size = if is_dir { 0 } else { ((found.nFileSizeHigh as u64) << 32) | found.nFileSizeLow as u64 };
+            items.push(Item { name: name.to_string_lossy().into_owned(), path, dir: is_dir, size, modified, hidden: attrs & 0x2 != 0, ext, special: None, date: std::cell::OnceCell::new() });
+        }
+        if unsafe { FindNextFileW(handle, &mut found) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    Ok(items)
+}
+
+/// Tells the window when its folder changes on disk, until dropped.
+struct Watcher {
+    stop: Arc<Event>,
+}
+
+struct Event(isize);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut _));
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(HANDLE(self.stop.0 as *mut _));
+        }
+    }
+}
+
+fn watch(hwnd: HWND, dir: &Path, generation: u64) -> Option<Watcher> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+    let path = Wide::path(dir);
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+    let change = unsafe { FindFirstChangeNotificationW(path.pcwstr(), false, filter) }.ok()?;
+    let stop = Arc::new(Event(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?.0 as isize));
+    let (theirs, change, owner) = (stop.clone(), change.0 as isize, hwnd.0 as isize);
+    let _ = std::thread::Builder::new().name("watch".into()).spawn(move || unsafe {
+        let handles = [HANDLE(change as *mut _), HANDLE(theirs.0 as *mut _)];
+        while WaitForMultipleObjects(&handles, false, INFINITE) == WAIT_OBJECT_0 {
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_CHANGED, WPARAM(generation as usize), LPARAM(0));
+            // A download or a build changes a folder many times a second; one look is enough.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if FindNextChangeNotification(handles[0]).is_err() {
+                break;
+            }
+        }
+        let _ = FindCloseChangeNotification(handles[0]);
+    });
+    Some(Watcher { stop })
+}
+
+impl Browser {
+    fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    fn client_size(&self) -> (f32, f32) {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut r);
+        }
+        ((r.right - r.left).max(1) as f32, (r.bottom - r.top).max(1) as f32)
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn say(&mut self, what: &str) {
+        self.toast = Some(what.to_string());
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TOAST, 4000, None);
+        }
+        self.invalidate();
+    }
+
+    fn geo(&self) -> Geo {
+        let s = self.scale();
+        let (w, h) = self.client_size();
+        let px = |d: f32| (d * s).round();
+        let side = if w > px(600.0) { px(SIDEBAR) } else { 0.0 };
+        let top = px(TOOLBAR);
+        let grid = self.settings.files.view == FilesView::Grid;
+        let status = rect(side, h - px(STATUS), w - side, px(STATUS));
+        let header = rect(side, top, w - side, if grid { 0.0 } else { px(HEADER) });
+        let list = D2D_RECT_F { left: side, top: header.bottom, right: w, bottom: status.top.max(header.bottom + 1.0) };
+        let lw = list.right - list.left;
+        let (cols, cell_w, row_h, pad_x, pad_top) = if grid {
+            let pad = px(12.0);
+            ((((lw - pad * 2.0) / px(CELL_W)).floor().max(1.0)) as usize, px(CELL_W), px(CELL_H), pad, px(10.0))
+        } else {
+            (1, (lw - px(20.0)).max(1.0), px(ROW), px(8.0), px(4.0))
+        };
+        Geo { s, w, h, side, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count: self.rows.len() }
+    }
+
+    // ---- Going places ----
+
+    fn visit(&self) -> Visit {
+        Visit { dir: self.dir.clone(), focus: self.focus.map(|i| self.items[i].name.clone()), scroll: self.scroll }
+    }
+
+    /// Go to a folder, remembering this one to come back to.
+    fn go(&mut self, to: PathBuf) {
+        if to == self.dir {
+            return self.list();
+        }
+        self.back.push(self.visit());
+        if self.back.len() > 100 {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+        self.heading = 1.0;
+        self.enter(to, None, 0.0);
+    }
+
+    /// Whether this is one of the network's lists, which aren't folders: nothing can be made,
+    /// pasted or renamed there.
+    fn virtual_dir(&self) -> bool {
+        fileops::net(&self.dir).is_some()
+    }
+
+    fn jump(&mut self) {
+        self.scroll_shown = self.scroll;
+    }
+
+    /// Give the folder being read this long to arrive, and take it if it does.
+    fn await_listing(&mut self, ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let slot = self.listed.clone();
+        while self.loading {
+            let guard = slot.0.lock().unwrap();
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (guard, _) = slot.1.wait_timeout_while(guard, left, |l| l.is_none()).unwrap();
+            let ready = guard.is_some();
+            drop(guard);
+            if !ready {
+                break;
+            }
+            self.on_listed();
+        }
+    }
+
+    fn enter(&mut self, dir: PathBuf, select: Option<String>, scroll: f32) {
+        self.generation += 1;
+        self.items.clear();
+        self.rows.clear();
+        self.selected.clear();
+        self.focus = None;
+        self.anchor = None;
+        self.filter = Field::new(200);
+        self.edit = None;
+        self.error = None;
+        self.select_after = select;
+        self.scroll_after = Some(scroll);
+        self.rename_after = false;
+        self.file_icons.clear();
+        self.icon_asked.clear();
+        self.loading = true;
+        self.loading_shown = false;
+        self.searching = false;
+        self.here = 0;
+        self.search.cancel();
+        // What the search read is kept while it could still be of use: in the folders below
+        // where it was read.
+        if self.search.holding() && !dir.starts_with(&self.dir) {
+            self.search.forget();
+        }
+        self.finding = None;
+        self.sought.clear();
+        self.found_fresh.clear();
+        self.found_total = 0;
+        self.own_engine = false;
+        self.arriving = true;
+        self.watcher = None;
+        self.watcher = watch(self.hwnd, &dir, self.generation);
+        self.dir = dir;
+        let name = self.crumbs().pop().map(|(name, _)| name).unwrap_or_default();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, Wide::new(&format!("{name} - View")).pcwstr());
+            // Only a slow folder (a network share, a sleeping disk) gets to say it's loading.
+            SetTimer(Some(self.hwnd), TIMER_LOADING, 150, None);
+        }
+        util::trace("files: enter");
+        self.list();
+        // A folder on this PC is read in a few milliseconds. Waiting that long goes straight
+        // from one folder to the next, with no empty frame between them.
+        if !self.dir.to_string_lossy().starts_with("\\\\") {
+            self.await_listing(30);
+        }
+    }
+
+    /// Read the folder, off this thread. `on_listed` takes it from there.
+    fn list(&mut self) {
+        let (slot, dir, generation, hwnd) = (self.listed.clone(), self.dir.clone(), self.generation, self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("list".into()).spawn(move || {
+            // Windows can take many seconds to look round the network: the computers it knows
+            // of already are shown first, and the rest when they've been found.
+            let stages: &[bool] = if fileops::net(&dir) == Some(fileops::Net::Root) { &[false, true] } else { &[true] };
+            for &search in stages {
+                let result = read_folder(&dir, search);
+                *slot.0.lock().unwrap() = Some(Listing { generation, result, more: !search });
+                slot.1.notify_all();
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LISTED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn on_listed(&mut self) {
+        let Some(l) = self.listed.0.lock().unwrap().take() else { return };
+        if l.generation != self.generation {
+            return;
+        }
+        util::trace("files: listed");
+        self.searching = l.more;
+        // The same files stay selected through a refresh.
+        let held = self.held();
+        if matches!(self.edit, Some(Edit::Rename { .. })) {
+            self.edit = None;
+        }
+        // What the search found below stays on the end.
+        let below = self.items.split_off(self.here.min(self.items.len()));
+        match l.result {
+            Ok(items) => {
+                self.items = items;
+                self.here = self.items.len();
+                self.items.extend(below);
+                self.error = None;
+            }
+            Err(e) => {
+                self.items.clear();
+                self.here = 0;
+                self.error = Some(e);
+            }
+        }
+        self.loading = false;
+        self.hold(held);
+        self.rebuild_rows();
+        if let Some(s) = self.scroll_after.take() {
+            self.scroll = s;
+        }
+        if let Some(name) = self.select_after.take().map(|n| n.to_lowercase()) {
+            if let Some(i) = self.items.iter().position(|it| it.name.to_lowercase() == name) {
+                self.selected = HashSet::from([i]);
+                self.focus = Some(i);
+                self.anchor = Some(i);
+                if let Some(row) = self.row_of(i) {
+                    self.reveal(row);
+                }
+            }
+        }
+        if std::mem::take(&mut self.rename_after) {
+            self.start_rename();
+        }
+        if std::mem::take(&mut self.arriving) {
+            self.jump();
+            self.arrive = Some((Instant::now(), std::mem::take(&mut self.heading)));
+        }
+        // Their icons can be on their way before the first frame is drawn.
+        let g = self.geo();
+        self.ensure_icons(g.visible(self.scroll));
+        self.invalidate();
+    }
+
+    /// Which files are selected and where the keyboard is, by path: to put back with `hold`
+    /// after the list has changed under them.
+    fn held(&self) -> (HashSet<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+        let path = |i: usize| self.items.get(i).map(|it| it.path.clone());
+        (self.selected.iter().filter_map(|&i| path(i)).collect(), self.focus.and_then(path), self.anchor.and_then(path))
+    }
+
+    fn hold(&mut self, (selected, focus, anchor): (HashSet<PathBuf>, Option<PathBuf>, Option<PathBuf>)) {
+        let find = |path: &Option<PathBuf>| path.as_ref().and_then(|p| self.items.iter().position(|it| it.path == *p));
+        self.focus = find(&focus);
+        self.anchor = find(&anchor);
+        self.selected = if selected.is_empty() { HashSet::new() } else { self.items.iter().enumerate().filter(|(_, it)| selected.contains(&it.path)).map(|(i, _)| i).collect() };
+    }
+
+    /// Take some of what the search found off the list.
+    fn keep_found(&mut self, keep: impl Fn(&Item) -> bool) {
+        if self.items[self.here..].iter().all(&keep) {
+            return;
+        }
+        let held = self.held();
+        if matches!(self.edit, Some(Edit::Rename { .. })) {
+            self.edit = None;
+        }
+        let mut at = 0;
+        let here = self.here;
+        self.items.retain(|it| {
+            at += 1;
+            at <= here || keep(it)
+        });
+        self.hold(held);
+    }
+
+    /// Look through the folders below for what's typed, once there's enough of it to go on.
+    /// `again` reads them afresh, as a new search does by itself.
+    fn seek(&mut self, again: bool) {
+        let text = self.filter.text();
+        if text.trim().chars().count() < 2 || self.virtual_dir() || self.error.is_some() {
+            self.search.cancel();
+            self.finding = None;
+            self.sought.clear();
+            self.found_total = 0;
+            return self.keep_found(|_| false);
+        }
+        // What's found already and still matches stays put while the new search runs.
+        let needle = crate::search::Needle::new(&text);
+        self.keep_found(|it| needle.matches(&it.name));
+        let again = again || self.sought.is_empty();
+        self.sought = text;
+        self.found_fresh.clear();
+        self.found_total = self.items.len() - self.here;
+        util::trace("files: search asked");
+        self.finding = Some(self.search.start(&self.dir, &self.sought, self.settings.files.hidden, again, !self.own_engine));
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_FORGET, 60_000, None);
+        }
+    }
+
+    /// Files below may have been moved, renamed or deleted: if a search is showing, run it
+    /// again on the folders as they are now.
+    fn seek_afresh(&mut self) {
+        if !self.sought.is_empty() {
+            self.search.forget();
+            self.seek(true);
+            self.rebuild_rows();
+        }
+    }
+
+    /// The search has more to show.
+    fn on_found(&mut self) {
+        let mut changed = false;
+        for batch in self.search.take() {
+            if Some(batch.generation) != self.finding {
+                continue;
+            }
+            if batch.unknown {
+                // Everything doesn't keep track of this folder: View looks itself.
+                self.own_engine = true;
+                self.finding = Some(self.search.start(&self.dir, &self.sought, self.settings.files.hidden, true, false));
+                continue;
+            }
+            changed = true;
+            util::trace("files: found some");
+            self.by_everything = batch.everything;
+            self.found_total = batch.total;
+            let have: HashSet<&PathBuf> = self.items[self.here..].iter().map(|it| &it.path).collect();
+            let new: Vec<_> = batch.found.into_iter().filter(|f| !have.contains(&f.path)).collect();
+            if batch.fresh {
+                self.found_fresh.extend(new.iter().map(|f| f.path.clone()));
+                self.found_fresh.extend(have.into_iter().cloned());
+            }
+            for f in new {
+                let ext = if f.dir { String::new() } else { f.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
+                let modified = f.modified.checked_sub(116_444_736_000_000_000).filter(|_| f.modified != 0).map(|t| std::time::UNIX_EPOCH + Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100));
+                self.items.push(Item { name: f.name, path: f.path, dir: f.dir, size: f.size, modified, hidden: f.hidden, ext, special: None, date: std::cell::OnceCell::new() });
+            }
+            if batch.done {
+                // What an older reading of the folders had that isn't there now goes.
+                let fresh = std::mem::take(&mut self.found_fresh);
+                self.keep_found(|it| fresh.contains(&it.path));
+                self.finding = None;
+                util::trace("files: search done");
+            }
+        }
+        if changed {
+            let ours = match (self.selected.len(), self.selected.iter().next(), &self.first_pick) {
+                (0, ..) => true,
+                (1, Some(&i), Some(pick)) => self.items[i].path == *pick,
+                _ => false,
+            };
+            self.rebuild_rows();
+            if ours && !self.rows.is_empty() {
+                // Without scrolling back up to it, if the list has been scrolled meanwhile.
+                let scroll = self.scroll;
+                self.select_only(0);
+                self.scroll = scroll;
+                self.first_pick = Some(self.items[self.rows[0]].path.clone());
+            }
+            let g = self.geo();
+            self.scroll = self.scroll.min(g.max_scroll());
+            self.ensure_icons(g.visible(self.scroll));
+            self.invalidate();
+        }
+    }
+
+    /// Where a file the search found is, from the open folder down.
+    fn whereabouts(&self, item: usize) -> Option<String> {
+        if item < self.here {
+            return None;
+        }
+        let parent = self.items[item].path.parent()?;
+        Some(parent.strip_prefix(&self.dir).unwrap_or(parent).to_string_lossy().into_owned())
+    }
+
+    /// Work out which items show, and in what order: the folder's own first, then what was
+    /// found below it.
+    fn rebuild_rows(&mut self) {
+        let needle = crate::search::Needle::new(&self.filter.text());
+        let f = &self.settings.files;
+        let (hidden, sort, descending) = (f.hidden, f.sort, f.descending);
+        let (items, here) = (&self.items, self.here);
+        let mut rows: Vec<usize> = (0..items.len()).filter(|&i| (hidden || !items[i].hidden) && (i >= here || needle.is_empty() || needle.matches(&items[i].name))).collect();
+        rows.sort_by(|&a, &b| {
+            if (a < here) != (b < here) {
+                return b.cmp(&a).reverse();
+            }
+            let (x, y) = (&items[a], &items[b]);
+            let by_name = || view_core::natural::compare(&x.name, &y.name);
+            y.dir.cmp(&x.dir).then_with(|| {
+                let order = match sort {
+                    FilesSort::Name => by_name(),
+                    FilesSort::Modified => x.modified.cmp(&y.modified).then_with(by_name),
+                    FilesSort::Kind => x.ext.cmp(&y.ext).then_with(by_name),
+                    FilesSort::Size => x.size.cmp(&y.size).then_with(by_name),
+                };
+                if descending { order.reverse() } else { order }
+            })
+        });
+        // Nothing stays selected out of sight, where Delete would take it unseen.
+        let shown: HashSet<usize> = rows.iter().copied().collect();
+        self.selected.retain(|i| shown.contains(i));
+        self.focus = self.focus.filter(|i| shown.contains(i));
+        self.anchor = self.anchor.filter(|i| shown.contains(i));
+        self.rows = rows;
+    }
+
+    fn row_of(&self, item: usize) -> Option<usize> {
+        self.rows.iter().position(|&i| i == item)
+    }
+
+    /// Scroll just far enough that a row is in view.
+    fn reveal(&mut self, row: usize) {
+        let g = self.geo();
+        let c = g.cell(row, 0.0);
+        let (top, bottom) = (c.top - g.list.top - g.pad_top, c.bottom - g.list.top + g.pad_top);
+        if top < self.scroll {
+            self.scroll = top;
+        } else if bottom > self.scroll + g.view_h() {
+            self.scroll = bottom - g.view_h();
+        }
+        self.scroll = self.scroll.clamp(0.0, g.max_scroll());
+    }
+
+    /// The address bar's steps: each folder on the way down to this one, with what it's called.
+    fn crumbs(&self) -> Vec<(String, PathBuf)> {
+        // On the network the way down starts at "Network", then the computer, then its share.
+        let whole = self.dir.to_string_lossy();
+        if let Some(rest) = whole.strip_prefix("\\\\").filter(|r| !r.starts_with(['?', '.'])) {
+            let mut out = vec![("Network".to_string(), PathBuf::from(fileops::NETWORK))];
+            let mut path = String::from("\\");
+            for part in rest.split('\\').filter(|p| !p.is_empty()) {
+                path.push('\\');
+                path.push_str(part);
+                out.push((part.to_string(), PathBuf::from(&path)));
+            }
+            return out;
+        }
+        let mut out: Vec<(String, PathBuf)> = self
+            .dir
+            .ancestors()
+            .map(|a| {
+                let name = a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| a.to_string_lossy().trim_end_matches('\\').to_string());
+                (name, a.to_path_buf())
+            })
+            .filter(|(name, _)| !name.is_empty())
+            .collect();
+        out.reverse();
+        out
+    }
+
+    // ---- The selection ----
+
+    /// The selected files, in the order they're shown.
+    fn selection(&self) -> Vec<PathBuf> {
+        self.rows.iter().filter(|i| self.selected.contains(i)).map(|&i| self.items[i].path.clone()).collect()
+    }
+
+    fn select_only(&mut self, row: usize) {
+        let Some(&item) = self.rows.get(row) else { return };
+        self.selected = HashSet::from([item]);
+        self.focus = Some(item);
+        self.anchor = Some(item);
+    }
+
+    /// Put the keyboard on a row: alone, or with Shift, everything from the anchor to it.
+    fn move_to(&mut self, row: usize, extend: bool) {
+        let Some(&item) = self.rows.get(row) else { return };
+        if extend {
+            let from = self.anchor.and_then(|a| self.row_of(a)).unwrap_or(row);
+            self.selected = self.rows[from.min(row)..=from.max(row)].iter().copied().collect();
+            if self.anchor.is_none() {
+                self.anchor = Some(item);
+            }
+        } else {
+            self.selected = HashSet::from([item]);
+            self.anchor = Some(item);
+        }
+        self.focus = Some(item);
+        self.reveal(row);
+    }
+
+    // ---- Doing things ----
+
+    pub fn act(&mut self, a: Act) {
+        // A list of computers or shares has nothing in it to copy, rename or delete.
+        if self.virtual_dir() && matches!(a, Act::Preview | Act::OpenWith | Act::Cut | Act::Copy | Act::Paste | Act::Rename | Act::Delete(_) | Act::Properties | Act::NewFolder | Act::Terminal) {
+            return;
+        }
+        match a {
+            Act::Open => self.open_selected(),
+            Act::Preview => {
+                if let Some(it) = self.focus.or_else(|| self.selected.iter().next().copied()).map(|i| &self.items[i]) {
+                    if !it.dir {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).arg(&it.path).spawn();
+                        }
+                    }
+                }
+            }
+            Act::OpenWith => {
+                if let Some(p) = self.selection().first() {
+                    shell::open_with(self.hwnd, p);
+                }
+            }
+            Act::Cut | Act::Copy => {
+                let paths = self.selection();
+                if !paths.is_empty() && shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                    let what = if paths.len() == 1 { "1 item".to_string() } else { format!("{} items", paths.len()) };
+                    self.say(&if a == Act::Cut { format!("{what} ready to move: paste where they should go") } else { format!("Copied {what}") });
+                }
+            }
+            Act::Paste => {
+                if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
+                    fileops::transfer(self.hwnd, paths, self.dir.clone(), cut, WM_OPDONE);
+                }
+            }
+            Act::CopyPath => {
+                let paths = self.selection();
+                let text = if paths.is_empty() { self.dir.to_string_lossy().into_owned() } else { paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n") };
+                if shell::copy_text(self.hwnd, &text) {
+                    self.say("Copied the path");
+                }
+            }
+            Act::Rename => self.start_rename(),
+            Act::Delete(forever) => fileops::delete(self.hwnd, self.selection(), forever, WM_OPDONE),
+            Act::Properties => {
+                let target = self.selection().into_iter().next().unwrap_or_else(|| self.dir.clone());
+                shell::properties(self.hwnd, &target);
+            }
+            Act::NewFolder => match fileops::new_folder(&self.dir) {
+                Ok(path) => {
+                    self.clear_filter();
+                    self.select_after = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.rename_after = true;
+                    self.list();
+                }
+                Err(e) => self.say(&format!("Windows wouldn't make a folder here: {e}")),
+            },
+            Act::Refresh => {
+                self.list();
+                self.refresh_drives();
+                self.seek(true);
+            }
+            Act::Sort(key) => {
+                let f = &mut self.settings.files;
+                if f.sort == key {
+                    f.descending = !f.descending;
+                } else {
+                    f.sort = key;
+                    // Newest and biggest first is what those two are sorted for.
+                    f.descending = matches!(key, FilesSort::Modified | FilesSort::Size);
+                }
+                self.rebuild_rows();
+                self.arrive = Some((Instant::now(), 0.0));
+            }
+            Act::Layout(view) => {
+                if self.settings.files.view != view {
+                    self.arrive = Some((Instant::now(), 0.0));
+                }
+                self.settings.files.view = view;
+                self.scroll = 0.0;
+                if let Some(row) = self.focus.and_then(|i| self.row_of(i)) {
+                    self.reveal(row);
+                }
+                self.jump();
+            }
+            Act::Hidden => {
+                self.settings.files.hidden = !self.settings.files.hidden;
+                self.seek(false);
+                self.rebuild_rows();
+            }
+            Act::Terminal => fileops::terminal(&self.dir),
+            Act::Explorer => {
+                let network = fileops::net(&self.dir) == Some(fileops::Net::Root);
+                let _ = if network { std::process::Command::new("explorer.exe").arg("shell:NetworkPlacesFolder").spawn() } else { std::process::Command::new("explorer.exe").arg(&self.dir).spawn() };
+            }
+            Act::NewWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--files").arg(&self.dir).spawn();
+                }
+            }
+            Act::SelectAll => self.selected = self.rows.iter().copied().collect(),
+            Act::Back => {
+                if let Some(v) = self.back.pop() {
+                    self.forward.push(self.visit());
+                    self.heading = -1.0;
+                    self.enter(v.dir, v.focus, v.scroll);
+                }
+            }
+            Act::Forward => {
+                if let Some(v) = self.forward.pop() {
+                    self.back.push(self.visit());
+                    self.heading = 1.0;
+                    self.enter(v.dir, v.focus, v.scroll);
+                }
+            }
+            Act::Up => {
+                if let Some(parent) = fileops::parent(&self.dir) {
+                    // Arrive with the folder just left selected, to see where you were.
+                    let from = self.crumbs().pop().map(|(name, _)| name);
+                    self.back.push(self.visit());
+                    self.forward.clear();
+                    self.heading = -1.0;
+                    self.enter(parent, from, 0.0);
+                }
+            }
+            Act::EditPath => {
+                self.edit = Some(Edit::Path(Field::with_text(&self.dir.to_string_lossy(), 2048)));
+                self.field_scroll = 0.0;
+            }
+            Act::ClearFilter => self.clear_filter(),
+            Act::Reveal => {
+                let found = self.focus.filter(|i| self.selected.contains(i)).or_else(|| self.selected.iter().next().copied()).map(|i| self.items[i].path.clone());
+                if let Some((parent, name)) = found.as_ref().and_then(|p| Some((p.parent()?, p.file_name()?))) {
+                    self.back.push(self.visit());
+                    self.forward.clear();
+                    self.heading = 1.0;
+                    self.enter(parent.to_path_buf(), Some(name.to_string_lossy().into_owned()), 0.0);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn clear_filter(&mut self) {
+        if !self.filter.is_empty() {
+            self.filter = Field::new(200);
+            self.seek(false);
+            self.rebuild_rows();
+            if let Some(row) = self.focus.and_then(|i| self.row_of(i)) {
+                self.reveal(row);
+            }
+            self.jump();
+        }
+    }
+
+    /// Enter or a double click: into a folder, or the files with whatever Windows opens them with.
+    fn open_selected(&mut self) {
+        let picked: Vec<usize> = self.rows.iter().copied().filter(|i| self.selected.contains(i)).collect();
+        if let [one] = picked[..] {
+            if self.items[one].dir {
+                return self.go(self.items[one].path.clone());
+            }
+        }
+        // A slip with a whole folder selected shouldn't open hundreds of windows.
+        for &i in picked.iter().filter(|&&i| !self.items[i].dir).take(16) {
+            shell::open_default(&self.items[i].path);
+        }
+    }
+
+    fn start_rename(&mut self) {
+        let Some(item) = self.focus.filter(|i| self.selected.contains(i)).or_else(|| self.selected.iter().next().copied()) else { return };
+        let it = &self.items[item];
+        let mut field = Field::with_text(&it.name, 255);
+        // Only the name is selected, so typing leaves the extension be.
+        if !it.dir {
+            if let Some(dot) = it.name.rfind('.').filter(|&d| d > 0) {
+                field.anchor = 0;
+                field.caret = it.name[..dot].chars().count();
+            }
+        }
+        self.selected = HashSet::from([item]);
+        self.focus = Some(item);
+        if let Some(row) = self.row_of(item) {
+            self.reveal(row);
+        }
+        self.edit = Some(Edit::Rename { item, field });
+        self.field_scroll = 0.0;
+        self.invalidate();
+    }
+
+    /// Enter in a text box: go to the path typed, or give the file its new name.
+    fn commit_edit(&mut self) {
+        match self.edit.take() {
+            Some(Edit::Path(field)) => {
+                let typed = fileops::typed_path(&field.text());
+                let target = if typed.is_relative() { self.dir.join(&typed) } else { typed };
+                // A computer's name alone, or "Network": one of the network's lists.
+                let place = if field.text().trim().eq_ignore_ascii_case("network") { Some(fileops::Net::Root) } else { fileops::net(&target) };
+                if let Some(place) = place {
+                    self.go(PathBuf::from(match place {
+                        fileops::Net::Root => fileops::NETWORK.to_string(),
+                        fileops::Net::Server(name) => format!("\\\\{name}"),
+                    }));
+                } else if target.is_dir() {
+                    self.go(target);
+                } else if target.is_file() {
+                    let name = target.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if let Some(parent) = target.parent() {
+                        self.go(parent.to_path_buf());
+                        self.select_after = name;
+                    }
+                } else {
+                    self.say("Windows can't find that folder");
+                    self.edit = Some(Edit::Path(field));
+                }
+            }
+            Some(Edit::Rename { item, field }) => {
+                let Some(it) = self.items.get(item) else { return };
+                let name = field.text().trim().trim_end_matches('.').to_string();
+                if name.is_empty() || name == it.name {
+                    return self.invalidate();
+                }
+                if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+                    self.say("A name can't have any of these in it: \\ / : * ? \" < > |");
+                    self.edit = Some(Edit::Rename { item, field });
+                    return;
+                }
+                let to = it.path.with_file_name(&name);
+                // A change of capitals only is the same file, so it isn't in the way of itself.
+                if to.exists() && name.to_lowercase() != it.name.to_lowercase() {
+                    self.say("There's already something with that name here");
+                    self.edit = Some(Edit::Rename { item, field });
+                    return;
+                }
+                match std::fs::rename(&it.path, &to) {
+                    Ok(()) => {
+                        self.select_after = Some(name);
+                        self.list();
+                        self.seek_afresh();
+                    }
+                    Err(e) => self.say(&format!("Windows wouldn't rename it: {e}")),
+                }
+            }
+            None => {}
+        }
+        self.invalidate();
+    }
+
+    fn refresh_drives(&self) {
+        let (slot, hwnd) = (self.drives_slot.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("drives".into()).spawn(move || {
+            *slot.lock().unwrap() = Some(fileops::drives());
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DRIVES, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    // ---- Icons ----
+
+    /// Have the icons for these rows asked for, and what their kinds are called known.
+    fn ensure_icons(&mut self, rows: std::ops::Range<usize>) {
+        for row in rows {
+            let Some(it) = self.rows.get(row).map(|&i| &self.items[i]) else { break };
+            let kind = it.kind_key();
+            if !self.kinds.contains_key(kind) {
+                self.kinds.insert(kind.to_string(), Kind { type_name: fileops::kind_name(kind), icon: None, born: None });
+                let _ = self.icon_tx.send(Ask::Kind(kind.to_string()));
+            }
+            if !it.dir && fileops::own_icon(&it.ext) && self.icon_asked.insert(it.path.clone()) {
+                let _ = self.icon_tx.send(Ask::File(it.path.clone()));
+            }
+        }
+    }
+
+    fn take_icons(&mut self) {
+        let done = std::mem::take(&mut *self.icon_done.lock().unwrap());
+        let Some(gpu) = &self.gpu else { return };
+        let now = Instant::now();
+        for got in done {
+            match got {
+                Got::Kind(kind, bitmap) => {
+                    if let Some(k) = self.kinds.get_mut(&kind) {
+                        k.icon = bitmap.and_then(|b| gpu.upload(&b));
+                        k.born = Some(now);
+                    }
+                }
+                // Only for the folder that's showing: the rest were asked for somewhere since left.
+                Got::File(path, bitmap) => {
+                    if self.icon_asked.contains(&path) {
+                        self.file_icons.insert(path, bitmap.and_then(|b| gpu.upload(&b)).map(|t| (t, now)));
+                    }
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    // ---- Drawing ----
+
+    fn paint(&mut self) {
+        let Some(gpu) = self.gpu.take() else { return };
+        let now = Instant::now();
+        // A frame that follows another moves by the time between them; the first, by one frame.
+        let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32()).clamp(0.001, 0.05);
+        // The list sliding under a still mouse changes what the mouse is on.
+        if self.scroll_shown != self.scroll && self.tracking && self.press.is_none() {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(self.hwnd, &mut pt);
+            }
+            self.hover = self.hit(pt.x as f32, pt.y as f32);
+        }
+        let mut fades = std::mem::take(&mut self.fades);
+        fades.begin(dt, self.motion);
+        let mut moving = draw::paint(self, &gpu, &mut fades, dt);
+        moving |= fades.end();
+        self.fades = fades;
+        let shown = gpu.end();
+        self.gpu = Some(gpu);
+        // Where the screen doesn't set the pace itself, frames still don't come faster than
+        // anyone could see.
+        if moving {
+            std::thread::sleep(Duration::from_millis(6).saturating_sub(now.elapsed()));
+        }
+        if util::tracing() {
+            util::trace(&format!("files: drawn in {:.2} ms, {} files{}", now.elapsed().as_secs_f64() * 1000.0, self.rows.len(), if moving { ", moving" } else { "" }));
+        }
+        match shown {
+            Err(_) => self.lost_device(),
+            // Something is still on its way: draw again, at the screen's own pace. Not while
+            // the window is covered, when there's no pace to keep and nobody to see it.
+            Ok(visible) => {
+                self.last_frame = (moving && visible).then_some(now);
+                if moving && visible {
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    /// The GPU went away (a driver update, a remote session): start over with a new one.
+    fn lost_device(&mut self) {
+        self.gpu = None;
+        self.kinds.clear();
+        self.file_icons.clear();
+        self.icon_asked.clear();
+        self.thumbs.reset();
+        self.d3d = crate::gfx::create_d3d();
+        let (w, h) = self.client_size();
+        if let Some(d3d) = &self.d3d {
+            self.gpu = Gpu::new(self.hwnd, d3d, w as u32, h as u32).ok();
+        }
+        self.invalidate();
+    }
+
+    // ---- The mouse ----
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.edit.is_some() && self.field_hit.as_ref().is_some_and(|(_, _, area)| inside(area, x, y)) {
+            return Some(Hit::Field);
+        }
+        if let Some(&(_, hit)) = self.hits.iter().rev().find(|(r, _)| inside(r, x, y)) {
+            return Some(hit);
+        }
+        let g = self.geo();
+        match g.row_at(x, y, self.scroll_shown.round()) {
+            Some(row) => Some(Hit::Row(row)),
+            None if inside(&g.list, x, y) => Some(Hit::List),
+            None => None,
+        }
+    }
+
+    /// Put the caret where the text box was clicked; with `extend`, select up to there.
+    fn field_click(&mut self, x: f32, extend: bool) {
+        let Some((layout, ox, area)) = &self.field_hit else { return };
+        let (mut trailing, mut within) = (windows::core::BOOL(0), windows::core::BOOL(0));
+        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            let _ = layout.HitTestPoint(x - ox, (area.bottom - area.top) / 2.0, &mut trailing, &mut within, &mut m);
+        }
+        let units = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+        if let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit {
+            f.place(f.from_units(units), extend);
+        }
+        self.invalidate();
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32, double: bool) {
+        let hit = self.hit(x, y);
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        // A click anywhere else is done with the text box: a new name is kept, a path dropped.
+        if hit != Some(Hit::Field) {
+            match self.edit {
+                Some(Edit::Rename { .. }) => self.commit_edit(),
+                Some(Edit::Path(_)) => self.edit = None,
+                None => {}
+            }
+        }
+        match hit {
+            Some(Hit::Field) => {
+                if double {
+                    if let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit {
+                        f.select_all();
+                    }
+                } else {
+                    self.field_click(x, shift);
+                    self.press = Some(Press::Field);
+                    unsafe { SetCapture(self.hwnd) };
+                }
+            }
+            Some(Hit::Back) => self.act(Act::Back),
+            Some(Hit::Forward) => self.act(Act::Forward),
+            Some(Hit::Up) => self.act(Act::Up),
+            Some(Hit::Refresh) => self.act(Act::Refresh),
+            Some(Hit::Crumb(i)) => {
+                if let Some((_, path)) = self.crumbs().into_iter().nth(i) {
+                    self.go(path);
+                }
+            }
+            Some(Hit::PathBox) => self.act(Act::EditPath),
+            Some(Hit::ClearFilter) => self.act(Act::ClearFilter),
+            Some(Hit::FilterBox) => {}
+            Some(Hit::ViewToggle) => self.act(Act::Layout(if self.settings.files.view == FilesView::Grid { FilesView::Details } else { FilesView::Grid })),
+            Some(Hit::More) => self.more_menu(),
+            Some(Hit::Place(i)) => {
+                if let Some(p) = self.places.get(i) {
+                    self.go(p.path.clone());
+                }
+            }
+            Some(Hit::Drive(i)) => {
+                if let Some(d) = self.drives.get(i) {
+                    self.go(d.root.clone());
+                }
+            }
+            Some(Hit::Network) => self.go(PathBuf::from(fileops::NETWORK)),
+            Some(Hit::Header(key)) => self.act(Act::Sort(key)),
+            Some(Hit::Scroll) => {
+                let g = self.geo();
+                if let Some((track, thumb)) = g.scroll_bar(self.scroll_shown) {
+                    let thumb_h = thumb.bottom - thumb.top;
+                    // On the thumb, it's held where it was caught; off it, it jumps to the mouse.
+                    let grab = if inside(&thumb, x, y) { y - thumb.top } else { thumb_h / 2.0 };
+                    self.press = Some(Press::Thumb { grab });
+                    self.drag_thumb(&g, track, thumb_h, y, grab);
+                    unsafe { SetCapture(self.hwnd) };
+                }
+            }
+            Some(Hit::Row(row)) => {
+                let item = self.rows[row];
+                if double && !ctrl && !shift {
+                    return self.open_selected();
+                }
+                let mut collapse = false;
+                if ctrl {
+                    if !self.selected.remove(&item) {
+                        self.selected.insert(item);
+                    }
+                    self.focus = Some(item);
+                    self.anchor = Some(item);
+                } else if shift {
+                    self.move_to(row, true);
+                } else if self.selected.contains(&item) && self.selected.len() > 1 {
+                    self.focus = Some(item);
+                    collapse = true;
+                } else {
+                    self.select_only(row);
+                }
+                self.press = Some(Press::Row { row, x, y, collapse });
+                unsafe { SetCapture(self.hwnd) };
+            }
+            Some(Hit::List) | None => {
+                if !ctrl && !shift {
+                    self.selected.clear();
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn drag_thumb(&mut self, g: &Geo, track: D2D_RECT_F, thumb_h: f32, y: f32, grab: f32) {
+        let room = (track.bottom - track.top - thumb_h).max(1.0);
+        self.scroll = ((y - grab - track.top) / room).clamp(0.0, 1.0) * g.max_scroll();
+        self.jump();
+        self.invalidate();
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if !self.tracking {
+            let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut t);
+            }
+            self.tracking = true;
+        }
+        match self.press {
+            Some(Press::Thumb { grab }) => {
+                let g = self.geo();
+                if let Some((track, thumb)) = g.scroll_bar(self.scroll) {
+                    self.drag_thumb(&g, track, thumb.bottom - thumb.top, y, grab);
+                }
+                return;
+            }
+            Some(Press::Field) => return self.field_click(x, true),
+            Some(Press::Row { x: x0, y: y0, .. }) => {
+                let far = 6.0 * self.scale();
+                if ((x - x0).abs() > far || (y - y0).abs() > far) && !self.virtual_dir() {
+                    self.press = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let paths = self.selection();
+                    self.dragging = true;
+                    fileops::drag(&paths);
+                    self.dragging = false;
+                    self.invalidate();
+                }
+                return;
+            }
+            None => {}
+        }
+        let hit = self.hit(x, y);
+        if hit != self.hover {
+            self.hover = hit;
+            self.invalidate();
+        }
+    }
+
+    fn on_mouse_up(&mut self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some(Press::Row { row, collapse: true, .. }) = self.press.take() {
+            self.select_only(row);
+            self.invalidate();
+        }
+    }
+
+    fn on_right_click(&mut self, x: f32, y: f32) {
+        if self.edit.is_some() {
+            return;
+        }
+        match self.hit(x, y) {
+            Some(Hit::Row(row)) => {
+                if !self.selected.contains(&self.rows[row]) {
+                    self.select_only(row);
+                }
+            }
+            Some(Hit::List) => self.selected.clear(),
+            _ => return,
+        }
+        self.paint();
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.context_menu(pt.x, pt.y);
+    }
+
+    fn on_wheel(&mut self, delta: f32) {
+        let g = self.geo();
+        let step = if g.grid { g.row_h * 0.75 } else { g.row_h * 3.0 };
+        self.scroll = (self.scroll - delta / 120.0 * step).clamp(0.0, g.max_scroll());
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        self.hover = self.hit(pt.x as f32, pt.y as f32);
+        self.invalidate();
+    }
+
+    // ---- Menus ----
+
+    fn popup(&mut self, entries: &[Entry], x: i32, y: i32) {
+        let Some(d3d) = self.d3d.clone() else { return };
+        // The menu in the browser's own greys.
+        let c = self.colors;
+        let palette = Palette { panel: c.field, text: c.text, dim: c.dim, hover: c.edge, edge: c.edge, ..self.palette };
+        self.hover = None;
+        if let Some(Cmd::Files(act)) = crate::popup::show_for(self.hwnd, &d3d, &self.text, palette, self.scale(), entries, x, y, false) {
+            self.act(act);
+        }
+        self.invalidate();
+    }
+
+    fn view_entries(&self) -> Vec<Entry> {
+        let f = &self.settings.files;
+        let radio = |label: &str, act: Act, on: bool| Entry::Item { label: label.into(), key: "", cmd: Cmd::Files(act), mark: if on { Mark::Dot } else { Mark::None }, enabled: true };
+        let arrow = |key: FilesSort| if f.sort != key { "" } else if f.descending { "  ↓" } else { "  ↑" };
+        vec![
+            Entry::Sub {
+                label: "Sort by".into(),
+                entries: vec![
+                    radio(&format!("Name{}", arrow(FilesSort::Name)), Act::Sort(FilesSort::Name), f.sort == FilesSort::Name),
+                    radio(&format!("Date modified{}", arrow(FilesSort::Modified)), Act::Sort(FilesSort::Modified), f.sort == FilesSort::Modified),
+                    radio(&format!("Type{}", arrow(FilesSort::Kind)), Act::Sort(FilesSort::Kind), f.sort == FilesSort::Kind),
+                    radio(&format!("Size{}", arrow(FilesSort::Size)), Act::Sort(FilesSort::Size), f.sort == FilesSort::Size),
+                ],
+            },
+            Entry::Item { label: "Details".into(), key: "Ctrl+1", cmd: Cmd::Files(Act::Layout(FilesView::Details)), mark: if f.view == FilesView::Details { Mark::Dot } else { Mark::None }, enabled: true },
+            Entry::Item { label: "Grid".into(), key: "Ctrl+2", cmd: Cmd::Files(Act::Layout(FilesView::Grid)), mark: if f.view == FilesView::Grid { Mark::Dot } else { Mark::None }, enabled: true },
+            Entry::Item { label: "Show hidden files".into(), key: "Ctrl+H", cmd: Cmd::Files(Act::Hidden), mark: if f.hidden { Mark::Tick } else { Mark::None }, enabled: true },
+        ]
+    }
+
+    fn context_menu(&mut self, x: i32, y: i32) {
+        let item = |label: &str, key: &'static str, act: Act, enabled: bool| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled };
+        let n = self.selected.len();
+        let can_paste = shell::has_files();
+        let mut entries = Vec::new();
+        if self.virtual_dir() {
+            if n > 0 {
+                entries.push(item("Open", "Enter", Act::Open, true));
+                entries.push(item("Copy path", "Ctrl+Shift+C", Act::CopyPath, true));
+                entries.push(Entry::Separator);
+            }
+            entries.push(item("Refresh", "F5", Act::Refresh, true));
+            entries.push(item("Open in File Explorer", "", Act::Explorer, true));
+        } else if n > 0 {
+            let one_file = n == 1 && self.selected.iter().all(|&i| !self.items[i].dir);
+            entries.push(item("Open", "Enter", Act::Open, true));
+            if n == 1 && self.selected.iter().all(|&i| i >= self.here) {
+                entries.push(item("Go to its folder", "", Act::Reveal, true));
+            }
+            if one_file {
+                entries.push(item("Show in View", "Space", Act::Preview, true));
+                entries.push(item("Open with…", "", Act::OpenWith, true));
+            }
+            entries.push(Entry::Separator);
+            entries.push(item("Cut", "Ctrl+X", Act::Cut, true));
+            entries.push(item("Copy", "Ctrl+C", Act::Copy, true));
+            if can_paste {
+                entries.push(item("Paste", "Ctrl+V", Act::Paste, true));
+            }
+            entries.push(item(if n == 1 { "Copy path" } else { "Copy paths" }, "Ctrl+Shift+C", Act::CopyPath, true));
+            entries.push(Entry::Separator);
+            if n == 1 {
+                entries.push(item("Rename", "F2", Act::Rename, true));
+            }
+            entries.push(item("Delete", "Del", Act::Delete(false), true));
+            entries.push(Entry::Separator);
+            entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
+        } else {
+            entries.push(item("New folder", "Ctrl+Shift+N", Act::NewFolder, true));
+            entries.push(item("Paste", "Ctrl+V", Act::Paste, can_paste));
+            entries.push(Entry::Separator);
+            entries.extend(self.view_entries());
+            entries.push(Entry::Separator);
+            entries.push(item("Refresh", "F5", Act::Refresh, true));
+            entries.push(item("Copy path", "Ctrl+Shift+C", Act::CopyPath, true));
+            entries.push(item("Open in Terminal", "", Act::Terminal, true));
+            entries.push(item("Open in File Explorer", "", Act::Explorer, true));
+            entries.push(Entry::Separator);
+            entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
+        }
+        self.popup(&entries, x, y);
+    }
+
+    /// The menu under the toolbar's last button.
+    fn more_menu(&mut self) {
+        let item = |label: &str, key: &'static str, act: Act| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled: true };
+        let mut entries = vec![item("New folder", "Ctrl+Shift+N", Act::NewFolder), item("New window", "Ctrl+N", Act::NewWindow), Entry::Separator];
+        entries.extend(self.view_entries());
+        entries.push(Entry::Separator);
+        entries.push(item("Select all", "Ctrl+A", Act::SelectAll));
+        entries.push(item("Open in Terminal", "", Act::Terminal));
+        entries.push(item("Open in File Explorer", "", Act::Explorer));
+        let Some(&(r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::More) else { return };
+        let mut pt = POINT { x: r.left as i32, y: r.bottom as i32 + (4.0 * self.scale()) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        self.popup(&entries, pt.x, pt.y);
+    }
+
+    // ---- The keyboard ----
+
+    /// A key in the text box. Everything is swallowed, so nothing typed there acts on the files.
+    fn field_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
+        match key {
+            VK_ESCAPE => self.edit = None,
+            VK_RETURN => return self.commit_edit(),
+            _ => {
+                let hwnd = self.hwnd;
+                let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit else { return };
+                match key {
+                    VK_LEFT | VK_RIGHT => f.step(key == VK_RIGHT, ctrl, shift),
+                    VK_HOME | VK_END => f.to_end(key == VK_END, shift),
+                    VK_BACK => f.delete_back(ctrl),
+                    VK_DELETE => f.delete_forward(ctrl),
+                    VK_A if ctrl => f.select_all(),
+                    VK_C if ctrl => {
+                        if f.has_selection() {
+                            shell::copy_text(hwnd, &f.selected());
+                        }
+                    }
+                    VK_X if ctrl => {
+                        if f.has_selection() && shell::copy_text(hwnd, &f.selected()) {
+                            f.insert("");
+                        }
+                    }
+                    VK_V if ctrl => f.insert(&shell::paste_text(hwnd).unwrap_or_default()),
+                    _ => {}
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    /// True if the key was the browser's.
+    fn on_key(&mut self, key: VIRTUAL_KEY, alt: bool) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        self.eat_char = false;
+        if self.edit.is_some() {
+            if alt {
+                return false;
+            }
+            self.field_key(key, ctrl, shift);
+            return true;
+        }
+        if alt {
+            match key {
+                VK_LEFT => self.act(Act::Back),
+                VK_RIGHT => self.act(Act::Forward),
+                VK_UP => self.act(Act::Up),
+                VK_D => self.act(Act::EditPath),
+                VK_RETURN => self.act(Act::Properties),
+                _ => return false,
+            }
+            // These two also type a character, which is nobody's.
+            self.eat_char = matches!(key, VK_D | VK_RETURN);
+            return true;
+        }
+        let g = self.geo();
+        let count = self.rows.len();
+        let at = self.focus.and_then(|i| self.row_of(i));
+        let page = ((g.view_h() / g.row_h).floor().max(1.0) as usize) * g.cols;
+        let to = |row: usize| row.min(count.saturating_sub(1));
+        match key {
+            VK_DOWN if count > 0 => self.move_to(at.map_or(0, |r| to(r + g.cols)), shift),
+            VK_UP if count > 0 => self.move_to(at.map_or(count - 1, |r| if r >= g.cols { r - g.cols } else { r }), shift),
+            VK_RIGHT if count > 0 && g.grid => self.move_to(at.map_or(0, |r| to(r + 1)), shift),
+            VK_LEFT if count > 0 && g.grid => self.move_to(at.map_or(0, |r| r.saturating_sub(1)), shift),
+            VK_NEXT if count > 0 => self.move_to(at.map_or(0, |r| to(r + page)), shift),
+            VK_PRIOR if count > 0 => self.move_to(at.map_or(0, |r| r.saturating_sub(page)), shift),
+            VK_HOME if count > 0 => self.move_to(0, shift),
+            VK_END if count > 0 => self.move_to(count - 1, shift),
+            VK_RETURN => self.act(Act::Open),
+            VK_SPACE if self.filter.is_empty() && !ctrl => {
+                self.eat_char = true;
+                self.act(Act::Preview);
+            }
+            VK_BACK => {
+                if self.filter.is_empty() {
+                    self.act(Act::Back);
+                } else {
+                    self.filter.delete_back(ctrl);
+                    self.filter_changed();
+                }
+            }
+            VK_ESCAPE => {
+                if !self.filter.is_empty() {
+                    self.clear_filter();
+                } else {
+                    self.selected.clear();
+                }
+            }
+            VK_DELETE => self.act(Act::Delete(shift)),
+            VK_F2 => self.act(Act::Rename),
+            VK_F5 => self.act(Act::Refresh),
+            VK_F4 => self.act(Act::EditPath),
+            VK_APPS => self.keyboard_menu(),
+            VK_F10 if shift => self.keyboard_menu(),
+            VK_A if ctrl => self.act(Act::SelectAll),
+            VK_C if ctrl && shift => self.act(Act::CopyPath),
+            VK_C if ctrl => self.act(Act::Copy),
+            VK_X if ctrl => self.act(Act::Cut),
+            VK_V if ctrl => self.act(Act::Paste),
+            VK_N if ctrl && shift => self.act(Act::NewFolder),
+            VK_N if ctrl => self.act(Act::NewWindow),
+            VK_L if ctrl => self.act(Act::EditPath),
+            VK_H if ctrl => self.act(Act::Hidden),
+            VK_R if ctrl => self.act(Act::Refresh),
+            VK_W if ctrl => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            VK_1 if ctrl => self.act(Act::Layout(FilesView::Details)),
+            VK_2 if ctrl => self.act(Act::Layout(FilesView::Grid)),
+            _ => return false,
+        }
+        self.invalidate();
+        true
+    }
+
+    /// The right-click menu from the keyboard, at the file the keyboard is on.
+    fn keyboard_menu(&mut self) {
+        let g = self.geo();
+        let c = match self.focus.filter(|i| self.selected.contains(i)).and_then(|i| self.row_of(i)) {
+            Some(row) => g.cell(row, self.scroll_shown.round()),
+            None => g.list,
+        };
+        let mut pt = POINT { x: (c.left + 40.0 * g.s) as i32, y: (c.top.max(g.list.top) + g.row_h.min(c.bottom - c.top) / 2.0) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        self.context_menu(pt.x, pt.y);
+    }
+
+    /// The filter was typed in: show what matches, with the first of it ready to open.
+    fn filter_changed(&mut self) {
+        self.seek(false);
+        self.rebuild_rows();
+        self.scroll = 0.0;
+        self.jump();
+        self.first_pick = None;
+        if !self.filter.is_empty() && !self.rows.is_empty() {
+            self.select_only(0);
+            self.first_pick = Some(self.items[self.rows[0]].path.clone());
+        }
+        self.invalidate();
+    }
+
+    fn on_char(&mut self, unit: u16) {
+        if std::mem::take(&mut self.eat_char) {
+            return;
+        }
+        // Characters outside the basic plane come as two halves.
+        let text = match (self.high_surrogate.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.high_surrogate = Some(unit);
+                return;
+            }
+            (Some(high), 0xDC00..=0xDFFF) => String::from_utf16_lossy(&[high, unit]),
+            _ => String::from_utf16_lossy(&[unit]),
+        };
+        if text.chars().any(|c| c.is_control()) {
+            return;
+        }
+        match &mut self.edit {
+            Some(Edit::Path(f) | Edit::Rename { field: f, .. }) => {
+                f.insert(&text);
+                self.invalidate();
+            }
+            None => {
+                self.filter.to_end(true, false);
+                self.filter.insert(&text);
+                self.filter_changed();
+            }
+        }
+    }
+
+    fn on_drop(&mut self, drop: HDROP) {
+        let n = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+        let mut paths = Vec::new();
+        for i in 0..n {
+            let len = unsafe { DragQueryFileW(drop, i, None) } as usize;
+            let mut buf = vec![0u16; len + 1];
+            unsafe { DragQueryFileW(drop, i, Some(&mut buf)) };
+            paths.push(PathBuf::from(util::from_wide(&buf)));
+        }
+        unsafe { DragFinish(drop) };
+        // Files dragged from this window and dropped back on it are where they belong already.
+        if !self.dragging && !self.virtual_dir() {
+            fileops::transfer(self.hwnd, paths, self.dir.clone(), false, WM_OPDONE);
+        }
+    }
+
+    /// Keep the browser's own choices, without disturbing what a View window may have saved
+    /// since this one started.
+    fn save(&mut self) {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+            let r = wp.rcNormalPosition;
+            self.settings.files.placement = Some(Placement { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, maximized: wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 });
+        }
+        let file = util::settings_file();
+        let mut saved = Settings::load(&file);
+        if saved.files != self.settings.files {
+            saved.files = self.settings.files.clone();
+            let _ = saved.save(&file);
+        }
+    }
+
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let point = || ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    BeginPaint(self.hwnd, &mut ps);
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                self.paint();
+            }
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_SIZE => {
+                if wp.0 as u32 != SIZE_MINIMIZED {
+                    let (w, h) = self.client_size();
+                    if self.gpu.as_mut().is_some_and(|g| g.resize(w as u32, h as u32).is_err()) {
+                        self.lost_device();
+                    }
+                    self.paint();
+                }
+            }
+            WM_DPICHANGED => {
+                self.dpi = (wp.0 & 0xFFFF) as u32;
+                self.text.reset();
+                let r = unsafe { &*(lp.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                self.invalidate();
+            }
+            WM_GETMINMAXINFO => {
+                let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                let s = self.scale();
+                info.ptMinTrackSize = POINT { x: (420.0 * s) as i32, y: (300.0 * s) as i32 };
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = point();
+                self.on_mouse_move(x, y);
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                if self.hover.take().is_some() {
+                    self.invalidate();
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = point();
+                self.on_mouse_down(x, y, msg == WM_LBUTTONDBLCLK);
+            }
+            WM_LBUTTONUP => self.on_mouse_up(),
+            WM_CAPTURECHANGED => self.press = None,
+            WM_RBUTTONUP => {
+                let (x, y) = point();
+                self.on_right_click(x, y);
+            }
+            WM_MOUSEWHEEL => self.on_wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32),
+            WM_XBUTTONUP => {
+                self.act(if (wp.0 >> 16) & 0xFFFF == 1 { Act::Back } else { Act::Forward });
+                return Some(LRESULT(1));
+            }
+            WM_KEYDOWN => {
+                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), false) {
+                    return None;
+                }
+            }
+            WM_SYSKEYDOWN => {
+                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), true) {
+                    return None;
+                }
+            }
+            WM_CHAR => self.on_char(wp.0 as u16),
+            // Alt with a letter beeps unless it's taken; Alt+Space is still Windows' menu.
+            WM_SYSCHAR => {
+                if wp.0 == 0x20 || !std::mem::take(&mut self.eat_char) {
+                    return None;
+                }
+            }
+            WM_TIMER => match wp.0 {
+                TIMER_RELIST => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_RELIST);
+                    }
+                    // Not while a name is being typed: the file would move from under it.
+                    if !matches!(self.edit, Some(Edit::Rename { .. })) {
+                        self.list();
+                    }
+                }
+                TIMER_LOADING => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_LOADING);
+                    }
+                    if self.loading {
+                        self.loading_shown = true;
+                        self.invalidate();
+                    }
+                }
+                TIMER_FORGET => {
+                    // The names of a whole drive's files aren't held on to for nothing.
+                    if self.finding.is_none() && self.search.idle(Duration::from_secs(if self.filter.is_empty() { 120 } else { 600 })) {
+                        self.search.forget();
+                    }
+                    if !self.search.holding() {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_FORGET);
+                        }
+                    }
+                }
+                TIMER_TOAST => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
+                    }
+                    self.toast = None;
+                    self.invalidate();
+                }
+                _ => {}
+            },
+            WM_DROPFILES => self.on_drop(HDROP(wp.0 as *mut _)),
+            WM_SETTINGCHANGE => {
+                self.motion = motion_wanted();
+                return None;
+            }
+            WM_DEVICECHANGE => {
+                self.refresh_drives();
+                return None;
+            }
+            WM_LISTED => self.on_listed(),
+            WM_FOUND => self.on_found(),
+            WM_COPYDATA => return Some(LRESULT(self.search.copied(lp) as isize)),
+            WM_CHANGED => {
+                if wp.0 as u64 == self.generation {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_RELIST, 120, None);
+                    }
+                }
+            }
+            WM_OPDONE => {
+                self.list();
+                self.refresh_drives();
+                self.seek_afresh();
+            }
+            WM_ICONS => self.take_icons(),
+            WM_DRIVES => {
+                if let Some(d) = self.drives_slot.lock().unwrap().take() {
+                    self.drives = d;
+                    self.invalidate();
+                }
+            }
+            crate::thumbs::WM_THUMB => {
+                if self.thumbs.take(self.gpu.as_ref()) {
+                    self.invalidate();
+                }
+            }
+            WM_CLOSE => {
+                self.save();
+                self.watcher = None;
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            WM_DESTROY => unsafe { PostQuitMessage(0) },
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
+
+// ---- The window ----
+
+static BROWSER: AtomicPtr<Browser> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether Windows is set to animate things inside windows (Settings > Accessibility > Visual
+/// effects > Animation effects).
+fn motion_wanted() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let p = BROWSER.load(Ordering::Acquire);
+    if !p.is_null() {
+        let b = unsafe { &mut *p };
+        if b.hwnd == hwnd {
+            if let Some(r) = b.handle(msg, wp, lp) {
+                return r;
+            }
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
+/// closed. Returns the process's exit code.
+pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
+    // The slow part of starting, begun first and done alongside the rest.
+    let d3d = std::thread::Builder::new().name("gpu".into()).spawn(crate::gfx::create_d3d).expect("thread");
+    unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+    }
+    let palette = theme::palette(&settings);
+    let colors = Colors::new(&palette);
+    crate::menu::set_dark(palette.dark);
+
+    let class = Wide::new(CLASS);
+    let Ok(instance) = (unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }) else { return 1 };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance.into(),
+        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(1 as _)) }.unwrap_or_default(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        hbrBackground: unsafe { CreateSolidBrush(COLORREF(colors.chrome.colorref())) },
+        lpszClassName: class.pcwstr(),
+        ..Default::default()
+    };
+    unsafe { RegisterClassExW(&wc) };
+    // Where the browser was last time, not where a photo was.
+    let (r, maximized) = crate::app::initial_rect(&Settings { placement: settings.files.placement, ..settings.clone() });
+    let Ok(hwnd) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class.pcwstr(), Wide::new("View").pcwstr(), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(instance.into()), None) }) else { return 1 };
+    // The title bar in the toolbar's colour, so the two read as one.
+    crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
+    unsafe { DragAcceptFiles(hwnd, true) };
+    let Some(text) = Text::new() else { return 1 };
+
+    // Icons that have to be read from their files come from a thread of their own.
+    let (icon_tx, icon_rx) = mpsc::channel::<Ask>();
+    let icon_done: Arc<Mutex<Vec<Got>>> = Arc::default();
+    {
+        let (done, owner) = (icon_done.clone(), hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("icons".into()).spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            while let Ok(ask) = icon_rx.recv() {
+                let got = match ask {
+                    Ask::Kind(kind) => {
+                        let icon = fileops::kind_icon(&kind);
+                        Got::Kind(kind, icon)
+                    }
+                    Ask::File(path) => {
+                        let icon = fileops::icon_of(&path);
+                        Got::File(path, icon)
+                    }
+                };
+                done.lock().unwrap().push(got);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    let b = Box::new(Browser {
+        hwnd,
+        dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
+        settings,
+        palette,
+        colors,
+        d3d: None,
+        gpu: None,
+        text,
+        dir: PathBuf::new(),
+        items: Vec::new(),
+        here: 0,
+        rows: Vec::new(),
+        selected: HashSet::new(),
+        focus: None,
+        anchor: None,
+        loading: false,
+        loading_shown: false,
+        searching: false,
+        error: None,
+        generation: 0,
+        listed: Arc::default(),
+        back: Vec::new(),
+        forward: Vec::new(),
+        select_after: None,
+        scroll_after: None,
+        rename_after: false,
+        scroll: 0.0,
+        scroll_shown: 0.0,
+        motion: motion_wanted(),
+        fades: Fades::default(),
+        arriving: false,
+        heading: 0.0,
+        arrive: None,
+        side_mark: None,
+        last_frame: None,
+        filter: Field::new(200),
+        search: crate::search::Search::new(hwnd, WM_FOUND),
+        finding: None,
+        sought: String::new(),
+        found_fresh: HashSet::new(),
+        found_total: 0,
+        by_everything: false,
+        own_engine: false,
+        first_pick: None,
+        edit: None,
+        field_scroll: 0.0,
+        field_hit: None,
+        eat_char: false,
+        high_surrogate: None,
+        places: fileops::places(),
+        drives: Vec::new(),
+        drives_slot: Arc::default(),
+        kinds: HashMap::new(),
+        file_icons: HashMap::new(),
+        icon_asked: HashSet::new(),
+        icon_tx,
+        icon_done,
+        // A grid asks for a screenful at a time, so more hands than the viewer's filmstrip has.
+        thumbs: crate::thumbs::Thumbs::with_threads(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)),
+        hits: Vec::new(),
+        hover: None,
+        tracking: false,
+        press: None,
+        dragging: false,
+        watcher: None,
+        toast: None,
+    });
+    BROWSER.store(Box::into_raw(b), Ordering::Release);
+    let b = unsafe { &mut *BROWSER.load(Ordering::Acquire) };
+
+    // A file means its folder, with the file picked out.
+    let start = start.map(|p| std::path::absolute(&p).unwrap_or(p));
+    let (dir, select) = match start {
+        Some(p) if p.is_dir() => (p, None),
+        Some(p) if p.is_file() => (p.parent().map(Path::to_path_buf).unwrap_or_else(fileops::home), p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        _ => (fileops::home(), None),
+    };
+    // Folders are in every folder: their icon can be fetched while the window is being made.
+    b.kinds.insert(fileops::KIND_FOLDER.to_string(), Kind { type_name: fileops::kind_name(fileops::KIND_FOLDER), icon: None, born: None });
+    let _ = b.icon_tx.send(Ask::Kind(fileops::KIND_FOLDER.to_string()));
+    b.enter(dir, select, 0.0);
+    b.refresh_drives();
+
+    b.d3d = d3d.join().ok().flatten();
+    let (w, h) = b.client_size();
+    if let Some(d3d) = &b.d3d {
+        b.gpu = Gpu::new(hwnd, d3d, w as u32, h as u32).ok();
+    }
+    // Worth a little longer still for the window to open with its files in it, rather than
+    // fill in a frame later. Nothing eases in on the way: the window itself is what's arriving.
+    b.await_listing(40);
+    b.arrive = None;
+    unsafe {
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        let _ = UpdateWindow(hwnd);
+    }
+    util::trace("files: window shown");
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    0
+}

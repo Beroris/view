@@ -1557,6 +1557,8 @@ impl App {
         let has_image = self.shown.as_ref().is_some_and(|s| s.picture.is_some());
         let path = self.folder.current().map(|e| e.path.clone());
         match cmd {
+            // The file browser's own: its window handles them, never this one.
+            Cmd::Files(_) => {}
             Cmd::ZoomIn | Cmd::ZoomOut if self.grid.is_some() => self.grid_resize(cmd == Cmd::ZoomIn),
             Cmd::Speed(i) => {
                 self.set_speed(crate::cmd::SPEEDS[(i as usize).min(crate::cmd::SPEEDS.len() - 1)]);

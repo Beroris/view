@@ -106,9 +106,14 @@ struct Menu<'a> {
 /// Show `entries` with the top-left corner at screen point `x`, `y` (or the bottom-left, if
 /// `upward`), and wait for the user. Returns the command picked, if any.
 pub fn show(app: &App, entries: &[Entry], x: i32, y: i32, upward: bool) -> Option<Cmd> {
-    let d3d = app.d3d.as_ref()?;
+    show_for(app.hwnd, app.d3d.as_ref()?, &app.text, app.palette, app.scale(), entries, x, y, upward)
+}
+
+/// The same, for any window of View's: the file browser has menus too.
+#[allow(clippy::too_many_arguments)]
+pub fn show_for(owner: HWND, d3d: &ID3D11Device, text: &Text, palette: Palette, s: f32, entries: &[Entry], x: i32, y: i32, upward: bool) -> Option<Cmd> {
     register();
-    let mut menu = Menu { root: entries, owner: app.hwnd, d3d, text: &app.text, palette: app.palette, s: app.scale(), levels: Vec::new() };
+    let mut menu = Menu { root: entries, owner, d3d, text, palette, s, levels: Vec::new() };
     menu.open(Vec::new(), x, y, upward, None)?;
     let picked = menu.run();
     menu.levels.clear();

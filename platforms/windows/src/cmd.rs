@@ -141,6 +141,8 @@ pub enum Cmd {
     /// Stand the model on this axis, or (with none) the next; remembered for files of its kind
     /// that don't say which way is up.
     ModelUp(Option<view_core::mesh::Axis>),
+    /// Something the file browser does: its menus are View's own, and hand back one of these.
+    Files(crate::files::Act),
 }
 
 /// The speeds videos and songs can play at.

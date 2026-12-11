@@ -64,8 +64,9 @@ Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescript
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "View images"
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "View images"; Tasks: desktopicon
+; View's shortcuts open its file browser; the viewer opens when a file is opened.
+Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "View Space preview"; ValueData: """{app}\{#AppExe}"" --space-preview"; Tasks: spacepreview; Flags: uninsdeletevalue

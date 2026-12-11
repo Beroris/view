@@ -5,6 +5,9 @@ mod cmd;
 mod doc;
 mod editor;
 mod explorer;
+mod fileops;
+mod files;
+mod search;
 mod filetypes;
 mod gfx;
 mod media;
@@ -80,6 +83,10 @@ fn main() {
     };
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
+    // The file browser: asked for, or handed a folder rather than a file.
+    if peek.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
+        std::process::exit(files::run(path, settings));
+    }
     // A model, a document, text or a font: shown the way the preview shows them, in a window of
     // its own. The main window is for pictures and what plays.
     let standalone = peek.is_none() && path.as_deref().is_some_and(app::shows_on_its_own);
@@ -122,7 +129,7 @@ fn main() {
 /// Close every View window, the Space preview and its helper, and wait (up to a few seconds)
 /// for them to go.
 fn quit_all() {
-    let classes = [app::CLASS, app::FILE_CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
+    let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
     for _ in 0..50 {
         let found: Vec<_> = classes.iter().filter_map(|c| unsafe { FindWindowW(c.pcwstr(), None) }.ok()).collect();
         if found.is_empty() {

@@ -95,9 +95,44 @@ pub struct Placement {
     pub maximized: bool,
 }
 
+/// How the file browser lays a folder out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesView {
+    /// One file a line, with its date, type and size.
+    #[default]
+    Details,
+    /// Thumbnails.
+    Grid,
+}
+
+/// What the file browser orders a folder by. Folders always come first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesSort {
+    #[default]
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+/// The file browser's own choices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Files {
+    pub view: FilesView,
+    pub sort: FilesSort,
+    pub descending: bool,
+    /// Show hidden files.
+    pub hidden: bool,
+    pub placement: Option<Placement>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub files: Files,
     pub theme: Theme,
     /// The accent colour as "#rrggbb", or empty for the system's.
     pub accent: String,
@@ -144,6 +179,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            files: Files::default(),
             theme: Theme::System,
             accent: String::new(),
             backdrop: Backdrop::Theme,
