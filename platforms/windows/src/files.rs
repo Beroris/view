@@ -68,6 +68,7 @@ const TIMER_TOAST: usize = 3;
 const TIMER_FORGET: usize = 4;
 
 // Sizes in DIPs.
+const TABS: f32 = 38.0;
 const TOOLBAR: f32 = 50.0;
 const SIDEBAR: f32 = 220.0;
 const HEADER: f32 = 32.0;
@@ -107,6 +108,15 @@ pub enum Act {
     ClearFilter,
     /// Go to the folder a file found by searching is in.
     Reveal,
+    /// Another tab on the folder that's open.
+    NewTab,
+    /// The selected folders, each in a tab of its own.
+    OpenInTab,
+    CloseTab(usize),
+    /// Every tab but this one.
+    CloseOthers(usize),
+    /// The tab after the one showing, or with `false` the one before.
+    NextTab(bool),
 }
 
 /// One file or folder.
@@ -146,6 +156,27 @@ struct Listing {
     result: Result<Vec<Item>, String>,
     /// This is what's known so far, and a fuller one is on its way.
     more: bool,
+}
+
+/// A tab that isn't the one showing. Only where it is and how to come back to it is kept: its
+/// folder is read again when it's switched to, so a tab left open costs next to nothing.
+#[derive(Default)]
+struct Tab {
+    dir: PathBuf,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+    focus: Option<String>,
+    scroll: f32,
+    filter: String,
+}
+
+/// What a folder is called on its tab and in the window's title.
+fn place_name(dir: &Path) -> String {
+    match fileops::net(dir) {
+        Some(fileops::Net::Root) => "Network".to_string(),
+        Some(fileops::Net::Server(name)) => name,
+        None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_string()),
+    }
 }
 
 /// Where the user has been, to go back to.
@@ -261,6 +292,9 @@ enum Hit {
     Place(usize),
     Drive(usize),
     Network,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
     Header(FilesSort),
     Scroll,
     Row(usize),
@@ -307,7 +341,8 @@ struct Geo {
     h: f32,
     /// The sidebar's width; none when the window is narrow.
     side: f32,
-    /// The toolbar's bottom.
+    /// The bottom of the tabs, and of the toolbar under them.
+    strip: f32,
     top: f32,
     header: D2D_RECT_F,
     list: D2D_RECT_F,
@@ -400,6 +435,10 @@ pub struct Browser {
     gpu: Option<Gpu>,
     text: Text,
 
+    /// Every tab, in order. The one showing lives in the fields below; its own entry here is
+    /// only brought up to date when another is switched to.
+    tabs: Vec<Tab>,
+    tab: usize,
     dir: PathBuf,
     /// The folder's own files, then from `here` on those the search found in the folders below.
     items: Vec<Item>,
@@ -632,7 +671,8 @@ impl Browser {
         let (w, h) = self.client_size();
         let px = |d: f32| (d * s).round();
         let side = if w > px(600.0) { px(SIDEBAR) } else { 0.0 };
-        let top = px(TOOLBAR);
+        let strip = px(TABS);
+        let top = strip + px(TOOLBAR);
         let grid = self.settings.files.view == FilesView::Grid;
         let status = rect(side, h - px(STATUS), w - side, px(STATUS));
         let header = rect(side, top, w - side, if grid { 0.0 } else { px(HEADER) });
@@ -644,7 +684,107 @@ impl Browser {
         } else {
             (1, (lw - px(20.0)).max(1.0), px(ROW), px(8.0), px(4.0))
         };
-        Geo { s, w, h, side, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count: self.rows.len() }
+        Geo { s, w, h, side, strip, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count: self.rows.len() }
+    }
+
+    // ---- Tabs ----
+
+    fn tab_name(&self, tab: usize) -> String {
+        place_name(if tab == self.tab { &self.dir } else { &self.tabs[tab].dir })
+    }
+
+    /// How many tabs there's room for across the window.
+    fn tabs_fit(&self) -> usize {
+        let g = self.geo();
+        (((g.w - 54.0 * g.s) / (36.0 * g.s)) as usize).max(1)
+    }
+
+    /// Open a folder in a tab next to this one, and go to it or leave it for later.
+    fn new_tab(&mut self, dir: PathBuf, front: bool) {
+        if self.tabs.len() >= self.tabs_fit() {
+            return self.say("There's no room for another tab");
+        }
+        // One gone to opens beside this one; those left for later line up at the end, in the
+        // order they were opened.
+        let at = if front { self.tab + 1 } else { self.tabs.len() };
+        self.tabs.insert(at, Tab { dir, ..Tab::default() });
+        if front {
+            self.switch_tab(at);
+        }
+        self.invalidate();
+    }
+
+    fn switch_tab(&mut self, to: usize) {
+        if to == self.tab || to >= self.tabs.len() {
+            return;
+        }
+        // The one being left remembers where it was, down to what was typed to search it.
+        let leaving = Tab { dir: self.dir.clone(), back: std::mem::take(&mut self.back), forward: std::mem::take(&mut self.forward), focus: self.focus.map(|i| self.items[i].name.clone()), scroll: self.scroll, filter: self.filter.text() };
+        self.tabs[self.tab] = leaving;
+        self.tab = to;
+        let t = std::mem::take(&mut self.tabs[to]);
+        self.tabs[to].dir = t.dir.clone();
+        self.back = t.back;
+        self.forward = t.forward;
+        self.heading = 0.0;
+        self.enter(t.dir, t.focus, t.scroll);
+        if !t.filter.is_empty() {
+            self.filter = Field::with_text(&t.filter, 200);
+            self.filter_changed();
+        }
+        self.invalidate();
+    }
+
+    fn close_tab(&mut self, tab: usize) {
+        if tab >= self.tabs.len() {
+            return;
+        }
+        // The last tab takes the window with it.
+        if self.tabs.len() == 1 {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        if tab == self.tab {
+            // On to the one that slides into its place, or back one from the end.
+            self.switch_tab(if tab + 1 < self.tabs.len() { tab + 1 } else { tab - 1 });
+        }
+        self.tabs.remove(tab);
+        if tab < self.tab {
+            self.tab -= 1;
+        }
+        self.invalidate();
+    }
+
+    /// The menu on a tab.
+    fn tab_menu(&mut self, tab: usize) {
+        let item = |label: &str, key: &'static str, act: Act, enabled: bool| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled };
+        let entries = [item("New tab", "Ctrl+T", Act::NewTab, true), Entry::Separator, item("Close tab", "Ctrl+W", Act::CloseTab(tab), true), item("Close other tabs", "", Act::CloseOthers(tab), self.tabs.len() > 1)];
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.popup(&entries, pt.x, pt.y);
+    }
+
+    /// The middle button: a folder into a tab behind this one, or a tab closed.
+    fn on_middle_click(&mut self, x: f32, y: f32) {
+        if self.edit.is_some() {
+            return;
+        }
+        let dir = match self.hit(x, y) {
+            Some(Hit::Tab(i) | Hit::TabClose(i)) => return self.close_tab(i),
+            Some(Hit::Row(row)) => self.rows.get(row).map(|&i| &self.items[i]).filter(|it| it.dir).map(|it| it.path.clone()),
+            Some(Hit::Place(i)) => self.places.get(i).map(|p| p.path.clone()),
+            Some(Hit::Drive(i)) => self.drives.get(i).map(|d| d.root.clone()),
+            Some(Hit::Network) => Some(PathBuf::from(fileops::NETWORK)),
+            Some(Hit::Crumb(i)) => self.crumbs().into_iter().nth(i).map(|(_, path)| path),
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            self.new_tab(dir, false);
+        }
     }
 
     // ---- Going places ----
@@ -728,7 +868,7 @@ impl Browser {
         self.watcher = None;
         self.watcher = watch(self.hwnd, &dir, self.generation);
         self.dir = dir;
-        let name = self.crumbs().pop().map(|(name, _)| name).unwrap_or_default();
+        let name = place_name(&self.dir);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, Wide::new(&format!("{name} - View")).pcwstr());
             // Only a slow folder (a network share, a sleeping disk) gets to say it's loading.
@@ -1187,6 +1327,29 @@ impl Browser {
                 self.field_scroll = 0.0;
             }
             Act::ClearFilter => self.clear_filter(),
+            Act::NewTab => self.new_tab(self.dir.clone(), true),
+            Act::OpenInTab => {
+                let dirs: Vec<PathBuf> = self.rows.iter().filter(|i| self.selected.contains(i)).map(|&i| &self.items[i]).filter(|it| it.dir).map(|it| it.path.clone()).take(12).collect();
+                // The first is gone to; the rest wait behind it, in the order they're listed.
+                let first = self.tabs.len();
+                for dir in dirs {
+                    self.new_tab(dir, false);
+                }
+                self.switch_tab(first);
+            }
+            Act::CloseTab(tab) => self.close_tab(tab),
+            Act::CloseOthers(tab) => {
+                if tab < self.tabs.len() {
+                    self.switch_tab(tab);
+                    self.tabs.swap(0, tab);
+                    self.tabs.truncate(1);
+                    self.tab = 0;
+                }
+            }
+            Act::NextTab(on) => {
+                let n = self.tabs.len();
+                self.switch_tab(if on { (self.tab + 1) % n } else { (self.tab + n - 1) % n });
+            }
             Act::Reveal => {
                 let found = self.focus.filter(|i| self.selected.contains(i)).or_else(|| self.selected.iter().next().copied()).map(|i| self.items[i].path.clone());
                 if let Some((parent, name)) = found.as_ref().and_then(|p| Some((p.parent()?, p.file_name()?))) {
@@ -1495,6 +1658,9 @@ impl Browser {
                 }
             }
             Some(Hit::Network) => self.go(PathBuf::from(fileops::NETWORK)),
+            Some(Hit::Tab(i)) => self.switch_tab(i),
+            Some(Hit::TabClose(i)) => self.close_tab(i),
+            Some(Hit::NewTab) => self.act(Act::NewTab),
             Some(Hit::Header(key)) => self.act(Act::Sort(key)),
             Some(Hit::Scroll) => {
                 let g = self.geo();
@@ -1608,6 +1774,7 @@ impl Browser {
                 }
             }
             Some(Hit::List) => self.selected.clear(),
+            Some(Hit::Tab(i) | Hit::TabClose(i)) => return self.tab_menu(i),
             _ => return,
         }
         self.paint();
@@ -1670,9 +1837,11 @@ impl Browser {
         let n = self.selected.len();
         let can_paste = shell::has_files();
         let mut entries = Vec::new();
+        let folders = n > 0 && self.selected.iter().all(|&i| self.items[i].dir);
         if self.virtual_dir() {
             if n > 0 {
                 entries.push(item("Open", "Enter", Act::Open, true));
+                entries.push(item(if n == 1 { "Open in new tab" } else { "Open in new tabs" }, "", Act::OpenInTab, true));
                 entries.push(item("Copy path", "Ctrl+Shift+C", Act::CopyPath, true));
                 entries.push(Entry::Separator);
             }
@@ -1681,6 +1850,9 @@ impl Browser {
         } else if n > 0 {
             let one_file = n == 1 && self.selected.iter().all(|&i| !self.items[i].dir);
             entries.push(item("Open", "Enter", Act::Open, true));
+            if folders {
+                entries.push(item(if n == 1 { "Open in new tab" } else { "Open in new tabs" }, "", Act::OpenInTab, true));
+            }
             if n == 1 && self.selected.iter().all(|&i| i >= self.here) {
                 entries.push(item("Go to its folder", "", Act::Reveal, true));
             }
@@ -1721,7 +1893,7 @@ impl Browser {
     /// The menu under the toolbar's last button.
     fn more_menu(&mut self) {
         let item = |label: &str, key: &'static str, act: Act| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled: true };
-        let mut entries = vec![item("New folder", "Ctrl+Shift+N", Act::NewFolder), item("New window", "Ctrl+N", Act::NewWindow), Entry::Separator];
+        let mut entries = vec![item("New tab", "Ctrl+T", Act::NewTab), item("New window", "Ctrl+N", Act::NewWindow), item("New folder", "Ctrl+Shift+N", Act::NewFolder), Entry::Separator];
         entries.extend(self.view_entries());
         entries.push(Entry::Separator);
         entries.push(item("Select all", "Ctrl+A", Act::SelectAll));
@@ -1844,9 +2016,9 @@ impl Browser {
             VK_L if ctrl => self.act(Act::EditPath),
             VK_H if ctrl => self.act(Act::Hidden),
             VK_R if ctrl => self.act(Act::Refresh),
-            VK_W if ctrl => unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
+            VK_T if ctrl => self.act(Act::NewTab),
+            VK_W if ctrl => self.act(Act::CloseTab(self.tab)),
+            VK_TAB if ctrl => self.act(Act::NextTab(!shift)),
             VK_1 if ctrl => self.act(Act::Layout(FilesView::Details)),
             VK_2 if ctrl => self.act(Act::Layout(FilesView::Grid)),
             _ => return false,
@@ -1998,6 +2170,10 @@ impl Browser {
             WM_RBUTTONUP => {
                 let (x, y) = point();
                 self.on_right_click(x, y);
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = point();
+                self.on_middle_click(x, y);
             }
             WM_MOUSEWHEEL => self.on_wheel(((wp.0 >> 16) & 0xFFFF) as i16 as f32),
             WM_XBUTTONUP => {
@@ -2210,6 +2386,8 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         d3d: None,
         gpu: None,
         text,
+        tabs: vec![Tab::default()],
+        tab: 0,
         dir: PathBuf::new(),
         items: Vec::new(),
         here: 0,

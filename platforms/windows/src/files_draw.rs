@@ -125,6 +125,7 @@ const HERE_PLACE: u64 = 3 << 32;
 const HERE_DRIVE: u64 = 4 << 32;
 const HERE_NETWORK: u64 = 5 << 32;
 const TOAST: u64 = 6 << 32;
+const HERE_TAB: u64 = 7 << 32;
 
 /// What the mouse being on something is filed under.
 fn hover_key(hit: Hit) -> u64 {
@@ -138,6 +139,9 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::ClearFilter => 7,
         Hit::Scroll => 8,
         Hit::Network => 9,
+        Hit::NewTab => 10,
+        Hit::Tab(i) => 4000 + i as u64,
+        Hit::TabClose(i) => 5000 + i as u64,
         Hit::Crumb(i) => 1000 + i as u64,
         Hit::Place(i) => 2000 + i as u64,
         Hit::Drive(i) => 3000 + i as u64,
@@ -214,9 +218,58 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     gpu.begin();
     gpu.clear(c.chrome.d2d(1.0));
 
+    // ---- The tabs ----
+    // As wide as there's room for, up to a point: each with its folder's name, and a cross
+    // to close it on the one showing and the one under the mouse.
+    {
+        let n = b.tabs.len();
+        let (th, ty, plus) = (px(30.0), px(6.0), px(30.0));
+        let tw = ((g.w - px(20.0) - plus) / n as f32).clamp(px(36.0), px(200.0)).floor();
+        let folder = b.kinds.get(crate::fileops::KIND_FOLDER).and_then(|k| k.icon.as_ref());
+        let mut tx = px(8.0);
+        for i in 0..n {
+            let here = i == b.tab;
+            let r = rect(tx, ty, tw - px(2.0), th);
+            let on_close = lit(fades, hover, Hit::TabClose(i));
+            let (on, over) = (fades.get(HERE_TAB | i as u64, here, 160.0), lit(fades, hover, Hit::Tab(i)).max(on_close));
+            let a = c.hover * (over + (1.7 - over) * on);
+            if a > 0.0 {
+                gpu.fill_round(r, px(6.0), c.edge.d2d(a));
+            }
+            let mut left = r.left + px(10.0);
+            if tw > px(90.0) {
+                if let Some(icon) = folder {
+                    let size = px(16.0);
+                    cx.picture(icon, rect(left, (ty + (th - size) / 2.0).round(), size, size), 0.0, 0.6 + 0.4 * on);
+                }
+                left += px(24.0);
+            }
+            let closable = n > 1 && tw > px(70.0) && (here || hover == Some(Hit::Tab(i)) || hover == Some(Hit::TabClose(i)));
+            let close = rect(r.right - px(25.0), ty + px(5.0), px(20.0), th - px(10.0));
+            let text_right = if closable { close.left - px(2.0) } else { r.right - px(8.0) };
+            cx.label(&b.tab_name(i), rect(left, ty, (text_right - left).max(1.0), th), 12.5, if here { 500 } else { 400 }, Align::Left, if here { c.text } else { c.dim }, 1.0);
+            hits.push((r, Hit::Tab(i)));
+            if closable {
+                if on_close > 0.0 {
+                    gpu.fill_round(close, px(4.0), c.edge.d2d(c.hover * 1.8 * on_close));
+                }
+                cx.glyph('\u{E711}', close, 8.5, c.dim, 1.0);
+                hits.push((close, Hit::TabClose(i)));
+            }
+            tx += tw;
+        }
+        let r = rect(tx + px(2.0), ty, plus, th);
+        let v = lit(fades, hover, Hit::NewTab);
+        if v > 0.0 {
+            gpu.fill_round(r, px(6.0), c.edge.d2d(c.hover * 1.4 * v));
+        }
+        cx.glyph('\u{E710}', r, 11.0, c.text, 0.85);
+        hits.push((r, Hit::NewTab));
+    }
+
     // ---- The toolbar ----
     let bh = px(34.0);
-    let by = ((g.top - bh) / 2.0).round();
+    let by = (g.strip + (g.top - g.strip - bh) / 2.0 - px(2.0)).round();
     let mut x = px(8.0);
     for (hit, glyph, enabled) in [(Hit::Back, '\u{E72B}', !b.back.is_empty()), (Hit::Forward, '\u{E72A}', !b.forward.is_empty()), (Hit::Up, '\u{E74A}', crate::fileops::parent(&b.dir).is_some()), (Hit::Refresh, '\u{E72C}', true)] {
         let r = rect(x, by, bh, bh);
