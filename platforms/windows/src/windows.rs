@@ -73,6 +73,10 @@ fn main() {
     }
     // `--peek <explorer window> <file>`: the Space preview, started by the helper.
     let peek = args.iter().position(|a| a == "--peek").and_then(|i| args.get(i + 1)).and_then(|h| h.parse::<isize>().ok()).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+    // `--pane <browser window>`: the file browser's preview pane, a window inside the browser's
+    // own, shown the way the Space preview shows a file.
+    let pane = args.iter().position(|a| a == "--pane").and_then(|i| args.get(i + 1)).and_then(|h| h.parse::<isize>().ok()).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+    let peek = pane.or(peek);
     // Held for as long as any View runs (several can), so the installer can tell when the last one
     // has gone after asking them to quit. Deliberately never closed.
     let _running = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\View.Running")) };
@@ -84,7 +88,7 @@ fn main() {
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
     // The file browser: asked for, or handed a folder rather than a file.
-    if peek.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
+    if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
         std::process::exit(files::run(path, settings));
     }
     // A model, a document, text or a font: shown the way the preview shows them, in a window of
@@ -113,7 +117,7 @@ fn main() {
     }
     let at = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|t| t.parse::<f64>().ok());
     let updated = args.iter().any(|a| a == update::UPDATED_ARG);
-    let start = app::Start { path, settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone };
+    let start = app::Start { path: path.filter(|_| pane.is_none()), settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone, pane: pane.is_some() };
     if app::create(start).is_none() {
         return;
     }

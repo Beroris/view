@@ -521,13 +521,17 @@ fn recycled_from(info: &[u8]) -> Option<(PathBuf, u64)> {
     Some((PathBuf::from(String::from_utf16_lossy(&units[..end])), when))
 }
 
-/// Put a file deleted to the Recycle Bin back where it was: the newest one deleted from there.
-pub fn restore(original: &Path) -> Result<(), String> {
+/// Put a file deleted to the Recycle Bin back where it was. With `since` (a time as Windows
+/// counts it), the first one deleted from there between then and `until`, so that taking back
+/// one delete never brings back another's file; with 0, the newest one deleted from there.
+/// Never in place of a file that has its name now.
+pub fn restore(original: &Path, since: u64, until: u64) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let root = original.ancestors().last().ok_or("That file's drive isn't there any more.")?;
     let bin = root.join("$Recycle.Bin");
     let wanted: Vec<u16> = original.as_os_str().encode_wide().map(|u| if (b'a' as u16..=b'z' as u16).contains(&u) { u - 32 } else { u }).collect();
     let mut best: Option<(u64, PathBuf, PathBuf)> = None;
+    let mut found = 0;
     // Each user's own folder in the bin; others' can't be read, and are skipped.
     for user in std::fs::read_dir(&bin).map_err(|_| "View couldn't find the Recycle Bin on that drive.".to_string())?.flatten() {
         let Ok(files) = std::fs::read_dir(user.path()) else { continue };
@@ -540,17 +544,30 @@ pub fn restore(original: &Path) -> Result<(), String> {
             if from_upper != wanted {
                 continue;
             }
+            if when < since || when > until {
+                continue;
+            }
             let data = user.path().join(format!("$R{rest}"));
-            if data.exists() && best.as_ref().is_none_or(|(t, _, _)| when > *t) {
+            if !data.exists() {
+                continue;
+            }
+            found += 1;
+            if best.as_ref().is_none_or(|(t, _, _)| if since > 0 { when < *t } else { when > *t }) {
                 best = Some((when, data, f.path()));
             }
         }
     }
-    let (_, data, info) = best.ok_or("It isn't in the Recycle Bin any more.")?;
-    if original.exists() {
-        return Err("There's a file with that name in its folder again.".into());
+    // Two from the same place in the time one delete took: there's no telling which was
+    // this delete's, so neither is guessed at.
+    if since > 0 && found > 1 {
+        return Err("More than one file of that name was deleted then. They're still in the Recycle Bin: take the right one out there.".into());
     }
-    std::fs::rename(&data, original).map_err(|e| format!("Windows wouldn't move it back: {e}"))?;
+    let (_, data, info) = best.ok_or("It isn't in the Recycle Bin any more.")?;
+    // Windows refuses if the name's been taken, even this instant: nothing is written over.
+    crate::fileops::rename_new(&data, original).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "There's a file with that name in its folder again.".to_string(),
+        _ => format!("Windows wouldn't move it back: {e}"),
+    })?;
     let _ = std::fs::remove_file(&info);
     let p = Wide::path(original);
     let b = Wide::path(&data);
@@ -574,4 +591,201 @@ pub fn drag_out(path: &Path) -> bool {
         let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
         SHDoDragDrop(None, &data, None, DROPEFFECT_COPY | DROPEFFECT_LINK).is_ok()
     }
+}
+
+// ---- The file browser's menus ----
+
+/// An app that opens a kind of file, for the "Open with" list.
+pub struct Handler {
+    pub name: String,
+    handler: IAssocHandler,
+}
+
+impl Handler {
+    /// Open a file with this app.
+    pub fn open(&self, path: &Path) {
+        use windows::Win32::System::Com::IDataObject;
+        let p = Wide::path(path);
+        unsafe {
+            let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(p.pcwstr(), None) else { return };
+            let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
+            let _ = self.handler.Invoke(&data);
+        }
+    }
+}
+
+/// The apps Windows suggests for a file, by its extension: the ones its own "Open with" lists.
+pub fn handlers(path: &Path) -> Vec<Handler> {
+    let Some(ext) = path.extension().map(|e| format!(".{}", e.to_string_lossy())) else { return Vec::new() };
+    let ext = Wide::new(&ext);
+    let mut out: Vec<Handler> = Vec::new();
+    unsafe {
+        let Ok(list) = SHAssocEnumHandlers(ext.pcwstr(), ASSOC_FILTER_RECOMMENDED) else { return out };
+        loop {
+            let mut one = [None];
+            let mut got = 0u32;
+            if list.Next(&mut one, Some(&mut got)).is_err() || got == 0 {
+                break;
+            }
+            let Some(handler) = one[0].take() else { break };
+            let Ok(name) = handler.GetUIName() else { continue };
+            let text = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as *const _));
+            if !text.is_empty() && !out.iter().any(|h| h.name == text) {
+                out.push(Handler { name: text, handler });
+            }
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Make a shortcut to a file or folder.
+pub fn shortcut(target: &Path, link: &Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, IPersistFile};
+    use windows::core::Interface;
+    let (t, l) = (Wide::path(target), Wide::path(link));
+    let said = |e: windows::core::Error| format!("Windows wouldn't make the shortcut: {}", e.message());
+    unsafe {
+        let made: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(said)?;
+        made.SetPath(t.pcwstr()).map_err(said)?;
+        if let Some(dir) = target.parent() {
+            let _ = made.SetWorkingDirectory(Wide::path(dir).pcwstr());
+        }
+        made.cast::<IPersistFile>().map_err(said)?.Save(l.pcwstr(), true).map_err(said)
+    }
+}
+
+/// Turn a photo a quarter turn, in its EXIF Orientation tag: see `save_orientation`.
+pub fn rotate(path: &Path, clockwise: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName};
+    const ORIENTATION: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x14b81da1_0135_4d31_96d9_6cbfc9671a99), pid: 274 };
+    let wide = Wide::new(&path.to_string_lossy());
+    let now = unsafe { SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(wide.pcwstr(), None, GPS_DEFAULT).and_then(|store| store.GetValue(&ORIENTATION)) }.ok().and_then(|v| u16::try_from(&v).ok()).filter(|v| (1..=8).contains(v)).unwrap_or(1);
+    // Each way round, the four ways up follow one another; so do the four mirrored ones.
+    let rounds: [[u16; 4]; 2] = [[1, 6, 3, 8], [2, 7, 4, 5]];
+    let round = rounds.iter().find(|r| r.contains(&now)).unwrap_or(&rounds[0]);
+    let at = round.iter().position(|&v| v == now).unwrap_or(0);
+    let next = round[(at + if clockwise { 1 } else { 3 }) % 4];
+    save_orientation(path, next).map_err(|e| format!("Windows wouldn't turn it: {}", e.message()))
+}
+
+thread_local! {
+    /// Windows' own menu for some files, while it's open: it has messages to be handed.
+    static SHELL_MENU: std::cell::RefCell<Option<IContextMenu>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Windows' own right-click menu for these files, with what other apps have added to it; or
+/// with no files, the menu for the folder itself. Returns when it's closed.
+pub fn shell_menu(hwnd: HWND, folder: &Path, paths: &[PathBuf], x: i32, y: i32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx};
+    unsafe {
+        let ids: Vec<*mut ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(Wide::path(p).pcwstr())).filter(|id| !id.is_null()).collect();
+        let consts: Vec<*const ITEMIDLIST> = ids.iter().map(|&id| id as *const ITEMIDLIST).collect();
+        let shown = (|| {
+            let menu: IContextMenu = if consts.is_empty() {
+                let item: IShellItem = SHCreateItemFromParsingName(Wide::path(folder).pcwstr(), None).ok()?;
+                let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject).ok()?;
+                folder.CreateViewObject(hwnd).ok()?
+            } else {
+                SHCreateShellItemArrayFromIDLists(&consts).ok()?.BindToHandler(None, &BHID_SFUIObject).ok()?
+            };
+            let popup = CreatePopupMenu().ok()?;
+            let flags = CMF_NORMAL | CMF_EXPLORE | if GetKeyState(VK_SHIFT.0 as i32) < 0 { CMF_EXTENDEDVERBS } else { 0 };
+            if menu.QueryContextMenu(popup, 0, 1, 0x7FFF, flags).is_ok() {
+                SHELL_MENU.set(Some(menu.clone()));
+                let picked = TrackPopupMenuEx(popup, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, hwnd, None).0;
+                SHELL_MENU.set(None);
+                if picked > 0 {
+                    let verb = (picked - 1) as usize;
+                    let info = CMINVOKECOMMANDINFOEX {
+                        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                        fMask: 0x4000 | 0x2000_0000,
+                        hwnd,
+                        lpVerb: windows::core::PCSTR(verb as *const u8),
+                        lpVerbW: PCWSTR(verb as *const u16),
+                        nShow: SW_SHOWNORMAL.0,
+                        ptInvoke: windows::Win32::Foundation::POINT { x, y },
+                        ..Default::default()
+                    };
+                    let _ = menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+                }
+            }
+            let _ = DestroyMenu(popup);
+            Some(())
+        })();
+        for id in ids {
+            ILFree(Some(id));
+        }
+        shown.is_some()
+    }
+}
+
+/// A message for Windows' menu while it's open: the ones its submenus are built and drawn by.
+pub fn menu_message(msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> Option<windows::Win32::Foundation::LRESULT> {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::core::Interface;
+    SHELL_MENU.with_borrow(|menu| {
+        let menu = menu.as_ref()?;
+        unsafe {
+            if let Ok(m) = menu.cast::<IContextMenu3>() {
+                let mut result = LRESULT(0);
+                m.HandleMenuMsg2(msg, wp, lp, Some(&mut result)).ok()?;
+                Some(result)
+            } else {
+                menu.cast::<IContextMenu2>().ok()?.HandleMenuMsg(msg, wp, lp).ok()?;
+                Some(LRESULT(0))
+            }
+        }
+    })
+}
+
+/// What Windows knows about a file beyond its size and date, as it would show it: a picture's
+/// size, how long a video runs, when a photo was taken and what with.
+pub fn details(path: &Path) -> Vec<(&'static str, String)> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::{PDFF_DEFAULT, PSFormatForDisplayAlloc, PSGetPropertyKeyFromName};
+    let p = Wide::path(path);
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(p.pcwstr(), None) else { return out };
+        let read = |name: &str| -> Option<String> {
+            let mut key = PROPERTYKEY::default();
+            PSGetPropertyKeyFromName(Wide::new(name).pcwstr(), &mut key).ok()?;
+            let value = item.GetProperty(&key).ok()?;
+            if value.is_empty() {
+                return None;
+            }
+            let shown = PSFormatForDisplayAlloc(&key, &value, PDFF_DEFAULT).ok()?;
+            let text = shown.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(shown.0 as *const _));
+            // Windows marks which way dates read with letters that don't show.
+            let text: String = text.chars().filter(|c| !matches!(c, '\u{200E}' | '\u{200F}')).collect();
+            (!text.trim().is_empty()).then(|| text.trim().to_string())
+        };
+        if let Some(size) = read("System.Image.Dimensions") {
+            out.push(("Dimensions", size));
+        } else if let (Some(w), Some(h)) = (read("System.Video.FrameWidth"), read("System.Video.FrameHeight")) {
+            out.push(("Dimensions", format!("{w} x {h}")));
+        }
+        for (label, name) in [
+            ("Length", "System.Media.Duration"),
+            ("Taken", "System.Photo.DateTaken"),
+            ("Camera", "System.Photo.CameraModel"),
+            ("Artist", "System.Music.Artist"),
+            ("Album", "System.Music.AlbumTitle"),
+            ("Pages", "System.Document.PageCount"),
+            ("Created", "System.DateCreated"),
+        ] {
+            if let Some(text) = read(name) {
+                out.push((label, text));
+            }
+        }
+    }
+    out
 }

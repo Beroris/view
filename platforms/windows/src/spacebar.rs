@@ -35,6 +35,13 @@ pub const TYPING_PROP: windows::core::PCWSTR = w!("View.Typing");
 /// A key for the preview's find or page box: `wParam` is the virtual key, `lParam` the
 /// [`KEY_SHIFT`] and other flags, with the scan code above them.
 pub const WM_PEEK_KEY: u32 = WM_APP + 22;
+/// Posted to the file browser's preview pane to put it somewhere in the browser's window:
+/// `wParam` is the left and top, `lParam` the width and height, each sixteen bits. The pane
+/// moves itself: were the browser to move it, a pane that had stopped answering would hold the
+/// browser up with it.
+pub const WM_PEEK_PLACE: u32 = WM_APP + 23;
+/// The pane posts this to itself: open the file it was last told to show.
+pub const WM_PEEK_NEXT: u32 = WM_APP + 24;
 pub const KEY_SHIFT: isize = 1;
 pub const KEY_CTRL: isize = 2;
 pub const KEY_ALT: isize = 4;

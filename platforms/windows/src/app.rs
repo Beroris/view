@@ -237,6 +237,10 @@ pub struct App {
     cursor_hidden: bool,
     /// Set when this is the Space preview from File Explorer rather than a View window.
     pub peek: Option<Peek>,
+    /// In the file browser's pane: the file it's been told to show and hasn't opened yet.
+    pane_next: Option<(isize, PathBuf)>,
+    /// The number of the last thing it was told to show: the same one sent again is ignored.
+    pane_seq: Option<u32>,
     /// The cover and tags of the song playing.
     pub art: Option<Art>,
     art_slot: ArtSlot,
@@ -353,6 +357,9 @@ pub struct Peek {
     /// window doesn't show: a 3D model, a document, text or a font. It takes the keyboard, sits
     /// in the taskbar, and closes rather than hides.
     pub standalone: bool,
+    /// The file browser's preview pane: a window inside the browser's, which the browser
+    /// places and sizes. It never moves or sizes itself, and never takes the keyboard.
+    pub pane: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1732,10 +1739,13 @@ impl App {
                 }
                 let font = self.peek.as_ref().is_some_and(|p| p.font.is_some()).then(|| path.clone()).flatten();
                 let other = self.peek.as_ref().and_then(|p| p.card.as_ref().map(|c| c.path.clone()).or_else(|| p.doc.as_ref().map(|d| d.path.clone()))).or(font);
+                let pane = self.peek.as_ref().is_some_and(|p| p.pane);
                 if let Some(file) = other {
                     // Not a picture or something to play: whatever Windows opens it with.
                     shell::open_default(&file);
-                    self.peek_hide();
+                    if !pane {
+                        self.peek_hide();
+                    }
                 } else if let (Some(p), Ok(exe)) = (path, std::env::current_exe()) {
                     // A video carries on from where the preview had got to.
                     let at = self.player().filter(|pl| pl.position() > 1.0).map(|pl| format!("{:.2}", pl.position()));
@@ -1745,7 +1755,12 @@ impl App {
                         command.arg("--at").arg(at);
                     }
                     let _ = command.spawn();
-                    self.peek_hide();
+                    if !pane {
+                        self.peek_hide();
+                    } else if let Some(p) = self.player_mut().filter(|p| !p.paused()) {
+                        // The window it's opened in plays it from here on.
+                        p.toggle();
+                    }
                 }
             }
             Cmd::PlayPause if self.trim.is_some() => self.trim_play(),
@@ -1949,11 +1964,21 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SAVE);
         }
+        // The file browser's preview pane saves nothing: its settings are a copy from when it
+        // started, and would put back what the browser has changed since.
+        if self.peek.as_ref().is_some_and(|p| p.pane) {
+            return;
+        }
         let file = util::settings_file();
         // Which way is up in models is saved the moment it's picked, perhaps by a preview in
-        // another process, so the file's copy is the one to keep.
+        // another process, so the file's copy is the one to keep. So is everything of the
+        // file browser's: a viewer never changes any of it, and what it read when it opened
+        // would put back pins, folders' layouts and options the browser has changed since.
+        // If it can't be read just now, nothing is saved: there'd be nothing to keep of theirs.
+        let Some(saved) = Settings::saved(&file) else { return };
         if file.exists() {
-            self.settings.model_up = Settings::load(&file).model_up;
+            self.settings.model_up = saved.model_up;
+            self.settings.files = saved.files;
         }
         let _ = self.settings.save(&file);
     }
@@ -2604,14 +2629,18 @@ impl App {
             }
             if hit == ui::Hit::Title {
                 // Held and dragged, the name moves the window, as a title bar would. Let go
-                // where it was, it shows or hides the information card.
+                // where it was, it shows or hides the information card. The file browser's
+                // pane stays where the browser put it.
                 let (mut before, mut after) = (RECT::default(), RECT::default());
                 self.ui.pressed = Some(hit);
                 self.invalidate();
+                let fixed = self.peek.as_ref().is_some_and(|p| p.pane);
                 unsafe {
                     let _ = GetWindowRect(self.hwnd, &mut before);
                     let _ = ReleaseCapture();
-                    let _ = SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+                    if !fixed {
+                        let _ = SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+                    }
                     let _ = GetWindowRect(self.hwnd, &mut after);
                 }
                 self.ui.pressed = None;
@@ -3518,7 +3547,7 @@ impl App {
         let mode = Settings::load(&util::settings_file()).peek_mode;
         if let Some(peek) = &mut self.peek {
             peek.anchor = anchor;
-            if !peek.standalone {
+            if !peek.standalone && !peek.pane {
                 peek.mode = mode;
             }
             peek.card = None;
@@ -3704,6 +3733,17 @@ impl App {
         peek.pending = false;
         let anchor = peek.anchor;
         let standalone = peek.standalone;
+        if peek.pane {
+            // The browser says where the pane is and how big: there's only to show it.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_SHOW);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
+            self.ui.show(true);
+            self.arm_idle();
+            self.relayout();
+            return;
+        }
         let card = peek.card.as_ref().map(|c| c.path.is_dir());
         let model = peek.model.is_some();
         let font = peek.font.is_some();
@@ -3868,10 +3908,14 @@ impl App {
         }
         self.leave_video();
         self.leave_doc();
+        let pane = self.peek.as_ref().is_some_and(|p| p.pane);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_SHOW);
-            SetTimer(Some(self.hwnd), TIMER_PEEK_EXIT, 90_000, None);
+            // The browser's pane lasts as long as the browser wants it.
+            if !pane {
+                SetTimer(Some(self.hwnd), TIMER_PEEK_EXIT, 90_000, None);
+            }
         }
         // Let go of the picture, so the next one doesn't open with this one in it.
         self.animation = None;
@@ -4090,14 +4134,20 @@ impl App {
     /// changed other settings since.
     fn remember_up(&mut self, kind: &str, up: view_core::mesh::Axis) {
         let file = util::settings_file();
-        let mut saved = Settings::load(&file);
+        // If the file can't be read just now it's kept for this window alone: saving would
+        // put every other setting back to how it started.
+        let saved = Settings::saved(&file);
+        let known = saved.is_some();
+        let mut saved = saved.unwrap_or_else(|| self.settings.clone());
         if up == view_core::mesh::Axis::Z {
             saved.model_up.remove(kind);
         } else {
             saved.model_up.insert(kind.to_string(), up);
         }
         self.settings.model_up = saved.model_up.clone();
-        let _ = saved.save(&file);
+        if known {
+            let _ = saved.save(&file);
+        }
     }
 
     fn standalone_key(&mut self, vk: u16, lp: isize) {
@@ -4184,22 +4234,91 @@ impl App {
             }
             WM_NCHITTEST => Some(LRESULT(self.peek_hit(lp) as isize)),
             // Clicks mustn't take the keyboard from Explorer.
+            WM_MOUSEACTIVATE if self.peek.as_ref().is_some_and(|p| p.pane) => None,
             WM_MOUSEACTIVATE if !self.is_standalone() => Some(LRESULT(MA_NOACTIVATE as isize)),
+            // The pane moved to another screen along with the browser it's in.
+            WM_DPICHANGED_AFTERPARENT => {
+                self.dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+                self.text.reset();
+                self.relayout();
+                Some(LRESULT(0))
+            }
             WM_COPYDATA => {
-                let data = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
-                if data.dwData != crate::spacebar::COPY_SHOW {
+                // Anything can send this, so nothing about it is taken on trust.
+                if lp.0 == 0 {
                     return Some(LRESULT(0));
                 }
-                let units = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
-                let text = String::from_utf16_lossy(units);
-                if let Some((anchor, path)) = text.split_once('\n') {
-                    let anchor = HWND(anchor.parse::<isize>().unwrap_or(0) as *mut _);
+                let data = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
+                let bytes = data.cbData as usize;
+                if data.dwData != crate::spacebar::COPY_SHOW || data.lpData.is_null() || bytes == 0 || bytes % 2 != 0 || bytes > 1 << 17 {
+                    return Some(LRESULT(0));
+                }
+                let units: Vec<u16> = (0..bytes / 2).map(|i| unsafe { (data.lpData as *const u16).add(i).read_unaligned() }).collect();
+                let text = String::from_utf16_lossy(&units);
+                let Some((anchor, path)) = text.split_once('\n').filter(|(_, path)| !path.is_empty() && !path.contains('\0')) else { return Some(LRESULT(0)) };
+                let Ok(anchor) = anchor.parse::<isize>().map(|a| HWND(a as *mut _)) else { return Some(LRESULT(0)) };
+                // The file browser numbers what it sends, on a line after the path.
+                let (path, seq) = match path.split_once('\n') {
+                    Some((path, seq)) => (path, seq.trim().parse::<u32>().ok()),
+                    None => (path, None),
+                };
+                if path.is_empty() {
+                    return Some(LRESULT(0));
+                }
+                // The file browser's pane shows files for the window it's in and no other.
+                if self.peek.as_ref().is_some_and(|p| p.pane) && unsafe { GetParent(self.hwnd) }.ok() != Some(anchor) {
+                    return Some(LRESULT(0));
+                }
+                if self.peek.as_ref().is_some_and(|p| p.pane) {
+                    // The same one again, sent because the browser didn't hear the answer to
+                    // the first, or one from before what it has asked for since: it's had
+                    // already, or isn't wanted any more.
+                    if let (Some(seq), Some(last)) = (seq, self.pane_seq) {
+                        if (seq.wrapping_sub(last) as i32) <= 0 {
+                            return Some(LRESULT(1));
+                        }
+                    }
+                    self.pane_seq = seq;
+                    // The browser is waiting on this answer, and opening a file can take a
+                    // while: it's noted and opened straight after. If another comes before
+                    // it's been opened, only the last is.
+                    self.pane_next = Some((anchor.0 as isize, PathBuf::from(path)));
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), crate::spacebar::WM_PEEK_NEXT, WPARAM(0), LPARAM(0));
+                    }
+                } else {
                     self.peek_open(anchor, PathBuf::from(path));
                 }
                 Some(LRESULT(1))
             }
+            crate::spacebar::WM_PEEK_NEXT => {
+                if let Some((anchor, path)) = self.pane_next.take() {
+                    self.peek_open(HWND(anchor as *mut _), path);
+                }
+                Some(LRESULT(0))
+            }
+            crate::spacebar::WM_PEEK_PLACE if self.peek.as_ref().is_some_and(|p| p.pane) => {
+                let part = |v: isize, shift: u32| ((v >> shift) & 0xffff) as u16 as i16 as i32;
+                let (at, size) = (wp.0 as isize, lp.0);
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, None, part(at, 0), part(at, 16), part(size, 0).max(1), part(size, 16).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                Some(LRESULT(0))
+            }
             crate::spacebar::WM_PEEK_HIDE => {
-                self.peek_hide();
+                // The file browser numbers these along with what it asks to be shown, and
+                // what it asks to be shown gets here first: a hide with a number from before
+                // the last of those was overtaken on the way, and what's showing stays.
+                let overtaken = lp.0 == 1 && self.pane_seq.is_some_and(|last| (last.wrapping_sub(wp.0 as u32) as i32) > 0);
+                if !overtaken {
+                    if lp.0 == 1 {
+                        // And it's the latest word: a file from before it that was still
+                        // waiting to be opened isn't, now.
+                        self.pane_seq = Some(wp.0 as u32);
+                        self.pane_next = None;
+                    }
+                    self.peek_hide();
+                }
                 Some(LRESULT(0))
             }
             WM_DOC => {
@@ -4493,6 +4612,8 @@ pub struct Start {
     pub updated: bool,
     /// Open `path` the way the preview shows it, in a window of its own: see `Peek::standalone`.
     pub standalone: bool,
+    /// `peek` is the file browser's window, and this is its preview pane: see `Peek::pane`.
+    pub pane: bool,
 }
 
 /// The size and place for a new window: where it was last time if that's still on a screen,
@@ -4528,10 +4649,17 @@ pub fn monitor_size(r: &RECT) -> (u32, u32) {
 }
 
 pub fn create(start: Start) -> Option<HWND> {
-    let palette = theme::palette(&start.settings);
+    let mut palette = theme::palette(&start.settings);
+    if start.pane {
+        // The pane is part of the browser's window, and takes its colours.
+        let content = crate::files::content_colour(&palette);
+        palette = Palette { backdrop: content, chrome: content, panel: content, ..palette };
+    }
     menu::set_dark(palette.dark);
     let class = Wide::new(if start.standalone {
         FILE_CLASS
+    } else if start.pane {
+        crate::files::PANE_CLASS
     } else if start.peek.is_some() {
         crate::spacebar::PEEK_CLASS
     } else {
@@ -4558,6 +4686,8 @@ pub fn create(start: Start) -> Option<HWND> {
     // A file in a window of its own is drawn the same way, but is an ordinary window.
     let (ex, style) = if start.standalone {
         (WS_EX_APPWINDOW, WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+    } else if start.pane {
+        (WINDOW_EX_STYLE(0), WS_CHILD | WS_CLIPSIBLINGS)
     } else if start.peek.is_some() {
         (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, WS_POPUP | WS_THICKFRAME)
     } else {
@@ -4569,11 +4699,11 @@ pub fn create(start: Start) -> Option<HWND> {
             class.pcwstr(),
             title.pcwstr(),
             style,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            None,
+            if start.pane { 0 } else { r.left },
+            if start.pane { 0 } else { r.top },
+            if start.pane { 16 } else { r.right - r.left },
+            if start.pane { 16 } else { r.bottom - r.top },
+            start.peek.filter(|_| start.pane),
             None,
             Some(instance.into()),
             None,
@@ -4619,6 +4749,8 @@ pub fn create(start: Start) -> Option<HWND> {
         tracking: false,
         nc_tracking: false,
         cursor_hidden: false,
+        pane_next: None,
+        pane_seq: None,
         peek: start.peek.map(|anchor| Peek {
             anchor,
             card: None,
@@ -4633,6 +4765,7 @@ pub fn create(start: Start) -> Option<HWND> {
             font: None,
             folder: Arc::new(Mutex::new(None)),
             standalone: start.standalone,
+            pane: start.pane,
         }),
         art: None,
         art_slot: Arc::new(Mutex::new(None)),
@@ -4679,7 +4812,22 @@ pub fn create(start: Start) -> Option<HWND> {
         unsafe {
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
-            if !start.standalone {
+            if start.pane {
+                // The browser is told its pane is up, and which window it is.
+                let _ = PostMessageW(Some(anchor), crate::files::WM_PANE, WPARAM(hwnd.0 as usize), LPARAM(0));
+                // If the browser ends without a word (it crashed, or was stopped), this window
+                // goes with it but nothing says so here: so its process is watched, and this
+                // one ends when it does.
+                let mut browser = 0u32;
+                GetWindowThreadProcessId(anchor, Some(&mut browser));
+                if let Ok(process) = windows::Win32::System::Threading::OpenProcess(windows::Win32::System::Threading::PROCESS_SYNCHRONIZE, false, browser) {
+                    let process = process.0 as isize;
+                    let _ = std::thread::Builder::new().name("browser gone".into()).spawn(move || {
+                        windows::Win32::System::Threading::WaitForSingleObject(HANDLE(process as *mut _), windows::Win32::System::Threading::INFINITE);
+                        std::process::exit(0);
+                    });
+                }
+            } else if !start.standalone {
                 windows::Win32::UI::Accessibility::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
             }
         }

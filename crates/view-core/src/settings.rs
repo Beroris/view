@@ -117,16 +117,110 @@ pub enum FilesSort {
     Size,
 }
 
+/// How one folder is laid out, where that differs from the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderView {
+    pub view: FilesView,
+    pub sort: FilesSort,
+    pub descending: bool,
+    /// When it was last chosen or used, in seconds since 1970: the oldest go first when there
+    /// are too many to keep.
+    pub used: u64,
+}
+
+/// The most folders whose own layout is remembered.
+pub const FOLDER_VIEWS: usize = 400;
+
 /// The file browser's own choices.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Files {
+    /// How a folder is laid out, unless it has a layout of its own in `folders`.
     pub view: FilesView,
     pub sort: FilesSort,
     pub descending: bool,
     /// Show hidden files.
     pub hidden: bool,
     pub placement: Option<Placement>,
+    /// How big the grid's thumbnails are, in DIPs.
+    pub thumb: u32,
+    /// Rows closer together in the details view.
+    pub compact: bool,
+    /// The details view's columns after the name.
+    pub show_date: bool,
+    pub show_type: bool,
+    pub show_size: bool,
+    /// A layout chosen in a folder stays with that folder, rather than becoming everyone's.
+    pub per_folder: bool,
+    /// A folder that's mostly pictures and videos opens as a grid, unless it has its own layout.
+    pub auto_grid: bool,
+    /// Folders with a layout of their own, by path in lower case.
+    pub folders: BTreeMap<String, FolderView>,
+    /// The preview pane down the right, and how wide it is in DIPs.
+    pub preview: bool,
+    pub preview_width: u32,
+    /// Folders the user has put in the sidebar.
+    pub pins: Vec<String>,
+    /// A new tab opens the user's own folder rather than the one showing.
+    pub new_tab_home: bool,
+    /// One click opens, as a link does.
+    pub single_click: bool,
+    /// Show files' extensions.
+    pub extensions: bool,
+    /// Ask before sending files to the Recycle Bin.
+    pub confirm_delete: bool,
+    /// No tab strip while there's only the one tab.
+    pub hide_single_tab: bool,
+    /// Let Everything answer searches when it's running.
+    pub everything: bool,
+    /// Work out how big folders are, and show it.
+    pub folder_sizes: bool,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Files {
+            view: FilesView::Details,
+            sort: FilesSort::Name,
+            descending: false,
+            hidden: false,
+            placement: None,
+            thumb: 96,
+            compact: false,
+            show_date: true,
+            show_type: true,
+            show_size: true,
+            per_folder: true,
+            auto_grid: true,
+            folders: BTreeMap::new(),
+            preview: false,
+            preview_width: 340,
+            pins: Vec::new(),
+            new_tab_home: false,
+            single_click: false,
+            extensions: true,
+            confirm_delete: false,
+            hide_single_tab: false,
+            everything: true,
+            folder_sizes: false,
+        }
+    }
+}
+
+impl Files {
+    /// Remember a folder's own layout, forgetting the ones longest unused if there are too many.
+    pub fn remember(&mut self, folder: &str, look: FolderView) {
+        self.folders.insert(folder.to_lowercase(), look);
+        while self.folders.len() > FOLDER_VIEWS {
+            let Some(oldest) = self.folders.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
+            self.folders.remove(&oldest);
+        }
+    }
+
+    pub fn remembered(&self, folder: &str) -> Option<FolderView> {
+        self.folders.get(&folder.to_lowercase()).copied()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,15 +310,29 @@ impl Settings {
         std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
+    /// What's saved, for adding to and saving again: defaults if nothing has been saved yet,
+    /// or what's there can't be made sense of. `None` if it's there but couldn't be read just
+    /// now, when saving over it would throw away whatever it holds.
+    pub fn saved(path: &Path) -> Option<Settings> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Some(serde_json::from_str(&text).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Settings::default()),
+            Err(_) => None,
+        }
+    }
+
     /// Save by writing a new file and moving it into place, so a crash mid-write can't leave
-    /// half a file.
+    /// half a file. The new file is this process's own: two windows saving at once each
+    /// write a whole one, and the last moved into place is what's kept.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 
     /// The accent colour, if a valid one is set.
@@ -258,6 +366,19 @@ mod tests {
         assert_eq!(Settings::load(&path), s);
         assert_eq!(s.accent_rgb(), Some((0x4c, 0x8d, 0xff)));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn folders_keep_their_own_layout_up_to_a_point() {
+        let mut f = Files::default();
+        for n in 0..FOLDER_VIEWS as u64 + 5 {
+            f.remember(&format!("C:\\Folder {n}"), FolderView { view: FilesView::Grid, used: n, ..FolderView::default() });
+        }
+        assert_eq!(f.folders.len(), FOLDER_VIEWS);
+        assert_eq!(f.remembered("c:\\folder 0"), None);
+        assert_eq!(f.remembered("C:\\FOLDER 404").map(|v| v.view), Some(FilesView::Grid));
+        let s: Settings = serde_json::from_str(r#"{"files":{"view":"grid"}}"#).unwrap();
+        assert!(s.files.extensions && s.files.show_size && s.files.thumb == 96);
     }
 
     #[test]

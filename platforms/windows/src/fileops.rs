@@ -353,19 +353,32 @@ fn path_list(paths: &[PathBuf]) -> Vec<u16> {
     out
 }
 
+/// What `done` is posted with when a zip has been made or an archive extracted: the window
+/// may have been told what to select once it's there.
+pub const MADE: usize = usize::MAX;
+
+/// Something to do around a copy, move or delete, on its own thread rather than the window's:
+/// it's called before the work starts, and what it gives back is called once the work is over.
+/// It's how what the work did is found out, for Ctrl+Z, without the window waiting on a disk.
+pub type After = Box<dyn FnOnce() + Send>;
+pub type Around = Box<dyn FnOnce() -> After + Send>;
+
 /// Copy or move files into a folder, on a thread of its own so the window stays live while
-/// Windows shows its progress. `done` is posted to the window when it's over, either way.
-pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, done: u32) {
+/// Windows shows its progress. `done` is posted to the window when it's over, either way, with
+/// `token` to say which piece of work it was. False if there was nothing to do or it couldn't
+/// be started, and so nothing will be posted.
+pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, done: u32, token: usize, around: Option<Around>) -> bool {
     if sources.is_empty() {
-        return;
+        return false;
     }
     // Copying a file into the folder it's already in makes "name - Copy", as Explorer does.
     let same_folder = sources.iter().all(|s| s.parent() == Some(into.as_path()));
     if moving && same_folder {
-        return;
+        return false;
     }
     let owner = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("files".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("files".into()).spawn(move || {
+        let after = around.map(|before| before());
         let from = path_list(&sources);
         let to = path_list(std::slice::from_ref(&into));
         let mut flags = FOF_ALLOWUNDO;
@@ -376,29 +389,161 @@ pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, 
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             SHFileOperationW(&mut op);
-            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(0), LPARAM(0));
+            if let Some(after) = after {
+                after();
+            }
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
     });
+    started.is_ok()
 }
 
 /// Send files to the Recycle Bin, or with `forever` delete them outright (Windows asks first).
-pub fn delete(hwnd: HWND, paths: Vec<PathBuf>, forever: bool, done: u32) {
+/// `done` is posted with `token` when it's over. False if it couldn't be started.
+pub fn delete(hwnd: HWND, paths: Vec<PathBuf>, forever: bool, ask: bool, done: u32, token: usize, around: Option<Around>) -> bool {
     if paths.is_empty() {
-        return;
+        return false;
     }
     let owner = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("files".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("files".into()).spawn(move || {
+        let after = around.map(|before| before());
         let from = path_list(&paths);
         // To the bin without a question, since it can be taken back out; Windows still asks
         // where there's no bin and the files would be gone for good.
-        let flags = if forever { FILEOPERATION_FLAGS(0) } else { FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING };
+        let flags = if forever {
+            FILEOPERATION_FLAGS(0)
+        } else if ask {
+            FOF_ALLOWUNDO | FOF_WANTNUKEWARNING
+        } else {
+            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING
+        };
         let mut op = SHFILEOPSTRUCTW { hwnd: HWND(owner as *mut _), wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             SHFileOperationW(&mut op);
-            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(0), LPARAM(0));
+            if let Some(after) = after {
+                after();
+            }
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
     });
+    started.is_ok()
+}
+
+/// Windows' own number for a file or folder: the drive it's on and its place there, which
+/// nothing else on that drive has while it exists, and which it keeps when it's renamed or
+/// moved about the drive. Nothing where the drive doesn't give one.
+pub fn identity(path: &Path) -> Option<(u32, u64)> {
+    let w = wide_path(path);
+    unsafe {
+        // Asked for nothing but what it is, so it can be told even of a file that's in use;
+        // and of a link itself, not what it leads to.
+        let handle = CreateFileW(PCWSTR(w.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None).ok()?;
+        let id = identity_of(handle);
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        id
+    }
+}
+
+/// The same, of a file that's open.
+fn identity_of(handle: windows::Win32::Foundation::HANDLE) -> Option<(u32, u64)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let known = unsafe { GetFileInformationByHandle(handle, &mut info) }.is_ok();
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    (known && index != 0).then_some((info.dwVolumeSerialNumber, index))
+}
+
+/// Whether an open file or folder has nothing in it but an empty file's own (empty) contents:
+/// no other streams of data under its name, which a drive like this one can keep and which
+/// don't show in its size. False too if that can't be found out.
+unsafe fn bare(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    const NAMED_STREAMS: u32 = 0x0004_0000;
+    const NO_MORE: u32 = 0x8007_0026;
+    unsafe {
+        let mut flags = 0u32;
+        if GetVolumeInformationByHandleW(handle, None, None, None, Some(&mut flags), None).is_err() {
+            return false;
+        }
+        // A drive that can't keep them has none to look for.
+        if flags & NAMED_STREAMS == 0 {
+            return true;
+        }
+        let mut list = vec![0u64; 2048];
+        if let Err(e) = GetFileInformationByHandleEx(handle, FileStreamInfo, list.as_mut_ptr().cast(), (list.len() * 8) as u32) {
+            // A folder with none says there's nothing to list.
+            return e.code().0 as u32 == NO_MORE;
+        }
+        let mut at = list.as_ptr().cast::<u8>();
+        loop {
+            // The name runs on past the end of what the type says it is, so it's read from
+            // where it starts and not through a reference to the whole.
+            let info = at.cast::<FILE_STREAM_INFO>();
+            let (next, length, size) = ((*info).NextEntryOffset, (*info).StreamNameLength, (*info).StreamSize);
+            let name = std::slice::from_raw_parts(std::ptr::addr_of!((*info).StreamName).cast::<u16>(), length as usize / 2);
+            if String::from_utf16_lossy(name) != "::$DATA" || size != 0 {
+                return false;
+            }
+            if next == 0 {
+                return true;
+            }
+            at = at.add(next as usize);
+        }
+    }
+}
+
+/// Take away a file or folder that was made empty, if what's there is still that very thing
+/// (`id`, from `identity`) and still empty. It's looked at and removed through the one handle,
+/// so it can't be swapped for something else between the look and the removal; and nothing
+/// else may have it open to write to, then or meanwhile. It's marked to go before it's looked
+/// into: from then on Windows lets nothing more be opened in it, so what the look finds is
+/// all there will be, and if that's anything at all the mark is taken off again.
+pub fn remove_made(path: &Path, id: (u32, u64)) -> bool {
+    const DELETE: u32 = 0x0001_0000;
+    let w = wide_path(path);
+    unsafe {
+        let Ok(handle) = CreateFileW(PCWSTR(w.as_ptr()), DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None) else { return false };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let known = GetFileInformationByHandle(handle, &mut info).is_ok();
+        let same = known && (info.dwVolumeSerialNumber, ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64) == id;
+        let empty = info.nFileSizeHigh == 0 && info.nFileSizeLow == 0;
+        // A folder with something in it is refused by Windows here.
+        let mark = |go: bool| {
+            let away = FILE_DISPOSITION_INFO { DeleteFile: go };
+            SetFileInformationByHandle(handle, FileDispositionInfo, &away as *const _ as *const _, std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32).is_ok()
+        };
+        // Looked into before the mark as well: what already has something in it is never
+        // marked at all, so nothing can become of it if this stops half way.
+        let gone = same && empty && bare(handle) && mark(true) && (bare(handle) || {
+            let _ = mark(false);
+            false
+        });
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        gone
+    }
+}
+
+/// Give a file or folder another name, never one that's taken: Windows refuses rather than
+/// put it in place of what's there. A change of capitals alone is the same file, and goes
+/// through.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (wide_path(from), wide_path(to));
+    // Windows' own number for what went wrong, so that "already there" can be told apart.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| match e.code().0 as u32 {
+        code if code & 0xFFFF_0000 == 0x8007_0000 => std::io::Error::from_raw_os_error((code & 0xFFFF) as i32),
+        _ => std::io::Error::from(e),
+    })
+}
+
+/// Whether a folder is on another computer, where reading the whole of it is slow.
+pub fn remote(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.starts_with("\\\\") {
+        return true;
+    }
+    let Some(root) = text.get(..3).filter(|r| r.ends_with(":\\")) else { return false };
+    let w = Wide::new(root);
+    // 4 is a network drive.
+    unsafe { GetDriveTypeW(w.pcwstr()) == 4 }
 }
 
 /// Drag files out of the window, into a folder or another app. Returns once they're dropped
@@ -425,12 +570,16 @@ pub fn drag(paths: &[PathBuf]) -> bool {
     }
 }
 
-/// Make "New folder" in `dir`, or "New folder (2)" and so on if that's taken.
-pub fn new_folder(dir: &Path) -> std::io::Result<PathBuf> {
+/// Make "New folder" in `dir`, or "New folder (2)" and so on if that's taken. With it comes
+/// what Windows knows it by (see `identity`), for taking it back.
+pub fn new_folder(dir: &Path) -> std::io::Result<(PathBuf, Option<(u32, u64)>)> {
     for n in 1..1000 {
         let path = dir.join(if n == 1 { "New folder".to_string() } else { format!("New folder ({n})") });
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                let id = identity(&path);
+                return Ok((path, id));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -494,6 +643,206 @@ pub fn size_text(bytes: u64) -> String {
         unit += 1;
     }
     if v >= 100.0 { format!("{v:.0} {}", UNITS[unit]) } else if v >= 10.0 { format!("{v:.1} {}", UNITS[unit]) } else { format!("{v:.2} {}", UNITS[unit]) }
+}
+
+// ---- More of what the browser does ----
+
+/// Something to tell the user when the work a thread was doing is over: taken by the window
+/// when it's told the work is done.
+pub static NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A name for something new in `dir` that nothing there has: "stem.ext", or "stem (2).ext".
+pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+    let free = (1..10_000).map(|n| dir.join(if n == 1 { format!("{stem}{dot}") } else { format!("{stem} ({n}){dot}") })).find(|p| !p.exists());
+    // Ten thousand of them taken: the time, which nothing else will be called.
+    free.unwrap_or_else(|| dir.join(format!("{stem} ({}){dot}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()))))
+}
+
+/// Make an empty text file in `dir`. With it comes what Windows knows it by, asked of the
+/// file as it was made and not of whatever has the name a moment later.
+pub fn new_text(dir: &Path) -> std::io::Result<(PathBuf, Option<(u32, u64)>)> {
+    use std::os::windows::io::AsRawHandle;
+    let path = unique(dir, "New Text Document", "txt");
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let id = identity_of(windows::Win32::Foundation::HANDLE(file.as_raw_handle()));
+    Ok((path, id))
+}
+
+/// What can be extracted: what Windows' own tar opens.
+pub fn is_archive(ext: &str) -> bool {
+    matches!(ext, "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst" | "cab" | "iso")
+}
+
+/// Run Windows' tar, which reads and writes zips, without a window; true if it went well.
+fn tar(dir: &Path, args: &[&std::ffi::OsStr]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32").join("tar.exe");
+    std::process::Command::new(exe).current_dir(dir).args(args).creation_flags(CREATE_NO_WINDOW).status().is_ok_and(|s| s.success())
+}
+
+/// Put files from one folder into a new zip, off the window's thread. `done` is posted when
+/// it's over, with what to say in `NOTE`. The zip is written under a name of its own that
+/// nothing else will have, and given its real name only once it's whole, by a rename that
+/// never takes the place of anything: if `out` has been taken meanwhile, it gets the next
+/// free name.
+pub fn zip(hwnd: HWND, dir: PathBuf, names: Vec<std::ffi::OsString>, out: PathBuf, done: u32) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // Short, whatever the zip is to be called: a long name with more on the end may be longer
+    // than a name can be.
+    let part = dir.join(format!("Compressing {:x}{now:x}.part", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+    let (owner, made) = (hwnd.0 as isize, part.clone());
+    let started = std::thread::Builder::new().name("zip".into()).spawn(move || {
+        let mut args: Vec<std::ffi::OsString> = vec!["--format".into(), "zip".into(), "-c".into(), "-f".into(), part.clone().into_os_string()];
+        // A name that starts like an option or a list of names is given as a path instead.
+        args.extend(names.into_iter().map(|n| if n.to_string_lossy().starts_with(['-', '@']) { std::ffi::OsString::from(format!(".\\{}", n.to_string_lossy())) } else { n }));
+        let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+        let named = if tar(&dir, &refs) { publish(&part, &out) } else { None };
+        if named.is_none() {
+            let _ = std::fs::remove_file(&part);
+        }
+        *NOTE.lock().unwrap() = Some(match named.as_ref().and_then(|p| p.file_name()) {
+            Some(name) => format!("Made {}", name.to_string_lossy()),
+            None => "Windows couldn't make the zip".to_string(),
+        });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(MADE), LPARAM(0));
+        }
+    });
+    if let Err(e) = started {
+        let _ = std::fs::remove_file(&made);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Give something finished the name it was made for, or the next free one like it: never in
+/// place of anything. Where it ended up, or nothing if Windows wouldn't have it.
+fn publish(part: &Path, out: &Path) -> Option<PathBuf> {
+    let dir = out.parent()?;
+    let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut to = out.to_path_buf();
+    for _ in 0..20 {
+        match rename_new(part, &to) {
+            Ok(()) => return Some(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => to = unique(dir, &stem, &ext),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// A new, empty folder in `dir` called `stem`, or "stem (2)" and so on: made here and now, so
+/// it's nobody else's and nothing was in it.
+pub fn claim_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    let mut taken = None;
+    for _ in 0..20 {
+        let path = unique(dir, stem, "");
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken.unwrap_or_else(|| std::io::Error::other("no free name")))
+}
+
+/// Take everything out of an archive, off the window's thread, into `folder`: a new, empty
+/// folder made for it (see `claim_dir`). Nothing an archive holds, whatever it is, can then
+/// land on or take the place of anything that was there before. With `here`, what came out is
+/// moved up beside the folder afterwards, each thing only if nothing of its name is there;
+/// what's in the way stays in the folder, and the folder goes if nothing's left in it.
+pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u32) -> std::io::Result<()> {
+    let owner = hwnd.0 as isize;
+    std::thread::Builder::new().name("zip".into()).spawn(move || {
+        let ok = tar(&folder, &["-x".as_ref(), "-f".as_ref(), archive.as_os_str()]);
+        // Only what came out whole is moved up: after a failure it all stays in the folder,
+        // where a half-written file can't be taken for the real thing.
+        if here && ok {
+            if let (Some(up), Ok(out)) = (folder.parent(), std::fs::read_dir(&folder)) {
+                for entry in out.flatten() {
+                    let _ = rename_new(&entry.path(), &up.join(entry.file_name()));
+                }
+            }
+        }
+        // Only an empty folder can be taken away like this: everything was moved up, or
+        // nothing came out at all.
+        let emptied = (here || !ok) && std::fs::remove_dir(&folder).is_ok();
+        // What couldn't be moved up stays in the folder, which now takes the archive's name
+        // (or the nearest to it that's free) in place of the one it was working under.
+        let mut folder = folder;
+        if here && !emptied {
+            if let (Some(up), Some(stem)) = (folder.parent().map(Path::to_path_buf), archive.file_stem().map(|n| n.to_string_lossy().into_owned())) {
+                for _ in 0..20 {
+                    let to = unique(&up, &stem, "");
+                    if rename_new(&folder, &to).is_ok() {
+                        folder = to;
+                        break;
+                    }
+                }
+            }
+        }
+        let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let kept = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        *NOTE.lock().unwrap() = Some(match (ok, here, emptied) {
+            (false, _, true) => format!("Windows couldn't extract {name}"),
+            (false, true, false) => format!("Windows couldn't extract all of {name}; what's left of it is in “{kept}”"),
+            (false, ..) => format!("Windows couldn't extract all of {name}"),
+            (true, true, false) => format!("Extracted {name}. Names already taken here are in “{kept}”"),
+            (true, ..) => format!("Extracted {name}"),
+        });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(MADE), LPARAM(0));
+        }
+    })?;
+    Ok(())
+}
+
+/// Take files back out of the Recycle Bin, off the window's thread: the ones deleted between
+/// `since` and `until` (as Windows counts time), not any deleted from the same place before
+/// or after.
+pub fn restore(hwnd: HWND, paths: Vec<PathBuf>, since: u64, until: u64, done: u32) {
+    let owner = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("files".into()).spawn(move || {
+        let mut why = None;
+        let back = paths.iter().filter(|p| crate::shell::restore(p, since, until).map_err(|e| why = Some(e)).is_ok()).count();
+        *NOTE.lock().unwrap() = Some(match (back, why) {
+            (0, Some(why)) => why,
+            (n, _) if n == paths.len() => if n == 1 { "Undone: it's back from the Recycle Bin".to_string() } else { format!("Undone: {n} items are back from the Recycle Bin") },
+            (n, _) => format!("{n} of {} could be put back", paths.len()),
+        });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// How much is in a folder, all the way down. `wanted` is asked now and then, and a no stops
+/// the count. Links to other folders aren't followed.
+pub fn dir_size(dir: &Path, wanted: &dyn Fn() -> bool) -> Option<u64> {
+    let mut total = 0u64;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        if !wanted() {
+            return None;
+        }
+        let Ok(entries) = std::fs::read_dir(&next) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                todo.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    Some(total)
 }
 
 #[cfg(test)]

@@ -62,6 +62,44 @@ pub struct Needle {
 enum Term {
     Plain { lower: String, ascii: bool, rare: usize },
     Wild(Vec<char>),
+    /// `kind:image` and the like: any of these extensions.
+    Kind(&'static [&'static str]),
+}
+
+/// The kinds of file `kind:` knows: what each can be called, and the extensions it means.
+const KINDS: &[(&[&str], &[&str])] = &[
+    (&["image", "picture", "photo", "pic"], &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "heic", "heif", "hif", "avif", "tif", "tiff", "svg", "ico", "psd", "raw", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2"]),
+    (&["video", "film", "movie"], &["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "mpg", "mpeg", "mts", "m2ts", "flv", "3gp"]),
+    (&["audio", "music", "sound", "song"], &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif"]),
+    (&["document", "doc", "text"], &["pdf", "doc", "docx", "odt", "rtf", "txt", "md", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "epub"]),
+    (&["archive", "zip"], &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso"]),
+    (&["code", "source"], &["rs", "c", "h", "cpp", "hpp", "cs", "py", "js", "ts", "tsx", "jsx", "go", "java", "kt", "swift", "rb", "php", "lua", "sh", "ps1", "bat", "cmd", "html", "css", "scss", "json", "toml", "yaml", "yml", "xml", "sql"]),
+    (&["model", "3d"], &["stl", "step", "stp", "3mf", "obj", "gltf", "glb", "fbx", "ply", "iges", "igs", "dae"]),
+    (&["app", "program", "exe"], &["exe", "msi", "lnk", "appx", "msix"]),
+];
+
+/// The extensions a kind's name stands for: "image", "videos", "Music".
+pub fn kind(name: &str) -> Option<&'static [&'static str]> {
+    let name = name.to_lowercase();
+    let single = name.strip_suffix('s').unwrap_or(&name);
+    KINDS.iter().find(|(names, _)| names.contains(&name.as_str()) || names.contains(&single)).map(|(_, exts)| *exts)
+}
+
+/// Whether an extension (in lower case) is one of a kind's.
+pub fn is_kind(ext: &str, name: &str) -> bool {
+    kind(name).is_some_and(|exts| exts.contains(&ext))
+}
+
+/// What was typed, in Everything's words: `kind:image` as the extensions it means.
+fn for_everything(text: &str) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| match word.to_lowercase().strip_prefix("kind:").and_then(kind) {
+            Some(exts) => format!("ext:{}", exts.join(";")),
+            None => word.to_string(),
+        })
+        .collect();
+    words.join(" ")
 }
 
 /// The byte of a word that turns up least in file names, to look for first.
@@ -103,7 +141,9 @@ impl Needle {
             .split_whitespace()
             .map(|word| {
                 let lower = word.to_lowercase();
-                if lower.contains(['*', '?']) {
+                if let Some(exts) = lower.strip_prefix("kind:").and_then(kind) {
+                    Term::Kind(exts)
+                } else if lower.contains(['*', '?']) {
                     Term::Wild(lower.chars().collect())
                 } else {
                     Term::Plain { ascii: lower.is_ascii(), rare: rarest(lower.as_bytes()), lower }
@@ -132,6 +172,7 @@ impl Needle {
                 Term::Plain { lower, ascii: true, .. } => name.len() >= lower.len() && name.as_bytes().windows(lower.len()).any(|w| w.eq_ignore_ascii_case(lower.as_bytes())),
                 Term::Plain { lower, .. } => lowered.get_or_insert_with(|| name.to_lowercase()).contains(lower.as_str()),
                 Term::Wild(pattern) => wild(pattern, &lowered.get_or_insert_with(|| name.to_lowercase()).chars().collect::<Vec<_>>()),
+                Term::Kind(exts) => name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && exts.iter().any(|e| e.eq_ignore_ascii_case(ext))),
             };
             if !ok {
                 return false;
@@ -759,7 +800,7 @@ impl Search {
             if let Some(window) = everything::window() {
                 // In Everything's own words: a path in quotes for where, then what was typed.
                 let id = 0x5600_0000 | (generation as u32 & 0xFF_FFFF);
-                if everything::ask(window, HWND(self.out.hwnd as *mut _), id, &format!("\"{scope}\\\" {text}"), CAP as u32 + 1000, everything::kept(window)) {
+                if everything::ask(window, HWND(self.out.hwnd as *mut _), id, &format!("\"{scope}\\\" {}", for_everything(text)), CAP as u32 + 1000, everything::kept(window)) {
                     self.asked = Some((id, generation, scope, false));
                     return generation;
                 }
@@ -865,6 +906,12 @@ mod tests {
         assert!(!Needle::new("*.png").matches("shot.png.bak"));
         assert!(Needle::new("sh?t*").matches("Shot.png"));
         assert!(Needle::new("*").matches(""));
+        assert!(Needle::new("kind:image").matches("Shot.PNG"));
+        assert!(Needle::new("kind:videos hol").matches("holiday.mp4"));
+        assert!(!Needle::new("kind:image").matches("notes.txt"));
+        assert!(!Needle::new("kind:image").matches(".png"));
+        assert!(Needle::new("kind:nothing").matches("a kind:nothing b"));
+        assert_eq!(for_everything("kind:model bracket"), "ext:stl;step;stp;3mf;obj;gltf;glb;fbx;ply;iges;igs;dae bracket");
     }
 
     #[test]

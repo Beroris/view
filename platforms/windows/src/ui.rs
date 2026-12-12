@@ -686,7 +686,10 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
             drew = true;
         }
     }
-    if alpha > 0.01 && !has_card && !has_doc && !audio && !has_font {
+    // In the browser's pane a picture rarely reaches the name, and a shade there would only
+    // show where the pane's window ends: it's kept for a video, which fills it.
+    let in_pane = app.peek.as_ref().is_some_and(|p| p.pane);
+    if alpha > 0.01 && !has_card && !has_doc && !audio && !has_font && (media || !in_pane) {
         shades(gpu, &p, cw, ch, s, alpha, true, media);
     }
     if scene {
@@ -779,6 +782,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         let left = cw - (cx.px(CAPTION_W).round() * 3.0);
         caption_buttons(app, gpu, cw, alpha);
         rect(left, m, 0.0, d)
+    } else if app.peek.as_ref().is_some_and(|k| k.pane) {
+        // The browser's pane has nothing of its own to close.
+        rect(cw - m + cx.px(8.0), m, 0.0, d)
     } else {
         let close = rect(cw - m - d, m, d, d);
         glass_box(gpu, &p, close, d / 2.0, s, alpha);

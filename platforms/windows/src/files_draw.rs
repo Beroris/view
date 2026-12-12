@@ -7,7 +7,8 @@
 //! coming and going, a folder's contents arriving. `paint` says whether anything is still on
 //! its way, and is called again next frame if so.
 
-use super::{Browser, Colors, Edit, Fades, Geo, Hit};
+use super::more::{KEYS, OPTIONS, Sheet};
+use super::{Browser, Colors, Edit, Fades, Geo, Hit, Item};
 use crate::gfx::{Gpu, Texture, rect};
 use crate::text::{Align, Text};
 use crate::theme::Rgb;
@@ -126,6 +127,8 @@ const HERE_DRIVE: u64 = 4 << 32;
 const HERE_NETWORK: u64 = 5 << 32;
 const TOAST: u64 = 6 << 32;
 const HERE_TAB: u64 = 7 << 32;
+const HERE_PIN: u64 = 8 << 32;
+const OPTION: u64 = 9 << 32;
 
 /// What the mouse being on something is filed under.
 fn hover_key(hit: Hit) -> u64 {
@@ -140,6 +143,10 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::Scroll => 8,
         Hit::Network => 9,
         Hit::NewTab => 10,
+        Hit::PaneToggle => 11,
+        Hit::SheetClose => 12,
+        Hit::Pin(i) => 6000 + i as u64,
+        Hit::Opt(o) => 7000 + o as u64,
         Hit::Tab(i) => 4000 + i as u64,
         Hit::TabClose(i) => 5000 + i as u64,
         Hit::Crumb(i) => 1000 + i as u64,
@@ -165,6 +172,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     let g: Geo = b.geo();
     let motion = b.motion;
     let mut moving = false;
+    b.pane_sync(&g);
     b.scroll = b.scroll.clamp(0.0, g.max_scroll());
     // The list follows where it's been scrolled to, except under the scroll bar's thumb, which
     // it has to stay stuck to.
@@ -221,7 +229,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     // ---- The tabs ----
     // As wide as there's room for, up to a point: each with its folder's name, and a cross
     // to close it on the one showing and the one under the mouse.
-    {
+    if g.strip > 0.0 {
         let n = b.tabs.len();
         let (th, ty, plus) = (px(30.0), px(6.0), px(30.0));
         let tw = ((g.w - px(20.0) - plus) / n as f32).clamp(px(36.0), px(200.0)).floor();
@@ -284,6 +292,14 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     cx.button(more, '\u{E712}', lit(fades, hover, Hit::More), true);
     hits.push((more, Hit::More));
     right -= bh + px(2.0);
+    // The preview pane: lit while it's open.
+    let pane_button = rect(right - bh, by, bh, bh);
+    if b.settings.files.preview {
+        gpu.fill_round(pane_button, px(6.0), c.edge.d2d(c.hover * 1.5));
+    }
+    cx.button(pane_button, '\u{E90C}', lit(fades, hover, Hit::PaneToggle), true);
+    hits.push((pane_button, Hit::PaneToggle));
+    right -= bh + px(2.0);
     let toggle = rect(right - bh, by, bh, bh);
     cx.button(toggle, if g.grid { '\u{EA37}' } else { '\u{F0E2}' }, lit(fades, hover, Hit::ViewToggle), true);
     hits.push((toggle, Hit::ViewToggle));
@@ -295,7 +311,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let r = rect(right - fw, by, fw, bh);
         let on = !b.filter.is_empty();
         gpu.fill_round(r, px(6.0), c.field.d2d(1.0));
-        gpu.stroke_round(r, px(6.0), 1.0, if on { c.accent.d2d(0.9) } else { c.edge.d2d(c.line) });
+        gpu.stroke_round(r, px(6.0), 1.0, if on || b.search_lit { c.accent.d2d(0.9) } else { c.edge.d2d(c.line) });
         cx.glyph('\u{E721}', rect(r.left + px(6.0), r.top, px(24.0), bh), 13.0, c.dim, 1.0);
         let text = rect(r.left + px(32.0), r.top, fw - px(32.0) - if on { px(30.0) } else { px(8.0) }, bh);
         if on {
@@ -309,7 +325,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             hits.push((r, Hit::FilterBox));
             hits.push((clear, Hit::ClearFilter));
         } else {
-            cx.label("Type to search", text, 13.0, 400, Align::Left, c.dim, 0.8);
+            cx.label(if b.search_lit { "Search here and below" } else { "Type to search" }, text, 13.0, 400, Align::Left, c.dim, 0.8);
             hits.push((r, Hit::FilterBox));
         }
         right -= fw + px(8.0);
@@ -372,11 +388,16 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         // Where the window is, as a row's middle: the marker slides there.
         let mut mark_to = None;
         // A row's backing: lit under the mouse, more so for the place the window is showing.
+        let keyboard = b.side_focus.and_then(|at| b.side_targets().into_iter().nth(at)).map(|(hit, _)| hit);
         let backing = |fades: &mut Fades, r: D2D_RECT_F, here: bool, here_key: u64, hit: Hit| {
             let (on, over) = (fades.get(here_key, here, 180.0), lit(fades, hover, hit));
             let a = c.hover * (over + (1.5 - over) * on);
             if a > 0.0 {
                 gpu.fill_round(r, px(6.0), c.edge.d2d(a));
+            }
+            // Where the keyboard is, when it's in the sidebar.
+            if keyboard == Some(hit) {
+                gpu.stroke_round(rect(r.left + 1.0, r.top + 1.0, r.right - r.left - 2.0, r.bottom - r.top - 2.0), px(6.0), px(1.5), c.accent.d2d(1.0));
             }
         };
         for (i, place) in b.places.iter().enumerate() {
@@ -389,6 +410,30 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             cx.glyph(place.glyph, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
             cx.label(place.name, rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
             hits.push((r, Hit::Place(i)));
+            y += px(34.0);
+        }
+        // Folders the user has pinned, under the same heading as Windows gives them.
+        let pins = b.pins();
+        if !pins.is_empty() {
+            y += px(6.0);
+            cx.hairline_h(left + px(8.0), y, w - px(16.0));
+            y += px(8.0);
+            cx.label("Pinned", rect(left + px(12.0), y, w - px(20.0), px(24.0)), 11.5, 500, Align::Left, c.dim, 1.0);
+            y += px(26.0);
+        }
+        for (i, pin) in pins.iter().enumerate() {
+            let r = rect(left, y, w, px(32.0));
+            if r.bottom + px(100.0) > g.h {
+                break;
+            }
+            let here = *pin == b.dir;
+            if here {
+                mark_to = Some(y + px(16.0));
+            }
+            backing(fades, r, here, HERE_PIN | i as u64, Hit::Pin(i));
+            cx.glyph('\u{E8B7}', rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
+            cx.label(&super::place_name(pin), rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
+            hits.push((r, Hit::Pin(i)));
             y += px(34.0);
         }
         if !b.drives.is_empty() {
@@ -461,8 +506,9 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     gpu.stroke_round(panel, radius, 1.0, c.edge.d2d(c.line));
 
     let (date_col, kind_col, size_col) = g.columns();
-    let name_left = g.list.left + g.pad_x + px(42.0);
-    let name_right = date_col.or(kind_col).map_or(size_col.0, |col| col.0) - px(12.0);
+    let compact = !g.grid && g.row_h < px(30.0);
+    let name_left = g.list.left + g.pad_x + if compact { px(36.0) } else { px(42.0) };
+    let name_right = g.name_right();
     if !g.grid {
         let f = &b.settings.files;
         let (top, hh) = (g.header.top, g.header.bottom - g.header.top);
@@ -485,7 +531,9 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         if let Some((x, w)) = kind_col {
             column("Type", FilesSort::Kind, x, w - px(12.0), Align::Left);
         }
-        column("Size", FilesSort::Size, size_col.0, size_col.1, Align::Right);
+        if let Some((x, w)) = size_col {
+            column("Size", FilesSort::Size, x, w, Align::Right);
+        }
         cx.hairline_h(g.list.left + 1.0, g.header.bottom - 1.0, g.list.right - g.list.left);
     }
 
@@ -522,15 +570,15 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         if g.grid {
             let r = rect(cell.left + px(3.0), cell.top + px(3.0), g.cell_w - px(6.0), g.row_h - px(6.0));
             highlight(r, px(7.0));
-            let t = px(96.0);
+            let t = g.thumb;
             let frame = rect((cell.left + (g.cell_w - t) / 2.0).round(), cell.top + px(10.0), t, t);
             let thumb = b.thumbs.get_aged(&it.path);
             let shown = thumb.as_ref().map_or(0.0, |(_, age)| fresh(*age, &mut moving));
             // The icon holds the place until the thumbnail has faded in over it.
             if shown < 1.0 {
                 if let Some((icon, a)) = icon {
-                    let i = px(48.0);
-                    cx.picture(icon, rect(frame.left + (t - i) / 2.0, frame.top + (t - i) / 2.0, i, i), 0.0, fade * a * (1.0 - shown));
+                    let i = (t / 2.0).clamp(px(32.0), px(96.0)).round();
+                    cx.picture(icon, rect((frame.left + (t - i) / 2.0).round(), (frame.top + (t - i) / 2.0).round(), i, i), 0.0, fade * a * (1.0 - shown));
                 }
             }
             if let Some((thumb, _)) = thumb {
@@ -538,21 +586,22 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             }
             name_box = rect(cell.left + px(8.0), frame.bottom + px(6.0), g.cell_w - px(16.0), px(22.0));
             if renaming != Some(index) {
-                cx.label(&it.name, name_box, 12.0, 400, Align::Center, c.text, fade);
+                cx.label(b.shown_name(it), name_box, 12.0, 400, Align::Center, c.text, fade);
             }
         } else {
             highlight(cell, px(5.0));
             let (top, hh) = (cell.top, cell.bottom - cell.top);
             if let Some((icon, a)) = icon {
-                let i = px(20.0);
+                let i = if compact { px(16.0) } else { px(20.0) };
                 cx.picture(icon, rect(cell.left + px(12.0), (top + (hh - i) / 2.0).round(), i, i), 0.0, fade * a);
             }
             name_box = rect(name_left, top + px(3.0), (name_right - name_left).max(1.0), hh - px(6.0));
             if renaming != Some(index) {
-                cx.label(&it.name, rect(name_left, top, (name_right - name_left).max(1.0), hh), 13.0, 400, Align::Left, c.text, fade);
+                let name = b.shown_name(it);
+                cx.label(name, rect(name_left, top, (name_right - name_left).max(1.0), hh), 13.0, 400, Align::Left, c.text, fade);
                 // One found in a folder below says which, after its name.
                 if let Some(place) = b.whereabouts(index) {
-                    let from = name_left + cx.measure(&it.name, 13.0, 400) + px(12.0);
+                    let from = name_left + cx.measure(name, 13.0, 400) + px(12.0);
                     if name_right - from > px(40.0) {
                         cx.label(&place, rect(from, top, name_right - from, hh), 12.0, 400, Align::Left, c.dim, 0.85);
                     }
@@ -564,8 +613,12 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             if let Some((x, w)) = kind_col {
                 cx.label(kind.map_or("", |k| k.type_name.as_str()), rect(x, top, w - px(12.0), hh), 12.0, 400, Align::Left, c.dim, 1.0);
             }
-            if !it.dir && it.special.is_none() {
-                cx.label(&crate::fileops::size_text(it.size), rect(size_col.0, top, size_col.1, hh), 12.0, 400, Align::Right, c.dim, 1.0);
+            if let Some((x, w)) = size_col {
+                // A folder's size is only known once it's been counted, if that's wanted at all.
+                let size = if it.dir { b.sizes.known.get(&it.path).copied() } else { Some(it.size) };
+                if let Some(size) = size.filter(|_| it.special.is_none()) {
+                    cx.label(&crate::fileops::size_text(size), rect(x, top, w, hh), 12.0, 400, Align::Right, c.dim, 1.0);
+                }
             }
         }
         if let Some(Edit::Rename { item, field }) = &b.edit {
@@ -671,7 +724,196 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         cx.label(toast, rect(line.left + taken, line.top, (line.right - line.left - taken).max(1.0), line.bottom - line.top), 12.0, 500, Align::Right, c.text, said);
     }
 
+    if g.pane > 0.0 {
+        pane(&cx, b, &g, &mut hits);
+    }
+    if let Some(which) = b.sheet {
+        let max = sheet(&cx, b, &g, fades, hover, &mut hits, which);
+        b.sheet_max = max;
+        b.sheet_scroll = b.sheet_scroll.clamp(0.0, max);
+    }
+
     b.hits = hits;
     b.field_hit = field_hit;
     moving
+}
+
+/// The preview pane's own drawing: its edge, and under the viewer's window, what's known about
+/// what's selected.
+fn pane(cx: &Cx, b: &Browser, g: &Geo, hits: &mut Vec<(D2D_RECT_F, Hit)>) {
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    let left = g.w - g.pane;
+    gpu.fill(rect(left, g.top + 1.0, 1.0, g.h - g.top), c.edge.d2d(c.line));
+    hits.push((rect(left + 1.0, g.top, g.pane, g.h - g.top), Hit::Pane));
+    hits.push((rect(left - px(3.0), g.top, px(7.0), g.h - g.top), Hit::Divider));
+    let (x, w) = (left + px(18.0), g.pane - px(36.0));
+    let mid = ((g.top + g.h) / 2.0).round();
+    // From what's selected, not by going through every row: this is drawn every frame.
+    let picked: Vec<&Item> = b.selected.iter().filter_map(|&i| b.items.get(i)).collect();
+    match picked[..] {
+        [] => cx.label("Select a file to preview", rect(x, mid - px(12.0), w, px(24.0)), 13.0, 400, Align::Center, c.dim, 1.0),
+        [it] => {
+            // Under the viewer's window: the name, what kind of file it is, and the rest in
+            // two columns, what each thing is and then what it says.
+            let mut y = g.h - b.pane_details_h(g);
+            // Where the viewer would be, if it has stopped: why there's nothing there.
+            if let Some(why) = b.pane_note() {
+                cx.label(why, rect(x, ((g.top + y) / 2.0).round() - px(12.0), w, px(24.0)), 13.0, 400, Align::Center, c.dim, 1.0);
+            }
+            cx.hairline_h(x, y, w);
+            y += px(12.0);
+            cx.label(&it.name, rect(x, y, w, px(22.0)), 14.0, 600, Align::Left, c.text, 1.0);
+            y += px(21.0);
+            cx.label(b.kinds.get(it.kind_key()).map_or("", |k| k.type_name.as_str()), rect(x, y, w, px(20.0)), 12.0, 400, Align::Left, c.dim, 1.0);
+            y += px(27.0);
+            // A folder has a size only once it's been counted.
+            let size = if it.dir { b.sizes.known.get(&it.path).copied() } else { Some(it.size) };
+            let mut rows: Vec<(&str, String)> = size.map(|s| ("Size", crate::fileops::size_text(s))).into_iter().collect();
+            rows.push(("Modified", it.date().to_string()));
+            rows.extend(b.pane.details.iter().take(6).map(|(label, value)| (*label, value.clone())));
+            for (label, value) in rows {
+                cx.label(label, rect(x, y, px(84.0), px(22.0)), 12.0, 400, Align::Left, c.dim, 1.0);
+                cx.label(&value, rect(x + px(88.0), y, w - px(88.0), px(22.0)), 12.0, 400, Align::Left, c.text, 1.0);
+                y += px(22.0);
+            }
+        }
+        _ => {
+            // Several: how many, and how much they come to.
+            let files = picked.iter().filter(|it| !it.dir).count();
+            let folders = picked.len() - files;
+            let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+            cx.label(&count(picked.len(), "item", "items"), rect(x, mid - px(36.0), w, px(30.0)), 20.0, 600, Align::Center, c.text, 1.0);
+            let parts: Vec<String> = [(files, "file", "files"), (folders, "folder", "folders")].into_iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| count(n, one, many)).collect();
+            cx.label(&parts.join("  ·  "), rect(x, mid, w, px(22.0)), 12.5, 400, Align::Center, c.dim, 1.0);
+            if files > 0 {
+                let total: u64 = picked.iter().filter(|it| !it.dir).map(|it| it.size).sum();
+                cx.label(&crate::fileops::size_text(total), rect(x, mid + px(22.0), w, px(22.0)), 12.5, 400, Align::Center, c.dim, 1.0);
+            }
+        }
+    }
+}
+
+/// A sheet up over the window, the rest dimmed behind it: the options, each with a switch, or
+/// every key in columns. Returns how far down it can be scrolled.
+fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>, which: Sheet) -> f32 {
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    gpu.fill(rect(0.0, 0.0, g.w, g.h), Rgb(0, 0, 0).d2d(if c.dark { 0.5 } else { 0.28 }));
+    hits.push((rect(0.0, 0.0, g.w, g.h), Hit::SheetOut));
+    let (title, wide) = match which {
+        Sheet::Options => ("Options", 540.0),
+        Sheet::Keys => ("Keyboard shortcuts", 920.0),
+    };
+    let cw = px(wide).min(g.w - px(32.0));
+    let head = px(54.0);
+    // The keys go in as many columns as fit, each group whole, the columns about as tall as
+    // one another.
+    let cols = match which {
+        Sheet::Keys if cw > px(800.0) => 3,
+        Sheet::Keys if cw > px(540.0) => 2,
+        _ => 1,
+    };
+    let (line, section) = (px(28.0), px(40.0));
+    let heights: Vec<f32> = KEYS.iter().map(|(_, keys)| section + keys.len() as f32 * line + px(6.0)).collect();
+    let mut placed: Vec<(usize, f32)> = Vec::new();
+    let (mut col, mut down, mut tallest) = (0usize, 0.0f32, 0.0f32);
+    let even = heights.iter().sum::<f32>() / cols as f32;
+    for h in &heights {
+        if down > 0.0 && col + 1 < cols && down + h / 2.0 > even {
+            col += 1;
+            down = 0.0;
+        }
+        placed.push((col, down));
+        down += h;
+        tallest = tallest.max(down);
+    }
+    let (option_h, gap) = (px(52.0), px(2.0));
+    let content = match which {
+        Sheet::Options => OPTIONS.iter().map(|(_, opts)| px(38.0) + opts.len() as f32 * (option_h + gap)).sum::<f32>() + px(10.0),
+        Sheet::Keys => tallest + px(10.0),
+    };
+    let ch = (head + 1.0 + content + px(6.0)).ceil().min(g.h - px(40.0));
+    let card = rect(((g.w - cw) / 2.0).round(), ((g.h - ch) / 2.0).round(), cw, ch);
+    gpu.fill_round(card, px(10.0), c.field.d2d(1.0));
+    gpu.stroke_round(card, px(10.0), 1.0, c.edge.d2d(c.line * 1.6));
+    hits.push((card, Hit::SheetIn));
+    cx.label(title, rect(card.left + px(24.0), card.top, cw - px(90.0), head), 16.0, 600, Align::Left, c.text, 1.0);
+    let close = rect(card.right - px(44.0), card.top + px(12.0), px(30.0), px(30.0));
+    let v = lit(fades, hover, Hit::SheetClose);
+    if v > 0.0 {
+        gpu.fill_round(close, px(6.0), c.edge.d2d(c.hover * 1.6 * v));
+    }
+    cx.glyph('\u{E711}', close, 10.0, c.dim, 1.0);
+    hits.push((close, Hit::SheetClose));
+    cx.hairline_h(card.left + 1.0, card.top + head, cw - 2.0);
+    let body = D2D_RECT_F { left: card.left, top: card.top + head + 1.0, right: card.right, bottom: card.bottom - px(6.0) };
+    let max = (content - (body.bottom - body.top)).max(0.0);
+    let scroll = b.sheet_scroll.clamp(0.0, max).round();
+    gpu.clip(body);
+    match which {
+        Sheet::Options => {
+            let mut y = body.top - scroll;
+            for (name, opts) in OPTIONS {
+                cx.label(name, rect(card.left + px(24.0), y + px(12.0), cw - px(48.0), px(24.0)), 11.5, 600, Align::Left, c.dim, 1.0);
+                y += px(38.0);
+                for &(opt, name, hint) in *opts {
+                    let r = rect(card.left + px(12.0), y, cw - px(24.0), option_h);
+                    let over = lit(fades, hover, Hit::Opt(opt));
+                    if over > 0.0 {
+                        gpu.fill_round(r, px(7.0), c.edge.d2d(c.hover * over));
+                    }
+                    let text_w = cw - px(110.0);
+                    cx.label(name, rect(r.left + px(12.0), y + px(7.0), text_w, px(20.0)), 13.0, 500, Align::Left, c.text, 1.0);
+                    cx.label(hint, rect(r.left + px(12.0), y + px(27.0), text_w, px(18.0)), 11.5, 400, Align::Left, c.dim, 1.0);
+                    // Its switch: the knob slides across, and the track fills with the accent.
+                    let on = fades.get(OPTION | opt as u64, b.opt(opt), 150.0);
+                    let track = rect(r.right - px(50.0), y + px(16.0), px(36.0), px(20.0));
+                    gpu.fill_round(track, px(10.0), c.edge.d2d(0.18 * (1.0 - on)));
+                    if on > 0.0 {
+                        gpu.fill_round(track, px(10.0), c.accent.d2d(on));
+                    }
+                    let knob = if on > 0.5 { c.accent.ink() } else { c.text };
+                    gpu.fill_circle(track.left + px(10.0) + px(16.0) * on, track.top + px(10.0), px(7.0), knob.d2d(0.95));
+                    // Only as much of it as shows takes the mouse.
+                    let seen = D2D_RECT_F { top: r.top.max(body.top), bottom: r.bottom.min(body.bottom), ..r };
+                    if seen.bottom > seen.top {
+                        hits.push((seen, Hit::Opt(opt)));
+                    }
+                    y += option_h + gap;
+                }
+            }
+        }
+        Sheet::Keys => {
+            let colw = ((cw - px(24.0)) / cols as f32).floor();
+            for ((name, keys), &(col, down)) in KEYS.iter().zip(&placed) {
+                let x = card.left + px(12.0) + col as f32 * colw;
+                let mut y = body.top - scroll + down;
+                cx.label(name, rect(x + px(12.0), y + px(12.0), colw - px(24.0), px(24.0)), 11.5, 600, Align::Left, c.dim, 1.0);
+                y += section;
+                for (key, what) in *keys {
+                    // The keys on the right, each in a cap of its own; what they do on the left.
+                    let mut right = x + colw - px(12.0);
+                    for combo in key.split("  ").collect::<Vec<_>>().into_iter().rev() {
+                        let w = cx.measure(combo, 11.5, 500).ceil() + px(14.0);
+                        let cap = rect(right - w, y + px(4.0), w, line - px(8.0));
+                        gpu.fill_round(cap, px(5.0), c.edge.d2d(0.07));
+                        gpu.stroke_round(cap, px(5.0), 1.0, c.edge.d2d(0.10));
+                        cx.label(combo, cap, 11.5, 500, Align::Center, c.text, 0.92);
+                        right -= w + px(4.0);
+                    }
+                    cx.label(what, rect(x + px(12.0), y, (right - x - px(18.0)).max(1.0), line), 12.5, 400, Align::Left, c.text, 0.9);
+                    y += line;
+                }
+            }
+        }
+    }
+    gpu.unclip();
+    if max > 0.0 {
+        // How far down it is, thinly, at its edge.
+        let (view, track) = (body.bottom - body.top, body.bottom - body.top - px(8.0));
+        let thumb = (track * view / content).max(px(30.0));
+        gpu.fill_round(rect(card.right - px(7.0), body.top + px(4.0) + (track - thumb) * (scroll / max), px(3.0), thumb), px(1.5), c.edge.d2d(0.25));
+    }
+    max
 }

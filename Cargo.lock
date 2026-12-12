@@ -3089,7 +3089,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "view-core"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "bzip2",
  "flate2",
@@ -3113,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "view-desktop"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "view-windows"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "embed-resource",
  "memchr",
