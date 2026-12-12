@@ -1,6 +1,6 @@
 //! More of what the file browser does: taking things back (Ctrl+Z), each folder's own layout,
-//! pinned folders, zips, renaming several files at once, folders' sizes, and the two sheets
-//! that come up over the window: the options, and the keys.
+//! pinned folders, zips, renaming several files at once, folders' sizes, the settings tab,
+//! and the sheet of keys that comes up over the window.
 
 use super::*;
 use std::sync::atomic::AtomicU64;
@@ -83,10 +83,9 @@ impl Undo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sheet {
     Keys,
-    Options,
 }
 
-/// One of the options: each is on or off.
+/// One of the settings that's on or off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Opt {
     SingleClick,
@@ -100,31 +99,126 @@ pub enum Opt {
     HideSingleTab,
     ConfirmDelete,
     Everything,
+    ShowDate,
+    ShowType,
+    ShowSize,
+    Preview,
 }
 
-/// The options sheet: its sections, and each option with what it's called and what it means.
-pub const OPTIONS: &[(&str, &[(Opt, &str, &str)])] = &[
-    ("Opening", &[(Opt::SingleClick, "Open with one click", "Ctrl or Shift and a click still select."), (Opt::NewTabHome, "New tabs open Home", "Rather than the folder that's showing.")]),
+/// One of the settings with several answers, picked from a list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    View,
+    Sort,
+    Order,
+    Thumb,
+}
+
+/// Something a settings row does at the press of its button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Push {
+    /// Drop every folder's own view.
+    ForgetViews,
+}
+
+/// What a settings row has at its right-hand end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ctl {
+    Switch(Opt),
+    Choice(Choice),
+    /// A button, and what it says.
+    Push(Push, &'static str),
+}
+
+/// A settings row: its control, what it's called and what it means.
+pub type Row = (Ctl, &'static str, &'static str);
+
+/// The settings tab: its pages, each with the symbol beside its name, and on each the groups
+/// of rows. The last page has no rows: it lists the keys.
+pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
     (
-        "Showing",
+        "General",
+        '\u{E713}',
         &[
-            (Opt::Extensions, "File extensions", "The .jpg or .txt on the end of a name."),
-            (Opt::Hidden, "Hidden files", "What Windows keeps out of sight, shown faintly."),
-            (Opt::Compact, "Compact rows", "More files to a screen in the details view."),
-            (Opt::FolderSizes, "Folder sizes", "Counted in the background, by reading the whole of each."),
+            ("Opening", &[(Ctl::Switch(Opt::SingleClick), "Open with one click", "Ctrl or Shift and a click still select."), (Ctl::Switch(Opt::NewTabHome), "New tabs open Home", "Rather than the folder that's showing.")]),
+            ("Tabs", &[(Ctl::Switch(Opt::HideSingleTab), "Hide the tab strip with one tab", "It comes back with a second tab.")]),
+            ("Deleting", &[(Ctl::Switch(Opt::ConfirmDelete), "Ask before deleting", "They go to the Recycle Bin either way, and Ctrl+Z undoes it.")]),
         ],
     ),
     (
-        "Each folder's view",
+        "View",
+        '\u{E890}',
         &[
-            (Opt::PerFolder, "Remember each folder's view", "A layout or order chosen in a folder stays with that folder."),
-            (Opt::AutoGrid, "Thumbnails for picture folders", "Mostly photos or videos: a grid, until it's given a view."),
+            (
+                "How folders open",
+                &[
+                    (Ctl::Choice(Choice::View), "View", "Details is a list with columns. Grid shows thumbnails."),
+                    (Ctl::Choice(Choice::Sort), "Sort by", "What the files are put in order by."),
+                    (Ctl::Choice(Choice::Order), "Order", "Ascending is A to Z, and the oldest and smallest first."),
+                    (Ctl::Choice(Choice::Thumb), "Thumbnail size", "In the grid. Ctrl and the wheel changes it too."),
+                ],
+            ),
+            (
+                "Details view",
+                &[
+                    (Ctl::Switch(Opt::ShowDate), "Date modified column", "When each file was last changed."),
+                    (Ctl::Switch(Opt::ShowType), "Type column", "What kind of file each is."),
+                    (Ctl::Switch(Opt::ShowSize), "Size column", "How big each file is."),
+                    (Ctl::Switch(Opt::Compact), "Compact rows", "More files to a screen."),
+                ],
+            ),
+            (
+                "Files",
+                &[
+                    (Ctl::Switch(Opt::Extensions), "File extensions", "The .jpg or .txt on the end of a name."),
+                    (Ctl::Switch(Opt::Hidden), "Hidden files", "What Windows keeps out of sight, shown faintly."),
+                    (Ctl::Switch(Opt::FolderSizes), "Folder sizes", "Counted in the background, by reading the whole of each."),
+                ],
+            ),
+            ("Preview", &[(Ctl::Switch(Opt::Preview), "Preview pane", "The selected file, shown at the right of the window.")]),
         ],
     ),
-    ("Tabs", &[(Opt::HideSingleTab, "Hide the tab strip with one tab", "It comes back with a second tab.")]),
-    ("Deleting", &[(Opt::ConfirmDelete, "Ask before deleting", "They go to the Recycle Bin either way, and Ctrl+Z undoes it.")]),
-    ("Searching", &[(Opt::Everything, "Search with Everything when it's running", "View's own search covers what Everything doesn't.")]),
+    (
+        "Folders",
+        '\u{E8B7}',
+        &[(
+            "Each folder's view",
+            &[
+                (Ctl::Switch(Opt::PerFolder), "Remember each folder's view", "A layout or order chosen in a folder stays with that folder."),
+                (Ctl::Switch(Opt::AutoGrid), "Thumbnails for picture folders", "Mostly photos or videos: a grid, until it's given a view."),
+                (Ctl::Push(Push::ForgetViews, "Forget"), "Forget remembered views", ""),
+            ],
+        )],
+    ),
+    ("Search", '\u{E721}', &[("Searching", &[(Ctl::Switch(Opt::Everything), "Search with Everything when it's running", "View's own search covers what Everything doesn't.")])]),
+    ("Keyboard", '\u{E765}', &[]),
 ];
+
+/// The thumbnail sizes with names: small, medium, large and extra large.
+pub const THUMBS: [u32; 4] = [64, 96, 144, 208];
+
+/// The rows of a settings page, in order, whatever group each is in.
+pub fn page_rows(page: usize) -> impl Iterator<Item = &'static Row> {
+    PAGES.get(page).into_iter().flat_map(|(_, _, groups)| groups.iter()).flat_map(|(_, rows)| rows.iter())
+}
+
+/// The settings tab, while it's the one showing.
+#[derive(Default)]
+pub struct Prefs {
+    /// The tab showing is the settings, not a folder.
+    pub up: bool,
+    pub page: usize,
+    /// How far down the page is headed, how far it's drawn, and how far it can go.
+    pub scroll: f32,
+    pub shown: f32,
+    pub max: f32,
+    /// The row the keyboard is on; none while it's on the list of pages.
+    pub focus: Option<usize>,
+    /// The keyboard is in use here, so where it is gets a ring round it.
+    pub keys: bool,
+    /// The focused row has to be brought into view by the next frame, which knows where it is.
+    pub reveal: bool,
+}
 
 /// Every key the browser answers to, for the F1 sheet.
 pub const KEYS: &[(&str, &[(&str, &str)])] = &[
@@ -180,8 +274,8 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+wheel", "Thumbnail size"),
             ("Alt+P", "Preview pane"),
             ("Ctrl+H", "Hidden files"),
-            ("Ctrl+,", "Options"),
-            ("F1", "This sheet"),
+            ("Ctrl+,", "Settings"),
+            ("F1", "This list of keys"),
             ("Shift+F10", "Right-click menu"),
         ],
     ),
@@ -774,7 +868,233 @@ impl Browser {
         self.sizes.done.lock().unwrap().clear();
     }
 
-    // ---- The sheets ----
+    // ---- The settings tab ----
+
+    /// Show the settings: in the tab they're already in, or a new one beside this.
+    pub(super) fn open_settings(&mut self) {
+        self.sheet = None;
+        if self.prefs.up {
+            return self.invalidate();
+        }
+        if let Some(at) = self.tabs.iter().position(|t| t.settings) {
+            return self.switch_tab(at);
+        }
+        if self.tabs.len() >= self.tabs_fit() {
+            return self.say("There's no room for another tab");
+        }
+        let at = self.tab + 1;
+        self.tabs.insert(at, Tab { settings: true, ..Tab::default() });
+        self.switch_tab(at);
+    }
+
+    /// The tab showing is the settings now: the folder that was showing is let go of, down to
+    /// what was being read, watched, searched for and counted in it.
+    pub(super) fn park(&mut self) {
+        self.generation += 1;
+        self.items.clear();
+        self.rows.clear();
+        self.selected.clear();
+        self.focus = None;
+        self.anchor = None;
+        self.filter = Field::new(200);
+        self.edit = None;
+        self.error = None;
+        self.select_after = None;
+        self.scroll_after = None;
+        self.rename_after = false;
+        self.file_icons.clear();
+        self.icon_asked.clear();
+        self.loading = false;
+        self.loading_shown = false;
+        self.searching = false;
+        self.here = 0;
+        self.search.cancel();
+        self.search.forget();
+        self.finding = None;
+        self.sought.clear();
+        self.found_fresh.clear();
+        self.found_total = 0;
+        self.own_engine = false;
+        self.arriving = false;
+        self.arrive = None;
+        self.side_focus = None;
+        self.search_lit = false;
+        self.rename_all.clear();
+        self.forget_sizes();
+        self.watcher = None;
+        self.dir = PathBuf::new();
+        self.scroll = 0.0;
+        self.scroll_shown = 0.0;
+        self.hover = None;
+        self.press = None;
+        // No folder is showing, so the layout in hand is the one folders open with.
+        let f = &mut self.settings.files;
+        (f.view, f.sort, f.descending) = (self.look.view, self.look.sort, self.look.descending);
+        self.prefs = Prefs { up: true, page: self.prefs.page, ..Prefs::default() };
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, windows::core::w!("Settings - View"));
+        }
+    }
+
+    /// What a list of answers offers, and which of them is chosen.
+    pub(super) fn choice(&self, c: Choice) -> (&'static [&'static str], usize) {
+        match c {
+            Choice::View => (&["Details", "Grid"], (self.look.view == FilesView::Grid) as usize),
+            Choice::Sort => (
+                &["Name", "Date modified", "Type", "Size"],
+                match self.look.sort {
+                    FilesSort::Name => 0,
+                    FilesSort::Modified => 1,
+                    FilesSort::Kind => 2,
+                    FilesSort::Size => 3,
+                },
+            ),
+            Choice::Order => (&["Ascending", "Descending"], self.look.descending as usize),
+            // The wheel can leave it between two of these: the nearer one is named.
+            Choice::Thumb => (&["Small", "Medium", "Large", "Extra large"], THUMBS.iter().enumerate().min_by_key(|(_, t)| t.abs_diff(self.settings.files.thumb)).map_or(1, |(i, _)| i)),
+        }
+    }
+
+    pub(super) fn choose(&mut self, c: Choice, picked: usize) {
+        match c {
+            Choice::View => self.look.view = if picked == 1 { FilesView::Grid } else { FilesView::Details },
+            Choice::Sort => {
+                let key = [FilesSort::Name, FilesSort::Modified, FilesSort::Kind, FilesSort::Size][picked.min(3)];
+                if key != self.look.sort {
+                    // Newest and biggest first is what those two are sorted for.
+                    self.look.descending = matches!(key, FilesSort::Modified | FilesSort::Size);
+                }
+                self.look.sort = key;
+            }
+            Choice::Order => self.look.descending = picked == 1,
+            Choice::Thumb => self.settings.files.thumb = THUMBS[picked.min(THUMBS.len() - 1)],
+        }
+        let f = &mut self.settings.files;
+        (f.view, f.sort, f.descending) = (self.look.view, self.look.sort, self.look.descending);
+        self.save();
+        self.invalidate();
+    }
+
+    /// The answers to pick from, in a menu hanging from the row's button.
+    pub(super) fn choice_menu(&mut self, c: Choice) {
+        let Some(&(r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Choice(c)) else { return };
+        let (names, now) = self.choice(c);
+        let entries: Vec<Entry> = names.iter().enumerate().map(|(i, name)| Entry::Item { label: name.to_string(), key: "", cmd: Cmd::Files(Act::Choose(c, i as u8)), mark: if i == now { Mark::Dot } else { Mark::None }, enabled: true }).collect();
+        let mut pt = POINT { x: r.right as i32, y: r.bottom as i32 + (4.0 * self.scale()) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        self.popup(&entries, pt.x, pt.y, true, false);
+    }
+
+    /// Whether a row's button has anything to do.
+    pub(super) fn can_push(&self, p: Push) -> bool {
+        match p {
+            Push::ForgetViews => !self.settings.files.folders.is_empty(),
+        }
+    }
+
+    pub(super) fn push(&mut self, p: Push) {
+        if !self.can_push(p) {
+            return;
+        }
+        match p {
+            Push::ForgetViews => {
+                self.settings.files.folders.clear();
+                self.save();
+                self.say("Every folder opens the usual way again");
+            }
+        }
+    }
+
+    /// What a row says under its name, where that depends on how things stand.
+    pub(super) fn row_hint(&self, ctl: Ctl, hint: &'static str) -> std::borrow::Cow<'static, str> {
+        match ctl {
+            Ctl::Push(Push::ForgetViews, _) => match self.settings.files.folders.len() {
+                0 => "No folder has a view of its own.".into(),
+                1 => "1 folder has a view of its own.".into(),
+                n => format!("{n} folders have a view of their own.").into(),
+            },
+            _ => hint.into(),
+        }
+    }
+
+    /// Do what a settings row is for: flip its switch, show its list, press its button.
+    pub(super) fn use_row(&mut self, ctl: Ctl) {
+        match ctl {
+            Ctl::Switch(opt) => self.flip(opt),
+            Ctl::Choice(c) => self.choice_menu(c),
+            Ctl::Push(p, _) => self.push(p),
+        }
+    }
+
+    /// A key, with the settings showing. The arrows go down the rows of a page; left of them is
+    /// the list of pages, where the arrows go from page to page.
+    pub(super) fn prefs_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        let rows = page_rows(self.prefs.page).count();
+        let page_h = (self.client_size().1 * 0.8).round();
+        let was = (self.prefs.page, self.prefs.focus);
+        match key {
+            VK_T if ctrl && shift => self.act(Act::ReopenTab),
+            VK_T if ctrl => self.act(Act::NewTab),
+            VK_W if ctrl => self.act(Act::CloseTab(self.tab)),
+            VK_N if ctrl && !shift => self.act(Act::NewWindow),
+            VK_TAB if ctrl => self.act(Act::NextTab(!shift)),
+            VIRTUAL_KEY(n @ 0x31..=0x39) if ctrl && !shift => self.act(Act::GoTab(if n == 0x39 { usize::MAX } else { (n - 0x31) as usize })),
+            VK_OEM_COMMA if ctrl => {}
+            VK_F1 => self.act(Act::Keys),
+            // Esc puts the settings away, unless they're all the window has.
+            VK_ESCAPE if self.tabs.len() > 1 => self.act(Act::CloseTab(self.tab)),
+            VK_NEXT => self.prefs.scroll = (self.prefs.scroll + page_h).min(self.prefs.max),
+            VK_PRIOR => self.prefs.scroll = (self.prefs.scroll - page_h).max(0.0),
+            _ if ctrl => return false,
+            VK_DOWN | VK_UP | VK_HOME | VK_END => {
+                let down = matches!(key, VK_DOWN | VK_END);
+                let far = matches!(key, VK_HOME | VK_END);
+                match self.prefs.focus {
+                    Some(at) if rows > 0 => self.prefs.focus = Some(if far { if down { rows - 1 } else { 0 } } else if down { (at + 1).min(rows - 1) } else { at.saturating_sub(1) }),
+                    _ => {
+                        let last = PAGES.len() - 1;
+                        let at = self.prefs.page;
+                        self.prefs.page = if far { if down { last } else { 0 } } else if down { (at + 1).min(last) } else { at.saturating_sub(1) };
+                        self.prefs.focus = None;
+                    }
+                }
+            }
+            VK_RIGHT | VK_TAB if self.prefs.focus.is_none() => {
+                if rows > 0 {
+                    self.prefs.focus = Some(0);
+                }
+            }
+            VK_LEFT | VK_TAB => self.prefs.focus = None,
+            VK_RETURN | VK_SPACE => match self.prefs.focus.and_then(|at| page_rows(self.prefs.page).nth(at)) {
+                Some(&(ctl, ..)) => {
+                    self.prefs.keys = true;
+                    self.eat_char = true;
+                    self.use_row(ctl);
+                    return true;
+                }
+                None if rows > 0 => self.prefs.focus = Some(0),
+                None => {}
+            },
+            _ => return false,
+        }
+        if !self.prefs.up {
+            return true; // a key that left the settings
+        }
+        if matches!(key, VK_DOWN | VK_UP | VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_TAB | VK_RETURN | VK_SPACE) {
+            self.prefs.keys = true;
+            self.prefs.reveal = self.prefs.focus.is_some();
+        }
+        if self.prefs.page != was.0 {
+            (self.prefs.scroll, self.prefs.shown) = (0.0, 0.0);
+        }
+        self.eat_char = true;
+        self.invalidate();
+        true
+    }
+
+    // ---- The switches ----
 
     pub(super) fn opt(&self, o: Opt) -> bool {
         let f = &self.settings.files;
@@ -790,6 +1110,10 @@ impl Browser {
             Opt::HideSingleTab => f.hide_single_tab,
             Opt::ConfirmDelete => f.confirm_delete,
             Opt::Everything => f.everything,
+            Opt::ShowDate => f.show_date,
+            Opt::ShowType => f.show_type,
+            Opt::ShowSize => f.show_size,
+            Opt::Preview => f.preview,
         }
     }
 
@@ -800,14 +1124,16 @@ impl Browser {
             Opt::SingleClick => f.single_click = on,
             Opt::NewTabHome => f.new_tab_home = on,
             Opt::Extensions => f.extensions = on,
-            Opt::Hidden => return self.act(Act::Hidden),
+            // With a folder showing there's more to it: the folder is read again.
+            Opt::Hidden if !self.prefs.up => return self.act(Act::Hidden),
+            Opt::Hidden => f.hidden = on,
             Opt::Compact => f.compact = on,
             Opt::FolderSizes => {
                 f.folder_sizes = on;
-                if on {
-                    self.size_folders();
-                } else {
+                if !on {
                     self.forget_sizes();
+                } else if !self.prefs.up {
+                    self.size_folders();
                 }
             }
             Opt::PerFolder => {
@@ -825,16 +1151,20 @@ impl Browser {
                 self.own_engine = false;
                 self.seek_afresh();
             }
+            Opt::ShowDate => f.show_date = on,
+            Opt::ShowType => f.show_type = on,
+            Opt::ShowSize => f.show_size = on,
+            Opt::Preview => f.preview = on,
+        }
+        // What's set in the settings is kept there and then, not only when the window
+        // closes: it would be lost if the window never got to.
+        if self.prefs.up {
+            self.save();
         }
         self.invalidate();
     }
 
     pub(super) fn show_sheet(&mut self, sheet: Option<Sheet>) {
-        // What was chosen in the options is kept as they're put away, not only when the
-        // window closes: it would be lost if the window never got to.
-        if matches!(self.sheet, Some(Sheet::Options)) {
-            self.save();
-        }
         self.sheet = sheet;
         self.sheet_scroll = 0.0;
         self.edit = None;
@@ -845,8 +1175,28 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stamp, Undo, copied, copy_of, drop_moves, moved, numbered};
+    use super::{Ctl, PAGES, Stamp, Undo, copied, copy_of, drop_moves, moved, numbered, page_rows};
     use std::collections::HashSet;
+
+    #[test]
+    fn each_setting_is_on_one_page_and_only_the_keys_page_has_no_rows() {
+        let mut seen = Vec::new();
+        for (page, (name, _, groups)) in PAGES.iter().enumerate() {
+            assert_eq!(page_rows(page).count(), groups.iter().map(|(_, rows)| rows.len()).sum::<usize>());
+            assert_eq!(groups.is_empty(), *name == "Keyboard", "{name}");
+            for &(ctl, title, _) in page_rows(page) {
+                assert!(!title.is_empty());
+                // A button is known by what it does, whatever it says.
+                let ctl = match ctl {
+                    Ctl::Push(push, _) => Ctl::Push(push, ""),
+                    other => other,
+                };
+                assert!(!seen.contains(&ctl), "{title} is there twice");
+                seen.push(ctl);
+            }
+        }
+        assert_eq!(page_rows(PAGES.len()).count(), 0);
+    }
 
     /// A folder to try things in, emptied first.
     fn scratch(name: &str) -> std::path::PathBuf {

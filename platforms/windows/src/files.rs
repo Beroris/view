@@ -47,7 +47,7 @@ mod more;
 #[path = "files_pane.rs"]
 mod pane;
 
-use more::{Opt, Sheet, Stamp, Undo};
+use more::{Choice, Opt, Push, Sheet, Stamp, Undo};
 
 pub const CLASS: &str = "View.Files";
 /// The preview pane: the viewer's window inside the browser's.
@@ -169,7 +169,10 @@ pub enum Act {
     Everywhere,
     /// The preview pane.
     Pane,
+    /// The settings, in a tab of their own.
     Options,
+    /// One of a setting's answers, by its place in the list.
+    Choose(Choice, u8),
     Keys,
     FocusSearch,
 }
@@ -223,6 +226,8 @@ struct Tab {
     focus: Option<String>,
     scroll: f32,
     filter: String,
+    /// Not a folder at all: the settings.
+    settings: bool,
 }
 
 /// What a folder is called on its tab and in the window's title.
@@ -363,6 +368,10 @@ enum Hit {
     SheetIn,
     SheetClose,
     Opt(Opt),
+    /// In the settings tab: a page in its list, a row's list of answers, and a row's button.
+    Nav(usize),
+    Choice(Choice),
+    Push(Push),
     Header(FilesSort),
     Scroll,
     Row(usize),
@@ -550,7 +559,12 @@ pub struct Browser {
     rename_all: Vec<PathBuf>,
     /// The apps in the "Open with" list last shown.
     handlers: Vec<shell::Handler>,
-    /// The options or the keys, up over the window, and how far down it's scrolled.
+    /// The settings, while their tab is the one showing.
+    prefs: more::Prefs,
+    /// A menu the wheel put away, fading out, and how far down the list was when it did if
+    /// the menu is to go with the list.
+    fading: Option<(crate::popup::Fading, Option<f32>)>,
+    /// The keys, up over the window, and how far down the sheet is scrolled.
     sheet: Option<Sheet>,
     sheet_scroll: f32,
     sheet_max: f32,
@@ -788,6 +802,19 @@ impl Browser {
         unsafe { GetKeyState(key.0 as i32) < 0 }
     }
 
+    /// How long a menu takes to fade out when the wheel puts it away.
+    fn fade_ms(&self) -> f32 {
+        // A test can ask for longer, to see it happen.
+        #[cfg(debug_assertions)]
+        {
+            let asked = unsafe { GetPropW(self.hwnd, windows::core::w!("View.TestFade")) }.0 as usize;
+            if asked > 0 {
+                return asked as f32;
+            }
+        }
+        50.0
+    }
+
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -812,7 +839,7 @@ impl Browser {
         let top = strip + px(TOOLBAR);
         let grid = f.view == FilesView::Grid;
         // The preview pane, where there's room to keep a list beside it.
-        let pane = if f.preview && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
+        let pane = if f.preview && !self.prefs.up && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
         let right = w - pane;
         let status = rect(side, h - px(STATUS), right - side, px(STATUS));
         let header = rect(side, top, right - side, if grid { 0.0 } else { px(HEADER) });
@@ -842,6 +869,9 @@ impl Browser {
     // ---- Tabs ----
 
     fn tab_name(&self, tab: usize) -> String {
+        if self.tabs[tab].settings {
+            return "Settings".to_string();
+        }
         place_name(if tab == self.tab { &self.dir } else { &self.tabs[tab].dir })
     }
 
@@ -871,14 +901,24 @@ impl Browser {
             return;
         }
         // The one being left remembers where it was, down to what was typed to search it.
-        let leaving = Tab { dir: self.dir.clone(), back: std::mem::take(&mut self.back), forward: std::mem::take(&mut self.forward), focus: self.focus.map(|i| self.items[i].name.clone()), scroll: self.scroll, filter: self.filter.text() };
+        let leaving = if self.prefs.up {
+            Tab { settings: true, ..Tab::default() }
+        } else {
+            Tab { dir: self.dir.clone(), back: std::mem::take(&mut self.back), forward: std::mem::take(&mut self.forward), focus: self.focus.map(|i| self.items[i].name.clone()), scroll: self.scroll, filter: self.filter.text(), settings: false }
+        };
         self.tabs[self.tab] = leaving;
         self.tab = to;
         let t = std::mem::take(&mut self.tabs[to]);
         self.tabs[to].dir = t.dir.clone();
+        self.tabs[to].settings = t.settings;
         self.back = t.back;
         self.forward = t.forward;
         self.heading = 0.0;
+        self.prefs.up = t.settings;
+        if t.settings {
+            self.park();
+            return self.invalidate();
+        }
         self.enter(t.dir, t.focus, t.scroll);
         if !t.filter.is_empty() {
             self.filter = Field::with_text(&t.filter, 200);
@@ -902,11 +942,14 @@ impl Browser {
             return;
         }
         if tab == self.tab {
-            // On to the one that slides into its place, or back one from the end.
-            self.switch_tab(if tab + 1 < self.tabs.len() { tab + 1 } else { tab - 1 });
+            // On to the one that slides into its place, or back one from the end. The settings
+            // go back to the tab they were opened from, which is the one before.
+            self.switch_tab(if tab + 1 < self.tabs.len() && !(self.prefs.up && tab > 0) { tab + 1 } else { tab - 1 });
         }
         let gone = self.tabs.remove(tab);
-        self.closed.push(gone);
+        if !gone.settings {
+            self.closed.push(gone);
+        }
         if self.closed.len() > 20 {
             self.closed.remove(0);
         }
@@ -930,7 +973,7 @@ impl Browser {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        self.popup(&entries, pt.x, pt.y);
+        self.popup(&entries, pt.x, pt.y, false, false);
     }
 
     /// The middle button: a folder into a tab behind this one, or a tab closed.
@@ -976,7 +1019,7 @@ impl Browser {
     /// Whether this is one of the network's lists, which aren't folders: nothing can be made,
     /// pasted or renamed there.
     fn virtual_dir(&self) -> bool {
-        fileops::net(&self.dir).is_some()
+        self.prefs.up || fileops::net(&self.dir).is_some()
     }
 
     fn jump(&mut self) {
@@ -1058,6 +1101,10 @@ impl Browser {
 
     /// Read the folder, off this thread. `on_listed` takes it from there.
     fn list(&mut self) {
+        // The settings are showing: there's no folder to read.
+        if self.prefs.up {
+            return;
+        }
         let (slot, dir, generation, hwnd) = (self.listed.clone(), self.dir.clone(), self.generation, self.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("list".into()).spawn(move || {
             // Windows can take many seconds to look round the network: the computers it knows
@@ -1406,6 +1453,10 @@ impl Browser {
     // ---- Doing things ----
 
     pub fn act(&mut self, a: Act) {
+        // With the settings showing there's no folder for any of the rest to be done to.
+        if self.prefs.up && !matches!(a, Act::NewTab | Act::ReopenTab | Act::CloseTab(_) | Act::CloseOthers(_) | Act::NextTab(_) | Act::GoTab(_) | Act::NewWindow | Act::Options | Act::Choose(..) | Act::Keys) {
+            return;
+        }
         // A list of computers or shares has nothing in it to copy, rename or delete.
         let files_only = matches!(
             a,
@@ -1529,7 +1580,7 @@ impl Browser {
             }
             Act::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("--files").arg(&self.dir).spawn();
+                    let _ = std::process::Command::new(exe).arg("--files").arg(if self.prefs.up { fileops::home() } else { self.dir.clone() }).spawn();
                 }
             }
             Act::SelectAll => self.selected = self.rows.iter().copied().collect(),
@@ -1562,7 +1613,7 @@ impl Browser {
                 self.field_scroll = 0.0;
             }
             Act::ClearFilter => self.clear_filter(),
-            Act::NewTab => self.new_tab(if self.settings.files.new_tab_home { fileops::home() } else { self.dir.clone() }, true),
+            Act::NewTab => self.new_tab(if self.settings.files.new_tab_home || self.prefs.up { fileops::home() } else { self.dir.clone() }, true),
             Act::GoTab(tab) => self.switch_tab(tab.min(self.tabs.len() - 1)),
             Act::ReopenTab => match self.closed.pop() {
                 Some(tab) if self.tabs.len() < self.tabs_fit() => {
@@ -1663,7 +1714,8 @@ impl Browser {
                 self.say("Every folder opens this way now");
             }
             Act::Pane => self.settings.files.preview = !self.settings.files.preview,
-            Act::Options => self.show_sheet(Some(Sheet::Options)),
+            Act::Options => self.open_settings(),
+            Act::Choose(choice, picked) => self.choose(choice, picked as usize),
             Act::Keys => self.show_sheet(Some(Sheet::Keys)),
             Act::FocusSearch => {
                 self.search_lit = true;
@@ -1898,6 +1950,16 @@ impl Browser {
         fades.begin(dt, self.motion);
         let mut moving = draw::paint(self, &gpu, &mut fades, dt);
         moving |= fades.end();
+        // A menu the wheel put away goes with the list, and is gone in a twentieth of a second.
+        let (ms, at) = (self.fade_ms(), self.scroll_shown.round());
+        if let Some((fading, from)) = &mut self.fading {
+            let dy = from.map_or(0, |from| (from - at) as i32);
+            if fading.step(dy, ms) {
+                moving = true;
+            } else {
+                self.fading = None;
+            }
+        }
         self.fades = fades;
         let shown = gpu.end();
         self.gpu = Some(gpu);
@@ -1946,6 +2008,10 @@ impl Browser {
         if let Some(&(_, hit)) = self.hits.iter().rev().find(|(r, _)| inside(r, x, y)) {
             return Some(hit);
         }
+        // The settings have no list of files under the rest.
+        if self.prefs.up {
+            return None;
+        }
         let g = self.geo();
         match g.row_at(x, y, self.scroll_shown.round()) {
             Some(row) => Some(Hit::Row(row)),
@@ -1985,10 +2051,18 @@ impl Browser {
         if hit != Some(Hit::FilterBox) {
             self.search_lit = false;
         }
+        self.prefs.keys = false;
         match hit {
             Some(Hit::SheetOut | Hit::SheetClose) => self.show_sheet(None),
             Some(Hit::SheetIn | Hit::Pane) => {}
             Some(Hit::Opt(opt)) => self.flip(opt),
+            Some(Hit::Nav(page)) => {
+                if page != self.prefs.page {
+                    self.prefs = more::Prefs { up: true, page, ..more::Prefs::default() };
+                }
+            }
+            Some(Hit::Choice(choice)) => self.choice_menu(choice),
+            Some(Hit::Push(push)) => self.push(push),
             Some(Hit::PaneToggle) => self.act(Act::Pane),
             Some(Hit::Divider) => {
                 self.press = Some(Press::Divider);
@@ -2179,7 +2253,7 @@ impl Browser {
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                 }
-                return self.popup(&entries, pt.x, pt.y);
+                return self.popup(&entries, pt.x, pt.y, false, false);
             }
             _ => return,
         }
@@ -2201,6 +2275,10 @@ impl Browser {
         }
         if self.sheet.is_some() {
             self.sheet_scroll = (self.sheet_scroll - delta / 120.0 * 60.0 * self.scale()).clamp(0.0, self.sheet_max);
+            return self.invalidate();
+        }
+        if self.prefs.up {
+            self.prefs.scroll = (self.prefs.scroll - delta / 120.0 * 80.0 * self.scale()).clamp(0.0, self.prefs.max);
             return self.invalidate();
         }
         if self.pane_wheel(pt.x, pt.y, wp, lp) {
@@ -2226,8 +2304,13 @@ impl Browser {
 
     // ---- Menus ----
 
-    fn popup(&mut self, entries: &[Entry], x: i32, y: i32) {
+    /// Show a menu and do what's picked from it. With `hang_right` its right edge is at `x`,
+    /// not its left. Turning the wheel puts it away, fading, and scrolls the window; with
+    /// `follow` it goes with the list as it fades, being about something in the list.
+    fn popup(&mut self, entries: &[Entry], x: i32, y: i32, hang_right: bool, follow: bool) {
+        use crate::popup::Shown;
         let Some(d3d) = self.d3d.clone() else { return };
+        self.fading = None;
         // The menu in the browser's own greys.
         let c = self.colors;
         let palette = Palette { panel: c.field, text: c.text, dim: c.dim, hover: c.edge, edge: c.edge, ..self.palette };
@@ -2237,7 +2320,14 @@ impl Browser {
         // changed what's selected, the line picked isn't done to something else instead.
         let targets: HashSet<PathBuf> = self.selection().into_iter().collect();
         let undoing = self.undo_serial;
-        if let Some(Cmd::Files(act)) = crate::popup::show_for(self.hwnd, &d3d, &self.text, palette, self.scale(), entries, x, y, false) {
+        let shown = crate::popup::show_for(self.hwnd, &d3d, &self.text, palette, self.scale(), entries, x, y, hang_right);
+        if let Shown::Wheel(wp, lp, fading) = shown {
+            // Without animations it's simply gone.
+            if self.motion {
+                self.fading = Some((fading, follow.then_some(self.scroll_shown.round())));
+            }
+            self.on_wheel(wp, lp);
+        } else if let Shown::Picked(Cmd::Files(act)) = shown {
             if act.on_selection() && self.selection().into_iter().collect::<HashSet<PathBuf>>() != targets {
                 self.say("The files changed while the menu was open, so nothing was done");
             } else if matches!(act, Act::Undo) && self.undo_serial != undoing {
@@ -2388,7 +2478,7 @@ impl Browser {
             entries.push(item("More options…", "", Act::ShellMenu, true));
             entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
         }
-        self.popup(&entries, x, y);
+        self.popup(&entries, x, y, false, true);
     }
 
     /// The menu under the toolbar's last button.
@@ -2404,14 +2494,15 @@ impl Browser {
         entries.push(item("Open in Terminal", "", Act::Terminal, !self.virtual_dir()));
         entries.push(item("Open in File Explorer", "", Act::Explorer, true));
         entries.push(Entry::Separator);
-        entries.push(item("Options…", "Ctrl+,", Act::Options, true));
+        entries.push(item("Settings", "Ctrl+,", Act::Options, true));
         entries.push(item("Keyboard shortcuts", "F1", Act::Keys, true));
+        // Under the button, its right edge in line with the button's.
         let Some(&(r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::More) else { return };
-        let mut pt = POINT { x: r.left as i32, y: r.bottom as i32 + (4.0 * self.scale()) as i32 };
+        let mut pt = POINT { x: r.right as i32, y: r.bottom as i32 + (4.0 * self.scale()) as i32 };
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
-        self.popup(&entries, pt.x, pt.y);
+        self.popup(&entries, pt.x, pt.y, true, false);
     }
 
     // ---- The keyboard ----
@@ -2470,6 +2561,9 @@ impl Browser {
             self.eat_char = true;
             self.invalidate();
             return true;
+        }
+        if self.prefs.up {
+            return !alt && self.prefs_key(key, ctrl, shift);
         }
         if self.edit.is_some() {
             if alt {
@@ -2647,7 +2741,7 @@ impl Browser {
             (Some(high), 0xDC00..=0xDFFF) => String::from_utf16_lossy(&[high, unit]),
             _ => String::from_utf16_lossy(&[unit]),
         };
-        if text.chars().any(|c| c.is_control()) || self.sheet.is_some() {
+        if text.chars().any(|c| c.is_control()) || self.sheet.is_some() || self.prefs.up {
             return;
         }
         match &mut self.edit {
@@ -2684,6 +2778,10 @@ impl Browser {
         // Whether they were dragged from this window: Windows may only say they've landed
         // once the drag is over.
         let ours = self.dragging || self.dragged.take().is_some_and(|(from, at)| from == paths && at.elapsed() < Duration::from_secs(2));
+        // The settings aren't somewhere to put files.
+        if self.prefs.up {
+            return;
+        }
         let g = self.geo();
         let (x, y) = (pt.x as f32, pt.y as f32);
         // On the sidebar, folders are pinned there.
@@ -2700,7 +2798,7 @@ impl Browser {
         // copied here, unless here is where they came from.
         let into = match self.hit(x, y) {
             Some(Hit::Row(row)) => self.rows.get(row).map(|&i| &self.items[i]).filter(|it| it.dir && it.special.is_none() && !paths.contains(&it.path)).map(|it| it.path.clone()),
-            Some(Hit::Tab(tab)) if tab != self.tab => self.tabs.get(tab).map(|t| t.dir.clone()).filter(|dir| fileops::net(dir).is_none()),
+            Some(Hit::Tab(tab)) if tab != self.tab => self.tabs.get(tab).filter(|t| !t.settings).map(|t| t.dir.clone()).filter(|dir| fileops::net(dir).is_none()),
             _ => None,
         };
         match into {
@@ -3046,6 +3144,8 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         select_next: None,
         rename_all: Vec::new(),
         handlers: Vec::new(),
+        prefs: more::Prefs::default(),
+        fading: None,
         sheet: None,
         sheet_scroll: 0.0,
         sheet_max: 0.0,

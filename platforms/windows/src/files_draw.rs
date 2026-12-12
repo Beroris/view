@@ -7,7 +7,7 @@
 //! coming and going, a folder's contents arriving. `paint` says whether anything is still on
 //! its way, and is called again next frame if so.
 
-use super::more::{KEYS, OPTIONS, Sheet};
+use super::more::{Ctl, KEYS, PAGES, Sheet};
 use super::{Browser, Colors, Edit, Fades, Geo, Hit, Item};
 use crate::gfx::{Gpu, Texture, rect};
 use crate::text::{Align, Text};
@@ -129,6 +129,7 @@ const TOAST: u64 = 6 << 32;
 const HERE_TAB: u64 = 7 << 32;
 const HERE_PIN: u64 = 8 << 32;
 const OPTION: u64 = 9 << 32;
+const HERE_PAGE: u64 = 10 << 32;
 
 /// What the mouse being on something is filed under.
 fn hover_key(hit: Hit) -> u64 {
@@ -147,6 +148,9 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::SheetClose => 12,
         Hit::Pin(i) => 6000 + i as u64,
         Hit::Opt(o) => 7000 + o as u64,
+        Hit::Nav(i) => 8000 + i as u64,
+        Hit::Choice(c) => 8100 + c as u64,
+        Hit::Push(p) => 8200 + p as u64,
         Hit::Tab(i) => 4000 + i as u64,
         Hit::TabClose(i) => 5000 + i as u64,
         Hit::Crumb(i) => 1000 + i as u64,
@@ -182,6 +186,17 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let (at, more) = ease(b.scroll_shown, b.scroll, dt, 22.0);
         b.scroll_shown = at;
         moving |= more;
+    }
+    // The settings page is scrolled the same way.
+    if b.prefs.up {
+        b.prefs.scroll = b.prefs.scroll.clamp(0.0, b.prefs.max);
+        if motion {
+            let (at, more) = ease(b.prefs.shown, b.prefs.scroll, dt, 22.0);
+            b.prefs.shown = at;
+            moving |= more;
+        } else {
+            b.prefs.shown = b.prefs.scroll;
+        }
     }
     let scroll = b.scroll_shown.clamp(0.0, g.max_scroll()).round();
     let visible = g.visible(scroll);
@@ -246,8 +261,11 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             }
             let mut left = r.left + px(10.0);
             if tw > px(90.0) {
-                if let Some(icon) = folder {
-                    let size = px(16.0);
+                let size = px(16.0);
+                if b.tabs[i].settings {
+                    // The settings' tab has a cog where a folder's has a folder.
+                    cx.glyph('\u{E713}', rect(left + px(1.0), ty, size, th), 13.0, if here { c.text } else { c.dim }, 1.0);
+                } else if let Some(icon) = folder {
                     cx.picture(icon, rect(left, (ty + (th - size) / 2.0).round(), size, size), 0.0, 0.6 + 0.4 * on);
                 }
                 left += px(24.0);
@@ -273,6 +291,24 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         }
         cx.glyph('\u{E710}', r, 11.0, c.text, 0.85);
         hits.push((r, Hit::NewTab));
+    }
+
+    // ---- The settings, in place of everything a folder has under the tabs ----
+    if b.prefs.up {
+        let (max, reveal) = settings(&cx, b, &g, fades, hover, &mut hits);
+        if let Some(which) = b.sheet {
+            let max = sheet(&cx, b, &g, fades, hover, &mut hits, which);
+            b.sheet_max = max;
+            b.sheet_scroll = b.sheet_scroll.clamp(0.0, max);
+        }
+        b.prefs.max = max;
+        if let (true, Some(to)) = (std::mem::take(&mut b.prefs.reveal), reveal) {
+            b.prefs.scroll = to.clamp(0.0, max);
+            moving = true;
+        }
+        b.hits = hits;
+        b.field_hit = None;
+        return moving;
     }
 
     // ---- The toolbar ----
@@ -794,28 +830,12 @@ fn pane(cx: &Cx, b: &Browser, g: &Geo, hits: &mut Vec<(D2D_RECT_F, Hit)>) {
     }
 }
 
-/// A sheet up over the window, the rest dimmed behind it: the options, each with a switch, or
-/// every key in columns. Returns how far down it can be scrolled.
-fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>, which: Sheet) -> f32 {
-    let (gpu, c) = (cx.gpu, cx.c);
-    let px = |d: f32| cx.px(d);
-    gpu.fill(rect(0.0, 0.0, g.w, g.h), Rgb(0, 0, 0).d2d(if c.dark { 0.5 } else { 0.28 }));
-    hits.push((rect(0.0, 0.0, g.w, g.h), Hit::SheetOut));
-    let (title, wide) = match which {
-        Sheet::Options => ("Options", 540.0),
-        Sheet::Keys => ("Keyboard shortcuts", 920.0),
-    };
-    let cw = px(wide).min(g.w - px(32.0));
-    let head = px(54.0);
-    // The keys go in as many columns as fit, each group whole, the columns about as tall as
-    // one another.
-    let cols = match which {
-        Sheet::Keys if cw > px(800.0) => 3,
-        Sheet::Keys if cw > px(540.0) => 2,
-        _ => 1,
-    };
-    let (line, section) = (px(28.0), px(40.0));
-    let heights: Vec<f32> = KEYS.iter().map(|(_, keys)| section + keys.len() as f32 * line + px(6.0)).collect();
+/// Where each group of keys goes when they're set in `cols` columns, each group whole and the
+/// columns about as tall as one another: its column and how far down that is. With them, how
+/// tall the tallest column comes to.
+fn keys_placed(cx: &Cx, cols: usize) -> (Vec<(usize, f32)>, f32) {
+    let (line, section) = (cx.px(28.0), cx.px(40.0));
+    let heights: Vec<f32> = KEYS.iter().map(|(_, keys)| section + keys.len() as f32 * line + cx.px(6.0)).collect();
     let mut placed: Vec<(usize, f32)> = Vec::new();
     let (mut col, mut down, mut tallest) = (0usize, 0.0f32, 0.0f32);
     let even = heights.iter().sum::<f32>() / cols as f32;
@@ -828,11 +848,62 @@ fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, h
         down += h;
         tallest = tallest.max(down);
     }
-    let (option_h, gap) = (px(52.0), px(2.0));
-    let content = match which {
-        Sheet::Options => OPTIONS.iter().map(|(_, opts)| px(38.0) + opts.len() as f32 * (option_h + gap)).sum::<f32>() + px(10.0),
-        Sheet::Keys => tallest + px(10.0),
+    (placed, tallest)
+}
+
+/// Every key, in columns `colw` wide from `left`: what each does on the left, and the keys
+/// for it on the right, each in a cap of its own.
+fn keys_drawn(cx: &Cx, left: f32, top: f32, colw: f32, placed: &[(usize, f32)]) {
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    let (line, section) = (px(28.0), px(40.0));
+    for ((name, keys), &(col, down)) in KEYS.iter().zip(placed) {
+        let x = left + col as f32 * colw;
+        let mut y = top + down;
+        cx.label(name, rect(x + px(12.0), y + px(12.0), colw - px(24.0), px(24.0)), 11.5, 600, Align::Left, c.dim, 1.0);
+        y += section;
+        for (key, what) in *keys {
+            let mut right = x + colw - px(12.0);
+            for combo in key.split("  ").collect::<Vec<_>>().into_iter().rev() {
+                let w = cx.measure(combo, 11.5, 500).ceil() + px(14.0);
+                let cap = rect(right - w, y + px(4.0), w, line - px(8.0));
+                gpu.fill_round(cap, px(5.0), c.edge.d2d(0.07));
+                gpu.stroke_round(cap, px(5.0), 1.0, c.edge.d2d(0.10));
+                cx.label(combo, cap, 11.5, 500, Align::Center, c.text, 0.92);
+                right -= w + px(4.0);
+            }
+            cx.label(what, rect(x + px(12.0), y, (right - x - px(18.0)).max(1.0), line), 12.5, 400, Align::Left, c.text, 0.9);
+            y += line;
+        }
+    }
+}
+
+/// How far down something is, thinly, at the right-hand edge of what's scrolled.
+fn scroll_mark(cx: &Cx, body: D2D_RECT_F, right: f32, content: f32, scroll: f32, max: f32) {
+    if max <= 0.0 {
+        return;
+    }
+    let (view, track) = (body.bottom - body.top, body.bottom - body.top - cx.px(8.0));
+    let thumb = (track * view / content).max(cx.px(30.0));
+    cx.gpu.fill_round(rect(right - cx.px(7.0), body.top + cx.px(4.0) + (track - thumb) * (scroll / max), cx.px(3.0), thumb), cx.px(1.5), cx.c.edge.d2d(0.25));
+}
+
+/// The sheet of keys, up over the window with the rest dimmed behind it. Returns how far down
+/// it can be scrolled.
+fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>, which: Sheet) -> f32 {
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    gpu.fill(rect(0.0, 0.0, g.w, g.h), Rgb(0, 0, 0).d2d(if c.dark { 0.5 } else { 0.28 }));
+    hits.push((rect(0.0, 0.0, g.w, g.h), Hit::SheetOut));
+    let (title, wide) = match which {
+        Sheet::Keys => ("Keyboard shortcuts", 920.0),
     };
+    let cw = px(wide).min(g.w - px(32.0));
+    let head = px(54.0);
+    // In as many columns as fit.
+    let cols = if cw > px(800.0) { 3 } else if cw > px(540.0) { 2 } else { 1 };
+    let (placed, tallest) = keys_placed(cx, cols);
+    let content = tallest + px(10.0);
     let ch = (head + 1.0 + content + px(6.0)).ceil().min(g.h - px(40.0));
     let card = rect(((g.w - cw) / 2.0).round(), ((g.h - ch) / 2.0).round(), cw, ch);
     gpu.fill_round(card, px(10.0), c.field.d2d(1.0));
@@ -851,69 +922,186 @@ fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, h
     let max = (content - (body.bottom - body.top)).max(0.0);
     let scroll = b.sheet_scroll.clamp(0.0, max).round();
     gpu.clip(body);
-    match which {
-        Sheet::Options => {
-            let mut y = body.top - scroll;
-            for (name, opts) in OPTIONS {
-                cx.label(name, rect(card.left + px(24.0), y + px(12.0), cw - px(48.0), px(24.0)), 11.5, 600, Align::Left, c.dim, 1.0);
-                y += px(38.0);
-                for &(opt, name, hint) in *opts {
-                    let r = rect(card.left + px(12.0), y, cw - px(24.0), option_h);
+    keys_drawn(cx, card.left + px(12.0), body.top - scroll, ((cw - px(24.0)) / cols as f32).floor(), &placed);
+    gpu.unclip();
+    scroll_mark(cx, body, card.right, content, scroll, max);
+    max
+}
+
+/// The settings, filling the window under the tabs: the pages listed down the left, where the
+/// sidebar is with a folder showing, and the page chosen beside them, its rows in groups, each
+/// row with its switch, list or button at the far end. Returns how far down the page can be
+/// scrolled, and how far down it would have to be to show the row the keyboard is on.
+fn settings(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>) -> (f32, Option<f32>) {
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    let top = g.strip;
+    let side = if g.w > px(600.0) { px(super::SIDEBAR) } else { px(150.0) };
+    let page = b.prefs.page.min(PAGES.len() - 1);
+    let ring = |r: D2D_RECT_F, radius: f32| gpu.stroke_round(rect(r.left + 1.0, r.top + 1.0, r.right - r.left - 2.0, r.bottom - r.top - 2.0), radius, px(1.5), c.accent.d2d(1.0));
+
+    // ---- The pages ----
+    let (left, w) = (px(8.0), side - px(16.0));
+    cx.label("Settings", rect(left + px(12.0), top + px(14.0), w - px(20.0), px(28.0)), 17.0, 600, Align::Left, c.text, 1.0);
+    let mut y = top + px(54.0);
+    for (i, (name, glyph, _)) in PAGES.iter().enumerate() {
+        let r = rect(left, y, w, px(32.0));
+        let here = i == page;
+        let (on, over) = (fades.get(HERE_PAGE | i as u64, here, 180.0), lit(fades, hover, Hit::Nav(i)));
+        let a = c.hover * (over + (1.5 - over) * on);
+        if a > 0.0 {
+            gpu.fill_round(r, px(6.0), c.edge.d2d(a));
+        }
+        if on > 0.0 {
+            gpu.fill_round(rect(left, y + px(9.0), px(3.0), px(14.0)), px(1.5), c.accent.d2d(on));
+        }
+        if here && b.prefs.keys && b.prefs.focus.is_none() {
+            ring(r, px(6.0));
+        }
+        cx.glyph(*glyph, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
+        cx.label(name, rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
+        hits.push((r, Hit::Nav(i)));
+        y += px(34.0);
+    }
+    if y + px(20.0) < g.h - px(38.0) {
+        cx.label(concat!("View ", env!("CARGO_PKG_VERSION")), rect(left + px(12.0), g.h - px(38.0), w - px(20.0), px(24.0)), 11.5, 400, Align::Left, c.dim, 0.9);
+    }
+
+    // ---- The page ----
+    // On the same panel the files are on, a shade off the chrome.
+    let radius = px(8.0);
+    let panel = D2D_RECT_F { left: side, top, right: g.w + radius + 2.0, bottom: g.h + radius + 2.0 };
+    gpu.fill_round(panel, radius, c.content.d2d(1.0));
+    gpu.stroke_round(panel, radius, 1.0, c.edge.d2d(c.line));
+    let body = D2D_RECT_F { left: side + 1.0, top: top + 1.0, right: g.w, bottom: g.h };
+    let room = g.w - side;
+    let pad = if room > px(560.0) { px(36.0) } else { px(18.0) };
+    let (name, _, groups) = PAGES[page];
+    // The keys are wider than a column of rows is comfortable to read.
+    let cw = (room - pad * 2.0).min(px(if groups.is_empty() { 960.0 } else { 720.0 })).max(px(120.0));
+    let x = side + pad;
+    let scroll = b.prefs.shown.round();
+    let mut reveal = None;
+    gpu.clip(body);
+    let mut y = body.top + px(26.0) - scroll;
+    cx.label(name, rect(x, y, cw, px(32.0)), 22.0, 600, Align::Left, c.text, 1.0);
+    y += px(48.0);
+    let row_h = px(60.0);
+    let mut n = 0usize;
+    for (group, rows) in groups {
+        cx.label(group, rect(x + px(2.0), y, cw, px(22.0)), 12.0, 600, Align::Left, c.dim, 1.0);
+        y += px(28.0);
+        let card = rect(x, y, cw, rows.len() as f32 * row_h);
+        gpu.fill_round(card, px(8.0), c.field.d2d(1.0));
+        gpu.stroke_round(card, px(8.0), 1.0, c.edge.d2d(c.line));
+        for (k, &(ctl, title, hint)) in rows.iter().enumerate() {
+            let r = rect(x, y, cw, row_h);
+            // Only as much of a row as shows takes the mouse.
+            let seen = |r: D2D_RECT_F| D2D_RECT_F { top: r.top.max(body.top), bottom: r.bottom.min(body.bottom), ..r };
+            if k > 0 {
+                cx.hairline_h(x + px(16.0), y, cw - px(32.0));
+            }
+            let end = r.right - px(16.0);
+            let text_right;
+            match ctl {
+                Ctl::Switch(opt) => {
+                    // The whole row is its switch.
                     let over = lit(fades, hover, Hit::Opt(opt));
                     if over > 0.0 {
-                        gpu.fill_round(r, px(7.0), c.edge.d2d(c.hover * over));
+                        gpu.fill_round(rect(r.left + px(3.0), r.top + px(3.0), cw - px(6.0), row_h - px(6.0)), px(6.0), c.edge.d2d(c.hover * over));
                     }
-                    let text_w = cw - px(110.0);
-                    cx.label(name, rect(r.left + px(12.0), y + px(7.0), text_w, px(20.0)), 13.0, 500, Align::Left, c.text, 1.0);
-                    cx.label(hint, rect(r.left + px(12.0), y + px(27.0), text_w, px(18.0)), 11.5, 400, Align::Left, c.dim, 1.0);
-                    // Its switch: the knob slides across, and the track fills with the accent.
+                    // The knob slides across, and the track fills with the accent.
                     let on = fades.get(OPTION | opt as u64, b.opt(opt), 150.0);
-                    let track = rect(r.right - px(50.0), y + px(16.0), px(36.0), px(20.0));
+                    let track = rect(end - px(38.0), y + ((row_h - px(20.0)) / 2.0).round(), px(38.0), px(20.0));
                     gpu.fill_round(track, px(10.0), c.edge.d2d(0.18 * (1.0 - on)));
                     if on > 0.0 {
                         gpu.fill_round(track, px(10.0), c.accent.d2d(on));
                     }
                     let knob = if on > 0.5 { c.accent.ink() } else { c.text };
-                    gpu.fill_circle(track.left + px(10.0) + px(16.0) * on, track.top + px(10.0), px(7.0), knob.d2d(0.95));
-                    // Only as much of it as shows takes the mouse.
-                    let seen = D2D_RECT_F { top: r.top.max(body.top), bottom: r.bottom.min(body.bottom), ..r };
-                    if seen.bottom > seen.top {
-                        hits.push((seen, Hit::Opt(opt)));
+                    gpu.fill_circle(track.left + px(10.0) + px(18.0) * on, track.top + px(10.0), px(7.0), knob.d2d(0.95));
+                    text_right = track.left;
+                    if seen(r).bottom > seen(r).top {
+                        hits.push((seen(r), Hit::Opt(opt)));
                     }
-                    y += option_h + gap;
+                }
+                Ctl::Choice(choice) => {
+                    // A box with the answer chosen in it, as wide as the longest of them needs.
+                    let (names, now) = b.choice(choice);
+                    let widest = names.iter().map(|name| cx.measure(name, 13.0, 400)).fold(0.0f32, f32::max).ceil();
+                    let bw = (widest + px(46.0)).max(px(132.0)).min(cw * 0.5);
+                    let button = rect(end - bw, y + ((row_h - px(32.0)) / 2.0).round(), bw, px(32.0));
+                    let over = lit(fades, hover, Hit::Choice(choice));
+                    gpu.fill_round(button, px(6.0), c.edge.d2d(0.05 + c.hover * over));
+                    gpu.stroke_round(button, px(6.0), 1.0, c.edge.d2d(c.line * 1.4));
+                    cx.label(names[now.min(names.len() - 1)], rect(button.left + px(12.0), button.top, bw - px(40.0), px(32.0)), 13.0, 400, Align::Left, c.text, 1.0);
+                    cx.glyph('\u{E70D}', rect(button.right - px(26.0), button.top, px(14.0), px(32.0)), 9.0, c.dim, 1.0);
+                    text_right = button.left;
+                    if seen(button).bottom > seen(button).top {
+                        hits.push((seen(button), Hit::Choice(choice)));
+                    }
+                }
+                Ctl::Push(push, says) => {
+                    let bw = cx.measure(says, 13.0, 500).ceil() + px(32.0);
+                    let button = rect(end - bw, y + ((row_h - px(32.0)) / 2.0).round(), bw, px(32.0));
+                    let can = b.can_push(push);
+                    let over = if can { lit(fades, hover, Hit::Push(push)) } else { 0.0 };
+                    gpu.fill_round(button, px(6.0), c.edge.d2d(0.05 + c.hover * over));
+                    gpu.stroke_round(button, px(6.0), 1.0, c.edge.d2d(c.line * 1.4));
+                    cx.label(says, button, 13.0, 500, Align::Center, c.text, if can { 1.0 } else { 0.4 });
+                    text_right = button.left;
+                    if can && seen(button).bottom > seen(button).top {
+                        hits.push((seen(button), Hit::Push(push)));
+                    }
                 }
             }
-        }
-        Sheet::Keys => {
-            let colw = ((cw - px(24.0)) / cols as f32).floor();
-            for ((name, keys), &(col, down)) in KEYS.iter().zip(&placed) {
-                let x = card.left + px(12.0) + col as f32 * colw;
-                let mut y = body.top - scroll + down;
-                cx.label(name, rect(x + px(12.0), y + px(12.0), colw - px(24.0), px(24.0)), 11.5, 600, Align::Left, c.dim, 1.0);
-                y += section;
-                for (key, what) in *keys {
-                    // The keys on the right, each in a cap of its own; what they do on the left.
-                    let mut right = x + colw - px(12.0);
-                    for combo in key.split("  ").collect::<Vec<_>>().into_iter().rev() {
-                        let w = cx.measure(combo, 11.5, 500).ceil() + px(14.0);
-                        let cap = rect(right - w, y + px(4.0), w, line - px(8.0));
-                        gpu.fill_round(cap, px(5.0), c.edge.d2d(0.07));
-                        gpu.stroke_round(cap, px(5.0), 1.0, c.edge.d2d(0.10));
-                        cx.label(combo, cap, 11.5, 500, Align::Center, c.text, 0.92);
-                        right -= w + px(4.0);
-                    }
-                    cx.label(what, rect(x + px(12.0), y, (right - x - px(18.0)).max(1.0), line), 12.5, 400, Align::Left, c.text, 0.9);
-                    y += line;
+            // What it's called, and under that what it means.
+            let hint = b.row_hint(ctl, hint);
+            let (tx, tw) = (r.left + px(16.0), (text_right - r.left - px(32.0)).max(1.0));
+            if hint.is_empty() {
+                cx.label(title, rect(tx, y, tw, row_h), 13.5, 500, Align::Left, c.text, 1.0);
+            } else {
+                cx.label(title, rect(tx, y + px(10.0), tw, px(21.0)), 13.5, 500, Align::Left, c.text, 1.0);
+                cx.label(&hint, rect(tx, y + px(31.0), tw, px(18.0)), 12.0, 400, Align::Left, c.dim, 1.0);
+            }
+            if b.prefs.focus == Some(n) {
+                if b.prefs.keys {
+                    ring(r, px(8.0));
+                }
+                // Where the page would have to be for all of this row to show.
+                let (at, view) = (y + scroll - body.top, body.bottom - body.top);
+                if r.top < body.top + px(8.0) {
+                    reveal = Some(at - px(16.0));
+                } else if r.bottom > body.bottom - px(8.0) {
+                    reveal = Some(at + row_h - view + px(16.0));
                 }
             }
+            y += row_h;
+            n += 1;
         }
+        y += px(22.0);
+    }
+    if groups.is_empty() {
+        let cols = if cw > px(880.0) { 3 } else if cw > px(520.0) { 2 } else { 1 };
+        let (placed, tallest) = keys_placed(cx, cols);
+        let card = rect(x, y, cw, tallest + px(14.0));
+        gpu.fill_round(card, px(8.0), c.field.d2d(1.0));
+        gpu.stroke_round(card, px(8.0), 1.0, c.edge.d2d(c.line));
+        keys_drawn(cx, x + px(6.0), y, ((cw - px(12.0)) / cols as f32).floor(), &placed);
+        y += tallest + px(36.0);
     }
     gpu.unclip();
-    if max > 0.0 {
-        // How far down it is, thinly, at its edge.
-        let (view, track) = (body.bottom - body.top, body.bottom - body.top - px(8.0));
-        let thumb = (track * view / content).max(px(30.0));
-        gpu.fill_round(rect(card.right - px(7.0), body.top + px(4.0) + (track - thumb) * (scroll / max), px(3.0), thumb), px(1.5), c.edge.d2d(0.25));
+    let content = y + scroll - body.top + px(4.0);
+    let max = (content - (body.bottom - body.top)).max(0.0).round();
+    scroll_mark(cx, body, g.w, content, scroll, max);
+
+    // What the window has to say, in a pill at the foot of the page, there being no status bar.
+    let said = fades.get(TOAST, b.toast.is_some(), 200.0);
+    if let Some(toast) = &b.toast {
+        let tw = (cx.measure(toast, 12.5, 500).ceil() + px(32.0)).min(room - px(24.0));
+        let pill = rect((side + (room - tw) / 2.0).round(), g.h - px(52.0), tw, px(34.0));
+        gpu.fill_round(pill, px(17.0), c.field.d2d(said));
+        gpu.stroke_round(pill, px(17.0), 1.0, c.edge.d2d(c.line * 1.6 * said));
+        cx.label(toast, rect(pill.left + px(16.0), pill.top, tw - px(32.0), px(34.0)), 12.5, 500, Align::Center, c.text, said);
     }
-    max
+    (max, reveal)
 }
