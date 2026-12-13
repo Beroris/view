@@ -1287,9 +1287,37 @@ fn mesh_icon(cx: &Ctx, gpu: &Gpu, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32) {
     }
 }
 
+/// Stands for which way is up in a model, drawn by hand too: see [`axes_icon`].
+const AXES: char = '\u{F8FE}';
+
+/// Three axes from one corner, as in a 3D program's corner gizmo: two along the floor, and an
+/// arrow standing up from where they meet.
+fn axes_icon(cx: &Ctx, gpu: &Gpu, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32) {
+    let (w, h) = (cx.px(dip * 1.0), cx.px(dip * 1.0));
+    let (mx, my) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let origin = (mx, my + h * 0.22);
+    let top = (mx, my - h / 2.0);
+    let left = (mx - w / 2.0, my + h / 2.0);
+    let right = (mx + w / 2.0, my + h * 0.36);
+    let ink = c.d2d(a);
+    let stroke = cx.px(1.0);
+    gpu.line(origin, left, stroke, ink);
+    gpu.line(origin, right, stroke, ink);
+    // The one that's up is the one that matters: stronger, with a head.
+    let up = cx.px(1.6);
+    gpu.line(origin, (top.0, top.1 + cx.px(0.6)), up, ink);
+    let head = cx.px(dip * 0.26);
+    gpu.line(top, (top.0 - head, top.1 + head), up, ink);
+    gpu.line(top, (top.0 + head, top.1 + head), up, ink);
+    gpu.fill_circle(origin.0, origin.1, cx.px(1.6), ink);
+}
+
 fn icon(cx: &Ctx, gpu: &Gpu, glyph: char, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32, mirrored: bool) {
     if glyph == MESH {
         return mesh_icon(cx, gpu, r, dip, c, a);
+    }
+    if glyph == AXES {
+        return axes_icon(cx, gpu, r, dip, c, a);
     }
     let Some(f) = cx.text.icons(cx.px(dip)) else { return };
     let mut buf = [0u8; 4];
@@ -1540,10 +1568,12 @@ pub fn tooltip(app: &mut App, gpu: &mut Gpu) {
     label(&cx, gpu, text, b, 12.0, 500, Align::Center, p.text, fade);
 }
 
-/// A 3D model's tools: the named views, the shading and the projection, the turntable and
-/// measuring.
-const MODEL_TOOLS: [Item; 7] = [
+/// A 3D model's tools: the named views and which way is up, the shading and the projection,
+/// the turntable and measuring. Which way is up is here, and not only in the menu, because the
+/// Space preview and the file browser's pane have no menu.
+const MODEL_TOOLS: [Item; 8] = [
     Item::Button(Cmd::ModelView(None), '\u{F158}', false),
+    Item::Button(Cmd::ModelUp(None), AXES, false),
     Item::Gap,
     Item::Button(Cmd::ModelShading(None), MESH, false),
     Item::Button(Cmd::ModelOrtho, '\u{E809}', false),

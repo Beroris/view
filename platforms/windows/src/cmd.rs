@@ -172,6 +172,7 @@ impl Cmd {
             Cmd::ZoomIn => "Zoom in  ·  +",
             Cmd::ZoomOut => "Zoom out  ·  −",
             Cmd::ModelView(None) => "Next view: front, right, top, left, home  ·  V",
+            Cmd::ModelUp(None) => "Up axis: Z, Y, X  ·  U",
             Cmd::ModelShading(None) => "Shading: solid, edges, wireframe  ·  W",
             Cmd::ModelOrtho => "Orthographic or perspective  ·  P",
             Cmd::ModelSpin => "Turntable  ·  Space",
