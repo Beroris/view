@@ -30,23 +30,101 @@ fn known(id: &GUID) -> Option<PathBuf> {
     }
 }
 
-/// The user's own folders, wherever they've been moved to (OneDrive, another drive).
+/// The user's own folders, wherever they've been moved to (OneDrive, another drive), under
+/// Home: the page that gathers them, the drives and what was opened lately.
 pub fn places() -> Vec<Place> {
-    [
-        ("Home", &FOLDERID_Profile, '\u{E80F}'),
+    let folders = [
+        ("User", &FOLDERID_Profile, '\u{E77B}'),
         ("Desktop", &FOLDERID_Desktop, '\u{E7F4}'),
         ("Downloads", &FOLDERID_Downloads, '\u{E896}'),
         ("Documents", &FOLDERID_Documents, '\u{E8A5}'),
         ("Pictures", &FOLDERID_Pictures, '\u{E8B9}'),
         ("Music", &FOLDERID_Music, '\u{E8D6}'),
         ("Videos", &FOLDERID_Videos, '\u{E714}'),
-    ]
-    .into_iter()
-    .filter_map(|(name, id, glyph)| Some(Place { name, path: known(id)?, glyph }))
-    .collect()
+    ];
+    let mut out = vec![Place { name: "Home", path: PathBuf::from(HOME), glyph: '\u{E80F}' }];
+    out.extend(folders.into_iter().filter_map(|(name, id, glyph)| Some(Place { name, path: known(id)?, glyph })));
+    out
 }
 
-/// Where the browser starts when it isn't told: the user's own folder.
+/// The path that stands for Home. It isn't a folder: the browser makes the page up.
+pub const HOME: &str = "::home";
+
+pub fn is_home(dir: &Path) -> bool {
+    dir.as_os_str() == HOME
+}
+
+/// A file opened lately.
+pub struct Recent {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// The files opened most lately, newest first: `ours`, the ones opened from the browser with
+/// when, and the ones Windows keeps shortcuts to, where it's been left to. Nothing from before
+/// `since`. One that's gone is left out; one on another computer is taken on trust, with the
+/// size its shortcut remembers if it has one, since asking after it could wait a long time on
+/// a computer that's off. COM must be up on the calling thread.
+pub fn recent(most: usize, ours: Vec<(PathBuf, std::time::SystemTime)>, since: std::time::SystemTime) -> Vec<Recent> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+    use windows::core::Interface;
+    // Each with when it was opened, and whether it's a shortcut still to be followed.
+    let mut all: Vec<(std::time::SystemTime, PathBuf, bool)> = ours.into_iter().map(|(path, at)| (at, path, false)).collect();
+    if let Some(read) = known(&FOLDERID_Recent).and_then(|dir| std::fs::read_dir(dir).ok()) {
+        all.extend(read.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path(), true))));
+    }
+    all.retain(|(at, ..)| *at >= since);
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<Recent> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Many shortcuts are to folders, or to files since deleted: more are looked at than are
+    // wanted.
+    for (_, path, link) in all.into_iter().take(most * 10) {
+        if out.len() >= most {
+            break;
+        }
+        let mut found = WIN32_FIND_DATAW::default();
+        let target = if link {
+            let mut buf = [0u16; 1024];
+            let read = unsafe {
+                CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER).and_then(|made| {
+                    made.cast::<IPersistFile>()?.Load(Wide::path(&path).pcwstr(), STGM_READ)?;
+                    made.GetPath(&mut buf, &mut found, 0)
+                })
+            };
+            if read.is_err() {
+                continue;
+            }
+            PathBuf::from(from_wide(&buf))
+        } else {
+            path
+        };
+        if target.as_os_str().is_empty() || !seen.insert(target.to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        if remote(&target) {
+            if found.dwFileAttributes & 0x10 == 0 {
+                out.push(Recent { path: target, size: ((found.nFileSizeHigh as u64) << 32) | found.nFileSizeLow as u64, modified: None });
+            }
+        } else if let Ok(meta) = std::fs::metadata(&target) {
+            if meta.is_file() {
+                out.push(Recent { path: target, size: meta.len(), modified: meta.modified().ok() });
+            }
+        }
+    }
+    out
+}
+
+/// How many things are in a folder, hidden ones or not, up to `most`. Nothing for one that
+/// can't be read.
+pub fn count_in(dir: &Path, hidden: bool, most: usize) -> Option<usize> {
+    use std::os::windows::fs::MetadataExt;
+    let read = std::fs::read_dir(dir).ok()?;
+    Some(read.flatten().filter(|e| hidden || e.metadata().is_ok_and(|m| m.file_attributes() & 0x2 == 0)).take(most).count())
+}
+
+/// The user's own folder: "User" in the sidebar.
 pub fn home() -> PathBuf {
     known(&FOLDERID_Profile).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("C:\\"))
 }
@@ -132,6 +210,9 @@ pub fn net(dir: &Path) -> Option<Net> {
 /// The folder above this one. Unlike `Path::parent`, a share leads up to its computer, and a
 /// computer to the network.
 pub fn parent(dir: &Path) -> Option<PathBuf> {
+    if is_home(dir) {
+        return None;
+    }
     match net(dir) {
         Some(Net::Root) => None,
         Some(Net::Server(_)) => Some(PathBuf::from(NETWORK)),
@@ -286,6 +367,7 @@ fn icon_pixels(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<B
 pub const KIND_FOLDER: &str = "<folder>";
 pub const KIND_SERVER: &str = "<server>";
 pub const KIND_SHARE: &str = "<share>";
+pub const KIND_DRIVE: &str = "<drive>";
 
 /// A made-up name for Windows to judge a kind by. Nothing on disk is looked at: the extension
 /// alone decides. `kind` is an extension without its dot (empty for files that have none), or
@@ -303,6 +385,7 @@ pub fn kind_name(kind: &str) -> String {
     match kind {
         KIND_SERVER => return "Computer".into(),
         KIND_SHARE => return "Shared folder".into(),
+        KIND_DRIVE => return "Drive".into(),
         _ => {}
     }
     let (name, attrs) = kind_sample(kind);
@@ -317,6 +400,7 @@ pub fn kind_icon(kind: &str) -> Option<Bitmap> {
     let stock = match kind {
         KIND_SERVER => Some(SIID_SERVER),
         KIND_SHARE => Some(SIID_SERVERSHARE),
+        KIND_DRIVE => Some(SIID_DRIVEFIXED),
         _ => None,
     };
     if let Some(id) = stock {

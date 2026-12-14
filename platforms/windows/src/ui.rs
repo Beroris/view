@@ -799,8 +799,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     let cx = Ctx { text: &app.text, s };
 
     // Open for real. A file in a window of its own is already open: its toolbar has the rest.
+    // The browser's pane has no button for it either: the file is right there in the list.
     let mut left_edge = close.left;
-    if !app.is_standalone() {
+    if !app.is_standalone() && !app.peek.as_ref().is_some_and(|k| k.pane) {
         let text = if has_card || has_doc || has_model || has_font { "Open" } else { "Open in View" };
         let w = (measure(&cx, text, 12.5, 600) + cx.px(28.0)).round();
         let open = rect(close.left - cx.px(8.0) - w, m, w, d);
@@ -864,7 +865,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     // In the preview, a card, a song or a font shows its own name. A window of its own always
     // has the name along the top: it's what shows the information card, and what the window is
     // held by. Drawn last, to keep clear of the buttons.
-    if app.is_standalone() || (!has_card && !audio && !has_font) {
+    // The browser's pane has the name under it already.
+    let pane = app.peek.as_ref().is_some_and(|k| k.pane);
+    if !pane && (app.is_standalone() || (!has_card && !audio && !has_font)) {
         // In line with the window buttons, in a window of its own.
         let mid = (s * if app.is_standalone() { TITLE / 2.0 } else { 25.0 }).round();
         title(app, gpu, cw, mid, alpha, Some(left_edge - cx.px(8.0)));

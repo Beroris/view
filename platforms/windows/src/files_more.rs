@@ -4,7 +4,7 @@
 
 use super::*;
 use std::sync::atomic::AtomicU64;
-use view_core::settings::FolderView;
+use view_core::settings::{DateGroups, FolderView, FoldersFirst};
 
 /// What a file or folder was when it was copied, moved or renamed, to know it again before
 /// Ctrl+Z does anything to it: Windows' own number for it, which nothing else on its drive
@@ -103,6 +103,8 @@ pub enum Opt {
     ShowType,
     ShowSize,
     Preview,
+    /// Folders opened anywhere in Windows come to View.
+    Folders,
 }
 
 /// One of the settings with several answers, picked from a list.
@@ -111,6 +113,8 @@ pub enum Choice {
     View,
     Sort,
     Order,
+    FoldersFirst,
+    Groups,
     Thumb,
 }
 
@@ -141,6 +145,7 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
         '\u{E713}',
         &[
             ("Opening", &[(Ctl::Switch(Opt::SingleClick), "Open with one click", "Ctrl or Shift and a click still select."), (Ctl::Switch(Opt::NewTabHome), "New tabs open Home", "Rather than the folder that's showing.")]),
+            ("Windows", &[(Ctl::Switch(Opt::Folders), "Open folders in View", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer.")]),
             ("Tabs", &[(Ctl::Switch(Opt::HideSingleTab), "Hide the tab strip with one tab", "It comes back with a second tab.")]),
             ("Deleting", &[(Ctl::Switch(Opt::ConfirmDelete), "Ask before deleting", "They go to the Recycle Bin either way, and Ctrl+Z undoes it.")]),
         ],
@@ -155,6 +160,8 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
                     (Ctl::Choice(Choice::View), "View", "Details is a list with columns. Grid shows thumbnails."),
                     (Ctl::Choice(Choice::Sort), "Sort by", "What the files are put in order by."),
                     (Ctl::Choice(Choice::Order), "Order", "Ascending is A to Z, and the oldest and smallest first."),
+                    (Ctl::Choice(Choice::FoldersFirst), "Folders first", "Otherwise folders take their place among the files."),
+                    (Ctl::Choice(Choice::Groups), "Group by date", "Puts a folder sorted by date under headings, as File Explorer does."),
                     (Ctl::Choice(Choice::Thumb), "Thumbnail size", "In the grid. Ctrl and the wheel changes it too."),
                 ],
             ),
@@ -226,7 +233,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
         "Getting around",
         &[
             ("Enter", "Open"),
-            ("Space", "Show in View"),
+            ("Space", "Preview, as in File Explorer"),
             ("Backspace", "Back"),
             ("Alt+←  Alt+→", "Back, forward"),
             ("Alt+↑", "Up a folder"),
@@ -414,6 +421,10 @@ impl Browser {
         }
         let v = own.unwrap_or(self.look);
         (f.view, f.sort, f.descending) = (v.view, v.sort, v.descending);
+        // Home is laid out its own way: cards over a list.
+        if fileops::is_home(&self.dir) {
+            f.view = FilesView::Details;
+        }
         // Whether what's in it gets a say: only where nobody has chosen.
         self.look_open = f.per_folder && f.auto_grid && own.is_none();
     }
@@ -788,12 +799,38 @@ impl Browser {
         if added > 0 {
             self.say(if added == 1 { "Pinned to the sidebar" } else { "Pinned them to the sidebar" });
             self.save();
+            self.pins_changed();
         }
     }
 
     pub(super) fn unpin(&mut self, dir: &Path) {
         let key = dir.to_string_lossy().to_lowercase();
         self.settings.files.pins.retain(|p| p.to_lowercase() != key);
+        self.save();
+        self.pins_changed();
+    }
+
+    /// Home lists the pinned folders, so it's read again when they change.
+    fn pins_changed(&mut self) {
+        self.relist_home();
+    }
+
+    /// Files were opened from here: Home lists them, newest first, the next time it's read.
+    pub(super) fn note_opened(&mut self, files: &[PathBuf]) {
+        if files.is_empty() {
+            return;
+        }
+        // The first of several is the one listed first.
+        for path in files.iter().rev() {
+            self.settings.files.opened(&path.to_string_lossy(), now());
+        }
+        self.save();
+    }
+
+    /// Forget what was opened. Windows' own list isn't touched: Home just stops going back
+    /// that far in it.
+    pub(super) fn clear_recent(&mut self) {
+        self.settings.files.clear_recent(now());
         self.save();
     }
 
@@ -893,6 +930,7 @@ impl Browser {
         self.generation += 1;
         self.items.clear();
         self.rows.clear();
+        self.groups.clear();
         self.selected.clear();
         self.focus = None;
         self.anchor = None;
@@ -934,6 +972,7 @@ impl Browser {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, windows::core::w!("Settings - View"));
         }
+        self.shell_sync();
     }
 
     /// What a list of answers offers, and which of them is chosen.
@@ -950,6 +989,22 @@ impl Browser {
                 },
             ),
             Choice::Order => (&["Ascending", "Descending"], self.look.descending as usize),
+            Choice::FoldersFirst => (
+                &["Always", "When sorted by name", "Never"],
+                match self.settings.files.folders_first {
+                    FoldersFirst::Always => 0,
+                    FoldersFirst::ByName => 1,
+                    FoldersFirst::Never => 2,
+                },
+            ),
+            Choice::Groups => (
+                &["Off", "Today, yesterday, last week…", "Each day"],
+                match self.settings.files.group_dates {
+                    DateGroups::Off => 0,
+                    DateGroups::Periods => 1,
+                    DateGroups::Days => 2,
+                },
+            ),
             // The wheel can leave it between two of these: the nearer one is named.
             Choice::Thumb => (&["Small", "Medium", "Large", "Extra large"], THUMBS.iter().enumerate().min_by_key(|(_, t)| t.abs_diff(self.settings.files.thumb)).map_or(1, |(i, _)| i)),
         }
@@ -967,6 +1022,8 @@ impl Browser {
                 self.look.sort = key;
             }
             Choice::Order => self.look.descending = picked == 1,
+            Choice::FoldersFirst => self.settings.files.folders_first = [FoldersFirst::Always, FoldersFirst::ByName, FoldersFirst::Never][picked.min(2)],
+            Choice::Groups => self.settings.files.group_dates = [DateGroups::Off, DateGroups::Periods, DateGroups::Days][picked.min(2)],
             Choice::Thumb => self.settings.files.thumb = THUMBS[picked.min(THUMBS.len() - 1)],
         }
         let f = &mut self.settings.files;
@@ -1114,11 +1171,23 @@ impl Browser {
             Opt::ShowType => f.show_type,
             Opt::ShowSize => f.show_size,
             Opt::Preview => f.preview,
+            Opt::Folders => self.folders_ours,
         }
     }
 
     pub(super) fn flip(&mut self, o: Opt) {
         let on = !self.opt(o);
+        // Not one of View's own settings: it's kept by Windows, for every program.
+        if o == Opt::Folders {
+            // A portable copy can be moved or deleted, and then no folder would open at all.
+            if on && crate::util::is_portable() {
+                return self.say("Only an installed View can open Windows' folders");
+            }
+            crate::filetypes::take_folders(on);
+            self.folders_ours = crate::filetypes::folders_ours();
+            self.shell_sync();
+            return self.invalidate();
+        }
         let f = &mut self.settings.files;
         match o {
             Opt::SingleClick => f.single_click = on,
@@ -1155,6 +1224,7 @@ impl Browser {
             Opt::ShowType => f.show_type = on,
             Opt::ShowSize => f.show_size = on,
             Opt::Preview => f.preview = on,
+            Opt::Folders => {}
         }
         // What's set in the settings is kept there and then, not only when the window
         // closes: it would be lost if the window never got to.

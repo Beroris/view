@@ -21,6 +21,11 @@ type Details = Vec<(&'static str, String)>;
 /// pane gives up until it's turned off and on.
 const START_LIMIT: Duration = Duration::from_secs(15);
 const TRIES: u8 = 3;
+/// How long the preview window Space brings up has to appear before it's taken to have gone,
+/// and how long this window waits on it when it's busy, in milliseconds: it shares no keys or
+/// mouse with it, so a slow one costs only that.
+const PEEK_START: Duration = Duration::from_secs(3);
+const PEEK_WAIT: u32 = 120;
 /// How long a viewer may go without answering before it's taken to have stopped: a little
 /// over what Windows itself allows a window.
 const SILENCE: Duration = Duration::from_secs(6);
@@ -101,6 +106,70 @@ impl Browser {
         (left as i32, top as i32, w as i32, h as i32)
     }
 
+    /// What the preview window would show: the file the keyboard is on if it's selected, or
+    /// the only one that is. Not a computer or a share, which aren't files to look at.
+    fn peek_target(&self) -> Option<PathBuf> {
+        if self.virtual_dir() && !self.home() {
+            return None;
+        }
+        let only = || if self.selected.len() == 1 { self.selected.iter().next().copied() } else { None };
+        let it = &self.items[self.focus.filter(|i| self.selected.contains(i)).or_else(only)?];
+        it.special.is_none().then(|| it.path.clone())
+    }
+
+    /// Space: the preview window comes up with the selected file, or goes if it's up.
+    pub(super) fn peek_toggle(&mut self) {
+        match &self.peeked {
+            Some(_) if crate::spacebar::peek_visible() => {
+                self.peek_close();
+            }
+            // Asked for a moment ago and still on its way: a second press isn't a second one.
+            Some((_, at)) if at.elapsed() < PEEK_START => {}
+            _ => match self.peek_target() {
+                Some(path) => {
+                    crate::spacebar::show(self.hwnd, &path, PEEK_WAIT);
+                    self.peeked = Some((path, Instant::now()));
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_PEEK, 80, None);
+                    }
+                }
+                None => self.say("Select a file to preview"),
+            },
+        }
+    }
+
+    /// Take the preview window away, if this window put it up. Says whether it was up.
+    pub(super) fn peek_close(&mut self) -> bool {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+        }
+        let up = self.peeked.take().is_some() && crate::spacebar::peek_visible();
+        if up {
+            crate::spacebar::hide();
+        }
+        up
+    }
+
+    /// A few times a second while the preview window is up: it shows what's selected now, and
+    /// once it's gone (closed from its own side, or by a click elsewhere) it's forgotten.
+    pub(super) fn peek_follow(&mut self) {
+        let Some((shown, at)) = &self.peeked else {
+            self.peek_close();
+            return;
+        };
+        if !crate::spacebar::peek_visible() {
+            // Unless it's still on its way up.
+            if at.elapsed() >= PEEK_START {
+                self.peek_close();
+            }
+            return;
+        }
+        if let Some(path) = self.peek_target().filter(|path| path != shown) {
+            crate::spacebar::show(self.hwnd, &path, PEEK_WAIT);
+            self.peeked = Some((path, Instant::now()));
+        }
+    }
+
     /// Keep the pane in step with the window: started when it's wanted, stopped when it
     /// isn't, put where it belongs, and told what's selected once the selection has rested.
     pub(super) fn pane_sync(&mut self, g: &Geo) {
@@ -111,7 +180,7 @@ impl Browser {
             return;
         }
         let target = match self.selected.len() {
-            1 if !self.virtual_dir() => self.selected.iter().next().map(|&i| self.items[i].path.clone()),
+            1 if !self.virtual_dir() || self.home() => self.selected.iter().next().map(|&i| &self.items[i]).filter(|it| it.special.is_none()).map(|it| it.path.clone()),
             _ => None,
         };
         if target != self.pane.want {

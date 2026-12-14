@@ -1,0 +1,15 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="view-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f2f36"/><stop offset="1" stop-color="#19191d"/></linearGradient>
+    <linearGradient id="view-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".16"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="view-mk" gradientUnits="userSpaceOnUse" x1="0" y1="230" x2="0" y2="800"><stop offset="0" stop-color="#93c5fd"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
+  </defs>
+  <rect x="72" y="72" width="880" height="880" rx="220" fill="url(#view-bg)"/>
+  <rect x="74" y="74" width="876" height="876" rx="218" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  <rect x="74" y="74" width="876" height="876" rx="218" stroke="url(#view-hi)" stroke-width="4"/>
+  <g transform="translate(512 512) scale(1.1) translate(-512 -512)">
+    <rect x="148" y="226" width="364" height="400" rx="78" fill="url(#view-mk)"/>
+    <rect x="148" y="304" width="728" height="484" rx="94" fill="url(#view-mk)"/>
+    <rect x="278" y="600" width="468" height="94" rx="47" fill="#f4f4f5"/>
+  </g>
+</svg>

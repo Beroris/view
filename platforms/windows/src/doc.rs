@@ -35,6 +35,10 @@ pub const WM_DOC: u32 = WM_APP + 5;
 /// The space at the top for the name over it, and round the sides, in DIPs.
 const PAD_TOP: f32 = 56.0;
 const PAD_X: f32 = 28.0;
+/// The room round text in the file browser's pane: with the pane's own edge, it starts in
+/// line with the details under it. A little more on the right, clear of the scroll bar.
+const SNUG: f32 = 7.0;
+const SNUG_RIGHT: f32 = 12.0;
 const PAD_BOTTOM: f32 = 28.0;
 /// Lines of code in one laid-out piece.
 const CHUNK: usize = 300;
@@ -151,6 +155,9 @@ pub struct Doc {
     pub backing: Transparency,
     /// A PDF's zoom, or a drawing's: 1 has it fitted to the window.
     zoom: f32,
+    /// In the file browser's pane, which is narrow: text keeps close to the edges, and has no
+    /// line numbers.
+    pub snug: bool,
     /// Where zooming was about, to keep it in place once laid out again: the page, how far
     /// across and down it as shares, and the point in the view it was under.
     anchor: Option<(usize, f32, f32, f32, f32)>,
@@ -213,7 +220,7 @@ impl Doc {
             }
             _ => State::Failed("View can't show this file.".into()),
         };
-        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false, drawn: None, drawing: None, tried: 0, hwnd: window, backing: Transparency::Checkerboard, zoom: 1.0, anchor: None }
+        Doc { path: path.to_path_buf(), state, note: None, scroll: 0.0, scroll_x: 0.0, target: (0.0, 0.0), stepped: Instant::now(), followed: Instant::now(), selection: None, view: (0.0, 0.0), laid: None, resume: None, finding: None, textures: HashMap::new(), open: HashSet::new(), rows: Vec::new(), hover: None, origin: (0.0, 0.0), other: None, as_text: false, drawn: None, drawing: None, tried: 0, hwnd: window, backing: Transparency::Checkerboard, zoom: 1.0, snug: false, anchor: None }
     }
 
     /// For a file with two views, whether its text is the one showing. `None` for a file
@@ -1045,6 +1052,7 @@ impl Doc {
             let b = hits.partition_point(|h| h.piece <= piece);
             &hits[a..b]
         };
+        let pad_top = self.pads().1;
         let Some(laid) = &mut self.laid else { return };
         let (sy, sx) = (self.scroll, self.scroll_x);
         gpu.clip(r);
@@ -1258,9 +1266,10 @@ impl Doc {
         gpu.unclip();
         // A thin scroll bar, while the mouse is over the window.
         if laid.height > h + 1.0 && alpha > 0.01 {
-            let track = h - (PAD_TOP + 8.0) * s;
+            let top = pad_top.max(8.0);
+            let track = h - (top + 8.0) * s;
             let thumb = (track * h / laid.height).max(28.0 * s);
-            let y = r.top + PAD_TOP * s + (track - thumb) * (sy / (laid.height - h)).clamp(0.0, 1.0);
+            let y = r.top + top * s + (track - thumb) * (sy / (laid.height - h)).clamp(0.0, 1.0);
             let bar = rect(r.right - 7.0 * s, y, 3.0 * s, thumb);
             gpu.fill_round(bar, 1.5 * s, p.text.d2d(0.35 * alpha));
         }
@@ -1274,15 +1283,29 @@ impl Doc {
         }
     }
 
+    /// The room left of the text, above it and right of it. Above is where the name and the
+    /// buttons come up; the browser's pane has neither over a file with one view, so its text
+    /// starts at the top.
+    fn pads(&self) -> (f32, f32, f32) {
+        match &self.state {
+            State::Text(Source::Plain(_) | Source::Code { .. } | Source::Markdown(_)) if self.snug => (SNUG, if self.other.is_some() { PAD_TOP } else { SNUG }, SNUG_RIGHT),
+            _ => (PAD_X, PAD_TOP, PAD_X),
+        }
+    }
+
     fn lay_out(&self, gpu: &Gpu, text: &Text, p: &Palette, w: f32, s: f32) -> Option<Laid> {
         let mut l = Lay { text, gpu, s, p, pieces: Vec::new(), brushes: HashMap::new() };
         let mut laid = Laid { width: w, scale: s, dark: p.dark, zoom: self.zoom, tall: 0.0, lead: 0.0, height: 0.0, wide: w, pieces: Vec::new(), grid: None, pages: Vec::new(), slides: Vec::new(), rows_top: 0.0, row_h: 0.0, row_text: HashMap::new(), _brushes: Vec::new() };
-        let x = (PAD_X * s).round();
-        let inner = (w - x * 2.0).max(40.0 * s);
-        let mut y = (PAD_TOP * s).round();
+        let (pad_x, pad_top, pad_right) = self.pads();
+        let x = (pad_x * s).round();
+        let inner = (w - x - (pad_right * s).round()).max(40.0 * s);
+        let mut y = (pad_top * s).round();
         match &self.state {
             State::Text(Source::Plain(t)) => y += l.code(t, &[], false, x, y, inner),
-            State::Text(Source::Code { text: t, spans, numbers }) => y += l.code(t, spans, *numbers, x - if *numbers { 10.0 * s } else { 0.0 }, y, inner + if *numbers { 10.0 * s } else { 0.0 }),
+            State::Text(Source::Code { text: t, spans, numbers }) => {
+                let numbers = *numbers && !self.snug;
+                y += l.code(t, spans, numbers, x - if numbers { 10.0 * s } else { 0.0 }, y, inner + if numbers { 10.0 * s } else { 0.0 })
+            }
             State::Text(Source::Markdown(blocks)) => {
                 // A comfortable measure for reading, centred in wide windows.
                 let measure = inner.min(760.0 * s);
@@ -1964,6 +1987,48 @@ fn utf16_map(s: &str) -> Vec<u32> {
     map
 }
 
+/// `text` with each line's indent made of spaces that don't break. A line that's too long
+/// then wraps where it runs out of room, and not straight after its indent, which left a row
+/// with nothing on it above a long word. The text is as long as it was, counted in UTF-16:
+/// a tab becomes one space too, and the runs of those come back (where, and how many) to be
+/// made as wide as tabs.
+fn held(text: &str) -> (std::borrow::Cow<'_, str>, Vec<(u32, u32)>) {
+    if !text.starts_with([' ', '\t']) && !text.contains("\n ") && !text.contains("\n\t") {
+        return (text.into(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut tabs: Vec<(u32, u32)> = Vec::new();
+    // In a line's indent, and in the tabs it starts with: a tab after a space doesn't stand
+    // for four columns, so it's left as it is.
+    let (mut indent, mut tabbed) = (true, true);
+    let mut at = 0u32;
+    for c in text.chars() {
+        match c {
+            ' ' if indent => {
+                tabbed = false;
+                out.push('\u{A0}');
+            }
+            '\t' if indent && tabbed => {
+                match tabs.last_mut() {
+                    Some((from, n)) if *from + *n == at => *n += 1,
+                    _ => tabs.push((at, 1)),
+                }
+                out.push('\u{A0}');
+            }
+            '\n' => {
+                (indent, tabbed) = (true, true);
+                out.push(c);
+            }
+            _ => {
+                indent = false;
+                out.push(c);
+            }
+        }
+        at += c.len_utf16() as u32;
+    }
+    (out.into(), tabs)
+}
+
 struct Lay<'a> {
     text: &'a Text,
     gpu: &'a Gpu,
@@ -2026,10 +2091,17 @@ impl Lay<'_> {
                 }
             }
             let piece = text[start..end].strip_suffix('\n').unwrap_or(&text[start..end]);
-            let Some(layout) = self.text.layout(if piece.is_empty() { " " } else { piece }, &format, width - gutter, 1e7) else { break };
+            let (shown, tabs) = if piece.is_empty() { (" ".into(), Vec::new()) } else { held(piece) };
+            let Some(layout) = self.text.layout(&shown, &format, width - gutter, 1e7) else { break };
             unsafe {
                 let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, base);
                 let _ = layout.SetIncrementalTabStop(char_w * 4.0);
+                // An indent's tabs are single spaces now: each as wide as the tab it was.
+                if let (false, Ok(wide)) = (tabs.is_empty(), layout.cast::<IDWriteTextLayout1>()) {
+                    for &(from, n) in &tabs {
+                        let _ = wide.SetCharacterSpacing(0.0, char_w * 3.0, 0.0, range(from, from + n));
+                    }
+                }
             }
             let u0 = map[start];
             while next_span < spans.len() && spans[next_span].start < start + piece.len() {
@@ -2659,4 +2731,27 @@ fn pdf_bands(pr: &D2D_RECT_F, page: &PageText, from: usize, to: usize) -> Vec<D2
 
 fn union(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
     D2D_RECT_F { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held;
+
+    #[test]
+    fn an_indent_holds_on_to_its_line() {
+        assert_eq!(held("a b\n  c d\ne  f").0, "a b\n\u{A0}\u{A0}c d\ne  f");
+        assert_eq!(held("  x").0, "\u{A0}\u{A0}x");
+        // As long as it was, as selecting and finding count it.
+        let text = "    \"key\": 1,\r\n\t\ttwo \u{1F600}\n\tthree";
+        assert_eq!(held(text).0.encode_utf16().count(), text.encode_utf16().count());
+        assert!(matches!(held("no indent\nhere").0, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn an_indents_tabs_are_found() {
+        // Two tabs at 4 and 5, one at 10; the tab after "a" and the one after a space stay.
+        let (shown, tabs) = held("x y\n\t\ta\tb\n\tc\n \td");
+        assert_eq!(shown, "x y\n\u{A0}\u{A0}a\tb\n\u{A0}c\n\u{A0}\td");
+        assert_eq!(tabs, [(4, 2), (10, 1)]);
+    }
 }

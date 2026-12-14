@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use view_core::field::Field;
 use view_core::picture::Bitmap;
-use view_core::settings::{FilesSort, FilesView, Placement, Settings};
+use view_core::settings::{DateGroups, FilesSort, FilesView, Placement, Settings};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -42,6 +42,8 @@ use windows::core::PCWSTR;
 
 #[path = "files_draw.rs"]
 mod draw;
+#[path = "files_group.rs"]
+mod group;
 #[path = "files_more.rs"]
 mod more;
 #[path = "files_pane.rs"]
@@ -58,6 +60,9 @@ pub const WM_PANE: u32 = WM_APP + 27;
 const WM_PANEINFO: u32 = WM_APP + 28;
 /// A folder's size has been worked out.
 const WM_SIZES: u32 = WM_APP + 29;
+/// Another program wants a file picked out in the folder showing ("Show in folder"): the
+/// flags it asked with, and a boxed `PathBuf` to take.
+const WM_SHELLSELECT: u32 = WM_APP + 33;
 
 /// The colour behind the files, which the preview pane takes too.
 pub fn content_colour(p: &Palette) -> Rgb {
@@ -89,6 +94,8 @@ const TIMER_FORGET: usize = 4;
 const TIMER_PANE: usize = 5;
 /// Once a second while the preview pane's viewer is running: is it still there, and answering?
 const TIMER_WATCH: usize = 6;
+/// While the preview window is up: keep it on what's selected, and notice when it's gone.
+const TIMER_PEEK: usize = 7;
 
 // Sizes in DIPs.
 const TABS: f32 = 38.0;
@@ -99,6 +106,18 @@ const ROW: f32 = 32.0;
 const STATUS: f32 = 28.0;
 
 /// What the browser can be asked to do, from a key, a click or a menu.
+/// What the menu on one of the sidebar's places offers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Open,
+    Tab,
+    Window,
+    CopyPath,
+    Terminal,
+    Explorer,
+    Properties,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Open,
@@ -116,6 +135,8 @@ pub enum Act {
     NewFolder,
     Refresh,
     Sort(FilesSort),
+    /// Split a folder sorted by date under headings, or stop.
+    Groups(DateGroups),
     Layout(FilesView),
     Hidden,
     Terminal,
@@ -153,6 +174,10 @@ pub enum Act {
     Pin,
     Unpin(usize),
     UnpinSelected,
+    /// Empty Home's list of what was opened lately.
+    ClearRecent,
+    /// From the menu on one of the sidebar's places: done to that place.
+    Side(Side),
     Wallpaper,
     /// A quarter turn: clockwise, or with `false` the other way.
     Rotate(bool),
@@ -191,11 +216,17 @@ pub struct Item {
     special: Option<&'static str>,
     /// The date as it's shown, worked out the first time it's drawn.
     date: std::cell::OnceCell<String>,
+    /// The local day it was changed on, worked out the first time it's grouped by.
+    day: std::cell::OnceCell<Option<group::Day>>,
 }
 
 impl Item {
     fn date(&self) -> &str {
         self.date.get_or_init(|| self.modified.map(util::local_time).unwrap_or_default())
+    }
+
+    fn day(&self) -> Option<group::Day> {
+        *self.day.get_or_init(|| self.modified.and_then(group::local_day))
     }
 
     /// What its icon and type are filed under.
@@ -216,6 +247,21 @@ struct Listing {
     more: bool,
 }
 
+/// The sidebar's icons for a pinned folder, the network and a drive. A tab showing one of
+/// them has the same.
+const PIN_GLYPH: char = '\u{E8B7}';
+const NETWORK_GLYPH: char = '\u{E968}';
+
+fn drive_glyph(drive: &fileops::Drive) -> char {
+    if drive.network {
+        '\u{E8CE}'
+    } else if drive.removable {
+        '\u{E88E}'
+    } else {
+        '\u{EDA2}'
+    }
+}
+
 /// A tab that isn't the one showing. Only where it is and how to come back to it is kept: its
 /// folder is read again when it's switched to, so a tab left open costs next to nothing.
 #[derive(Default)]
@@ -230,13 +276,33 @@ struct Tab {
     settings: bool,
 }
 
-/// What a folder is called on its tab and in the window's title.
+/// What a folder is called on its tab and in the window's title. Home and the user's own
+/// folder are called what the sidebar calls them.
 fn place_name(dir: &Path) -> String {
+    // Asked for on every frame, for every tab: Windows is asked where it is only once.
+    static USER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if fileops::is_home(dir) {
+        return "Home".to_string();
+    }
     match fileops::net(dir) {
         Some(fileops::Net::Root) => "Network".to_string(),
         Some(fileops::Net::Server(name)) => name,
+        None if *dir == *USER.get_or_init(fileops::home) => "User".to_string(),
         None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_string()),
     }
+}
+
+/// Show a folder in File Explorer, or its own Home or Network for ours.
+fn in_explorer(dir: &Path) {
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if fileops::is_home(dir) {
+        explorer.arg("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
+    } else if fileops::net(dir) == Some(fileops::Net::Root) {
+        explorer.arg("shell:NetworkPlacesFolder");
+    } else {
+        explorer.arg(dir);
+    }
+    let _ = explorer.spawn();
 }
 
 /// Where the user has been, to go back to.
@@ -411,7 +477,7 @@ impl Colors {
 }
 
 /// Where everything is, for drawing and for the mouse: worked out the same way by both.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Geo {
     s: f32,
     w: f32,
@@ -437,6 +503,51 @@ struct Geo {
     thumb: f32,
     /// Which of the date, type and size columns are wanted.
     show: (bool, bool, bool),
+    /// How tall a group's heading is; nothing when the list isn't split into groups.
+    head: f32,
+    /// The rows in runs, each under a heading. Unsplit, the whole list is the one run.
+    bands: Vec<Band>,
+}
+
+/// A run of rows that share a heading, and how they're laid out: a list's rows one to a line,
+/// a grid's tiles, or Home's cards.
+#[derive(Clone, Copy)]
+struct Band {
+    first: usize,
+    len: usize,
+    /// Where its heading starts, down from the top of the list's contents.
+    top: f32,
+    /// How many lines of rows there are above it.
+    line: usize,
+    cols: usize,
+    cell_w: f32,
+    row_h: f32,
+    /// Home's cards, rather than rows or tiles.
+    cards: bool,
+}
+
+impl Band {
+    fn lines(&self) -> usize {
+        self.len.div_ceil(self.cols)
+    }
+}
+
+/// What a run is made of: this many rows, this many across, each this big.
+#[derive(Clone, Copy)]
+struct Run {
+    len: usize,
+    cols: usize,
+    cell_w: f32,
+    row_h: f32,
+    cards: bool,
+}
+
+/// The rows under one heading, and what the heading says.
+struct Group {
+    len: usize,
+    label: String,
+    /// Shown as cards: Home's folders and drives.
+    cards: bool,
 }
 
 impl Geo {
@@ -445,7 +556,18 @@ impl Geo {
     }
 
     fn content_h(&self) -> f32 {
-        self.pad_top * 2.0 + self.count.div_ceil(self.cols) as f32 * self.row_h
+        self.pad_top * 2.0 + self.bands.last().map_or(0.0, |b| b.top + self.head + b.lines() as f32 * b.row_h)
+    }
+
+    /// The run a row is in.
+    fn band(&self, row: usize) -> Band {
+        let after = self.bands.partition_point(|b| b.first <= row);
+        self.bands.get(after.saturating_sub(1)).copied().unwrap_or(Band { first: 0, len: 0, top: 0.0, line: 0, cols: self.cols, cell_w: self.cell_w, row_h: self.row_h, cards: false })
+    }
+
+    /// The run that's at this far down the list's contents.
+    fn band_at(&self, y: f32) -> Option<&Band> {
+        self.bands.get(self.bands.partition_point(|b| b.top <= y).checked_sub(1)?)
     }
 
     fn max_scroll(&self) -> f32 {
@@ -454,8 +576,45 @@ impl Geo {
 
     /// Where row `row` is drawn.
     fn cell(&self, row: usize, scroll: f32) -> D2D_RECT_F {
-        let (col, line) = (row % self.cols, row / self.cols);
-        rect(self.list.left + self.pad_x + col as f32 * self.cell_w, self.list.top + self.pad_top + line as f32 * self.row_h - scroll, self.cell_w, self.row_h)
+        let b = self.band(row);
+        let at = row.saturating_sub(b.first);
+        let (col, line) = (at % b.cols, at / b.cols);
+        rect(self.list.left + self.pad_x + col as f32 * b.cell_w, self.list.top + self.pad_top + b.top + self.head + line as f32 * b.row_h - scroll, b.cell_w, b.row_h)
+    }
+
+    /// The room over a row that's shown with it: its group's heading, over the group's first line.
+    fn lead(&self, row: usize) -> f32 {
+        let b = self.band(row);
+        if row.saturating_sub(b.first) < b.cols { self.head } else { 0.0 }
+    }
+
+    /// The row `lines` lines down from this one, or up, in the same column where the line
+    /// reaches that far. Past the last line it's the last row; past the first, the first, though
+    /// a single step up from the first line stays where it is.
+    fn step(&self, row: usize, lines: isize) -> usize {
+        let Some(last) = self.bands.last() else { return row };
+        let b = self.band(row);
+        let at = row.saturating_sub(b.first);
+        let to = (b.line + at / b.cols) as isize + lines;
+        if to < 0 {
+            return if lines == -1 { row } else { 0 };
+        }
+        if to as usize >= last.line + last.lines() {
+            return self.count.saturating_sub(1);
+        }
+        // A run with fewer across than the one left: its last column is as near as it gets.
+        let t = self.bands[self.bands.partition_point(|b| b.line <= to as usize).saturating_sub(1)];
+        t.first + ((to as usize - t.line) * t.cols + (at % b.cols).min(t.cols - 1)).min(t.len.saturating_sub(1))
+    }
+
+    /// The headings at least partly in view: which group each is, and where it's drawn.
+    fn heads(&self, scroll: f32) -> Vec<(usize, D2D_RECT_F)> {
+        if self.head <= 0.0 {
+            return Vec::new();
+        }
+        let top = self.list.top + self.pad_top - scroll;
+        let from = self.bands.partition_point(|b| top + b.top + self.head <= self.list.top);
+        self.bands.iter().enumerate().skip(from).take_while(|(_, b)| top + b.top < self.list.bottom).map(|(i, b)| (i, D2D_RECT_F { left: self.list.left, top: top + b.top, right: self.list.right, bottom: top + b.top + self.head })).collect()
     }
 
     fn row_at(&self, x: f32, y: f32, scroll: f32) -> Option<usize> {
@@ -464,18 +623,30 @@ impl Geo {
             return None;
         }
         let (lx, ly) = (x - l.left - self.pad_x, y - l.top - self.pad_top + scroll);
-        if lx < 0.0 || ly < 0.0 || lx >= self.cols as f32 * self.cell_w {
+        if lx < 0.0 || ly < 0.0 {
             return None;
         }
-        let row = (ly / self.row_h) as usize * self.cols + (lx / self.cell_w) as usize;
-        (row < self.count).then_some(row)
+        let b = self.band_at(ly)?;
+        // A heading isn't a row.
+        let down = ly - b.top - self.head;
+        if down < 0.0 || lx >= b.cols as f32 * b.cell_w {
+            return None;
+        }
+        let at = (down / b.row_h) as usize * b.cols + (lx / b.cell_w) as usize;
+        (at < b.len).then_some(b.first + at)
     }
 
     /// The rows at least partly in view.
     fn visible(&self, scroll: f32) -> std::ops::Range<usize> {
-        let first = ((scroll - self.pad_top) / self.row_h).floor().max(0.0) as usize;
-        let last = ((scroll + self.view_h()) / self.row_h).ceil().max(0.0) as usize;
-        (first * self.cols).min(self.count)..((last + 1) * self.cols).min(self.count)
+        // The start of the line this far down, or with `past` the end of it.
+        let edge = |y: f32, past: usize| {
+            self.band_at(y).map_or(0, |b| {
+                let line = ((y - b.top - self.head) / b.row_h).floor().max(0.0) as usize;
+                b.first + ((line + past) * b.cols).min(b.len)
+            })
+        };
+        // A line more than shows, for what's on its way in.
+        edge(scroll - self.pad_top, 0)..edge(scroll + self.view_h() + self.row_h, 1)
     }
 
     /// The scroll bar's track and thumb, when there's more than fits.
@@ -514,6 +685,20 @@ impl Geo {
         let (date, kind, size) = self.columns();
         date.or(kind).or(size).map_or(self.list.right - (26.0 * self.s).round(), |col| col.0) - (12.0 * self.s).round()
     }
+}
+
+/// The runs one under the other: each with its heading, then its rows on lines of their own.
+fn banded(runs: &[Run], head: f32) -> Vec<Band> {
+    let (mut first, mut top, mut line) = (0, 0.0, 0);
+    let mut bands = Vec::with_capacity(runs.len());
+    for r in runs.iter().filter(|r| r.len > 0) {
+        let band = Band { first, len: r.len, top, line, cols: r.cols.max(1), cell_w: r.cell_w, row_h: r.row_h, cards: r.cards };
+        bands.push(band);
+        first += r.len;
+        top += head + band.lines() as f32 * r.row_h;
+        line += band.lines();
+    }
+    bands
 }
 
 fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -570,9 +755,19 @@ pub struct Browser {
     sheet_max: f32,
     /// The keyboard is in the sidebar, on this row of it.
     side_focus: Option<usize>,
+    /// The place the sidebar's menu is up for, or was last.
+    side_menu: Option<PathBuf>,
     /// Ctrl+F: the search box is lit, and typing starts a new search.
     search_lit: bool,
+    /// Whether folders opened anywhere in Windows come to this View.
+    folders_ours: bool,
+    /// The window's place among Windows' folder windows, while it shows a folder and folders
+    /// are View's: how "Show in folder" in other programs finds it.
+    shell: Option<crate::shellwin::Registration>,
     pane: pane::Pane,
+    /// The preview window Space brings up, as it does over File Explorer: what it was last
+    /// asked to show, and when. None once it's gone.
+    peeked: Option<(PathBuf, Instant)>,
     sizes: more::Sizes,
     /// What was last dragged out of this window, and when the drag ended.
     dragged: Option<(Vec<PathBuf>, Instant)>,
@@ -582,6 +777,8 @@ pub struct Browser {
     here: usize,
     /// The items shown, in order: `items` filtered and sorted.
     rows: Vec<usize>,
+    /// The headings `rows` is split under; none when it isn't split.
+    groups: Vec<Group>,
     /// Selected items, the one the keyboard is on, and where a Shift selection starts. All index
     /// `items`.
     selected: HashSet<usize>,
@@ -673,7 +870,7 @@ pub struct Browser {
 fn read_folder(dir: &Path, search: bool) -> Result<Vec<Item>, String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::Win32::Storage::FileSystem::*;
-    let place = |name: String, path: String, kind: &'static str| Item { name, path: PathBuf::from(path), dir: true, size: 0, modified: None, hidden: false, ext: String::new(), special: Some(kind), date: std::cell::OnceCell::new() };
+    let place = |name: String, path: String, kind: &'static str| Item { name, path: PathBuf::from(path), dir: true, size: 0, modified: None, hidden: false, ext: String::new(), special: Some(kind), date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() };
     match fileops::net(dir) {
         Some(fileops::Net::Root) => return Ok(fileops::computers(search).into_iter().map(|name| place(name.clone(), format!("\\\\{name}"), fileops::KIND_SERVER)).collect()),
         Some(fileops::Net::Server(server)) => return Ok(fileops::shares(&server)?.into_iter().map(|name| place(name.clone(), format!("\\\\{server}\\{name}"), fileops::KIND_SHARE)).collect()),
@@ -718,7 +915,7 @@ fn read_folder(dir: &Path, search: bool) -> Result<Vec<Item>, String> {
             let ticks = ((found.ftLastWriteTime.dwHighDateTime as u64) << 32) | found.ftLastWriteTime.dwLowDateTime as u64;
             let modified = ticks.checked_sub(116_444_736_000_000_000).map(|t| std::time::UNIX_EPOCH + Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100));
             let size = if is_dir { 0 } else { ((found.nFileSizeHigh as u64) << 32) | found.nFileSizeLow as u64 };
-            items.push(Item { name: name.to_string_lossy().into_owned(), path, dir: is_dir, size, modified, hidden: attrs & 0x2 != 0, ext, special: None, date: std::cell::OnceCell::new() });
+            items.push(Item { name: name.to_string_lossy().into_owned(), path, dir: is_dir, size, modified, hidden: attrs & 0x2 != 0, ext, special: None, date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() });
         }
         if unsafe { FindNextFileW(handle, &mut found) }.is_err() {
             break;
@@ -837,12 +1034,14 @@ impl Browser {
         let side = if w > px(600.0) { px(SIDEBAR) } else { 0.0 };
         let strip = if f.hide_single_tab && self.tabs.len() == 1 { 0.0 } else { px(TABS) };
         let top = strip + px(TOOLBAR);
-        let grid = f.view == FilesView::Grid;
+        // Home is laid out its own way: cards over a list, with no columns to head.
+        let home = self.home();
+        let grid = f.view == FilesView::Grid && !home;
         // The preview pane, where there's room to keep a list beside it.
         let pane = if f.preview && !self.prefs.up && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
         let right = w - pane;
         let status = rect(side, h - px(STATUS), right - side, px(STATUS));
-        let header = rect(side, top, right - side, if grid { 0.0 } else { px(HEADER) });
+        let header = rect(side, top, right - side, if grid || home { 0.0 } else { px(HEADER) });
         let list = D2D_RECT_F { left: side, top: header.bottom, right, bottom: status.top.max(header.bottom + 1.0) };
         let lw = list.right - list.left;
         let thumb = px(f.thumb.clamp(48, 224) as f32);
@@ -850,9 +1049,18 @@ impl Browser {
             let (pad, cell) = (px(12.0), thumb + px(28.0));
             ((((lw - pad * 2.0) / cell).floor().max(1.0)) as usize, cell, thumb + px(54.0), pad, px(10.0))
         } else {
-            (1, (lw - px(20.0)).max(1.0), px(if f.compact { 26.0 } else { ROW }), px(8.0), px(4.0))
+            (1, (lw - px(20.0)).max(1.0), px(if f.compact { 26.0 } else { ROW }), px(8.0), px(if home { 8.0 } else { 4.0 }))
         };
-        Geo { s, w, h, side, strip, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count: self.rows.len(), pane, thumb, show: (f.show_date, f.show_type, f.show_size) }
+        // Each group's heading, then its rows on lines of their own: a group's last line can
+        // stop short, and the next heading starts under it.
+        let count = self.rows.len();
+        let head = if self.groups.is_empty() { 0.0 } else { px(if grid { 36.0 } else { 32.0 }) };
+        let run = |len: usize| Run { len, cols, cell_w, row_h, cards: false };
+        // Home's cards: as many across as fit, sharing the width out between them.
+        let across = (((lw - px(20.0)) / px(216.0)).floor().max(1.0)) as usize;
+        let card = |len: usize| Run { len, cols: across, cell_w: ((lw - px(20.0)) / across as f32).floor().max(1.0), row_h: px(68.0), cards: true };
+        let bands = if self.groups.is_empty() { banded(&[run(count)], head) } else { banded(&self.groups.iter().map(|g| if g.cards { card(g.len) } else { run(g.len) }).collect::<Vec<_>>(), head) };
+        Geo { s, w, h, side, strip, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count, pane, thumb, show: (f.show_date, f.show_type, f.show_size), head, bands }
     }
 
     /// A file's name as it's shown: without its extension, where those are hidden.
@@ -873,6 +1081,22 @@ impl Browser {
             return "Settings".to_string();
         }
         place_name(if tab == self.tab { &self.dir } else { &self.tabs[tab].dir })
+    }
+
+    /// The sidebar's icon for a tab's folder, if the folder is one the sidebar lists: a place,
+    /// a pinned folder, a drive or the network. Any other folder has a folder's picture.
+    fn tab_glyph(&self, tab: usize) -> Option<char> {
+        let dir = if tab == self.tab { &self.dir } else { &self.tabs[tab].dir };
+        if let Some(place) = self.places.iter().find(|p| p.path == *dir) {
+            return Some(place.glyph);
+        }
+        if self.is_pinned(dir) {
+            return Some(PIN_GLYPH);
+        }
+        if let Some(drive) = self.drives.iter().find(|d| d.root == *dir) {
+            return Some(drive_glyph(drive));
+        }
+        dir.to_string_lossy().starts_with("\\\\").then_some(NETWORK_GLYPH)
     }
 
     /// How many tabs there's room for across the window.
@@ -976,6 +1200,44 @@ impl Browser {
         self.popup(&entries, pt.x, pt.y, false, false);
     }
 
+    /// The menu on one of the sidebar's places: at the mouse, or with `at_row` beside the row,
+    /// for the keyboard.
+    fn side_menu(&mut self, hit: Hit, at_row: bool) {
+        let Some((_, dir)) = self.side_targets().into_iter().find(|(h, _)| *h == hit) else { return };
+        let item = |label: &str, key: &'static str, act: Act, enabled: bool| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled };
+        // Home and the network aren't folders: there's no path to them, and nowhere for a
+        // terminal to start.
+        let folder = fileops::net(&dir) != Some(fileops::Net::Root) && !fileops::is_home(&dir);
+        let mut entries = vec![item("Open", "", Act::Side(Side::Open), true), item("Open in new tab", "", Act::Side(Side::Tab), true), item("Open in new window", "", Act::Side(Side::Window), true), Entry::Separator];
+        if folder {
+            entries.push(item("Copy path", "", Act::Side(Side::CopyPath), true));
+            entries.push(item("Open in Terminal", "", Act::Side(Side::Terminal), true));
+        }
+        entries.push(item("Open in File Explorer", "", Act::Side(Side::Explorer), true));
+        if let Hit::Pin(i) = hit {
+            entries.push(Entry::Separator);
+            entries.push(item("Unpin from sidebar", "", Act::Unpin(i), true));
+        }
+        if folder {
+            entries.push(Entry::Separator);
+            entries.push(item("Properties", "", Act::Side(Side::Properties), true));
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            match self.hits.iter().find(|(_, h)| *h == hit).filter(|_| at_row) {
+                Some(&(r, _)) => {
+                    pt = POINT { x: (r.left + 40.0 * self.scale()) as i32, y: ((r.top + r.bottom) / 2.0) as i32 };
+                    let _ = ClientToScreen(self.hwnd, &mut pt);
+                }
+                None => {
+                    let _ = GetCursorPos(&mut pt);
+                }
+            }
+        }
+        self.side_menu = Some(dir);
+        self.popup(&entries, pt.x, pt.y, false, false);
+    }
+
     /// The middle button: a folder into a tab behind this one, or a tab closed.
     fn on_middle_click(&mut self, x: f32, y: f32) {
         if self.edit.is_some() {
@@ -1019,7 +1281,41 @@ impl Browser {
     /// Whether this is one of the network's lists, which aren't folders: nothing can be made,
     /// pasted or renamed there.
     fn virtual_dir(&self) -> bool {
-        self.prefs.up || fileops::net(&self.dir).is_some()
+        self.prefs.up || fileops::net(&self.dir).is_some() || fileops::is_home(&self.dir)
+    }
+
+    /// Whether Home is showing: the page of folders, drives and what was opened lately.
+    pub(super) fn home(&self) -> bool {
+        !self.prefs.up && fileops::is_home(&self.dir)
+    }
+
+    /// Read Home again, because what it lists has changed. A reading still on its way from
+    /// before is out of date, and is ignored when it lands.
+    pub(super) fn relist_home(&mut self) {
+        if self.home() {
+            self.generation += 1;
+            self.list();
+        }
+    }
+
+    /// Home's folders and drives, in the order the sidebar has them. What was opened lately
+    /// is added where the rest of a folder is read, off this thread.
+    fn home_items(&self) -> Vec<Item> {
+        let place = |name: String, path: PathBuf, special: Option<&'static str>| Item { name, path, dir: true, size: 0, modified: None, hidden: false, ext: String::new(), special, date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in self.places.iter().filter(|p| !fileops::is_home(&p.path)) {
+            if seen.insert(p.path.to_string_lossy().to_lowercase()) {
+                out.push(place(p.name.to_string(), p.path.clone(), None));
+            }
+        }
+        for pin in self.pins() {
+            if seen.insert(pin.to_string_lossy().to_lowercase()) {
+                out.push(place(place_name(&pin), pin, None));
+            }
+        }
+        out.extend(self.drives.iter().map(|d| place(d.label.clone(), d.root.clone(), Some(fileops::KIND_DRIVE))));
+        out
     }
 
     fn jump(&mut self) {
@@ -1047,6 +1343,7 @@ impl Browser {
         self.generation += 1;
         self.items.clear();
         self.rows.clear();
+        self.groups.clear();
         self.selected.clear();
         self.focus = None;
         self.anchor = None;
@@ -1083,6 +1380,7 @@ impl Browser {
         self.watcher = None;
         self.watcher = watch(self.hwnd, &dir, self.generation);
         self.dir = dir;
+        self.shell_sync();
         self.apply_look();
         let name = place_name(&self.dir);
         unsafe {
@@ -1106,12 +1404,42 @@ impl Browser {
             return;
         }
         let (slot, dir, generation, hwnd) = (self.listed.clone(), self.dir.clone(), self.generation, self.hwnd.0 as isize);
+        // Home: its folders and drives, what's been opened from here with when, and how far
+        // back to go.
+        let secs = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        if self.home() {
+            // Another window may have opened things since.
+            if let Some(saved) = Settings::saved(&util::settings_file()) {
+                self.settings.files.merge_recent(&saved.files);
+            }
+        }
+        let files = &self.settings.files;
+        let mut home = self.home().then(|| (self.home_items(), files.recent.iter().map(|o| (PathBuf::from(&o.path), secs(o.at))).collect::<Vec<_>>(), secs(files.recent_since), files.hidden));
         let _ = std::thread::Builder::new().name("list".into()).spawn(move || {
             // Windows can take many seconds to look round the network: the computers it knows
             // of already are shown first, and the rest when they've been found.
             let stages: &[bool] = if fileops::net(&dir) == Some(fileops::Net::Root) { &[false, true] } else { &[true] };
             for &search in stages {
-                let result = read_folder(&dir, search);
+                let result = match home.take() {
+                    Some((mut items, ours, since, hidden)) => {
+                        unsafe {
+                            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                        }
+                        // A folder's card says how much is in it. Kept in its size, one more
+                        // than the count, so that nothing still means not counted: a folder
+                        // on another computer isn't asked.
+                        for it in items.iter_mut().filter(|it| it.special.is_none() && !fileops::remote(&it.path)) {
+                            it.size = fileops::count_in(&it.path, hidden, 1000).map_or(0, |n| n as u64 + 1);
+                        }
+                        items.extend(fileops::recent(20, ours, since).into_iter().map(|r| {
+                            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let ext = r.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                            Item { name, path: r.path, dir: false, size: r.size, modified: r.modified, hidden: false, ext, special: None, date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() }
+                        }));
+                        Ok(items)
+                    }
+                    None => read_folder(&dir, search),
+                };
                 *slot.0.lock().unwrap() = Some(Listing { generation, result, more: !search });
                 slot.1.notify_all();
                 unsafe {
@@ -1297,7 +1625,7 @@ impl Browser {
             for f in new {
                 let ext = if f.dir { String::new() } else { f.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
                 let modified = f.modified.checked_sub(116_444_736_000_000_000).filter(|_| f.modified != 0).map(|t| std::time::UNIX_EPOCH + Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100));
-                self.items.push(Item { name: f.name, path: f.path, dir: f.dir, size: f.size, modified, hidden: f.hidden, ext, special: None, date: std::cell::OnceCell::new() });
+                self.items.push(Item { name: f.name, path: f.path, dir: f.dir, size: f.size, modified, hidden: f.hidden, ext, special: None, date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() });
             }
             if batch.done {
                 // What an older reading of the folders had that isn't there now goes.
@@ -1331,6 +1659,11 @@ impl Browser {
 
     /// Where a file the search found is, from the open folder down.
     fn whereabouts(&self, item: usize) -> Option<String> {
+        // On Home, a file opened lately says which folder it's in.
+        if self.home() {
+            let it = &self.items[item];
+            return if it.dir { None } else { it.path.parent().map(|p| p.to_string_lossy().into_owned()) };
+        }
         if item < self.here {
             return None;
         }
@@ -1342,12 +1675,39 @@ impl Browser {
     /// found below it.
     fn rebuild_rows(&mut self) {
         let needle = crate::search::Needle::new(&self.filter.text());
+        // Home stays in the order it was put together in: folders, drives, then files by how
+        // lately they were opened. Each has its heading.
+        if self.home() {
+            let part = |it: &Item| if it.special == Some(fileops::KIND_DRIVE) { 1 } else if it.dir { 0 } else { 2 };
+            let rows: Vec<usize> = (0..self.items.len()).filter(|&i| needle.is_empty() || needle.matches(&self.items[i].name)).collect();
+            let mut groups: Vec<Group> = Vec::new();
+            let mut last = None;
+            for &i in &rows {
+                let at = part(&self.items[i]);
+                if last != Some(at) {
+                    groups.push(Group { len: 0, label: ["Quick access", "Drives", "Recent"][at].to_string(), cards: at < 2 });
+                    last = Some(at);
+                }
+                if let Some(group) = groups.last_mut() {
+                    group.len += 1;
+                }
+            }
+            return self.show_rows(rows, groups);
+        }
         let f = &self.settings.files;
         let (hidden, sort, descending) = (f.hidden, f.sort, f.descending);
         let (items, here) = (&self.items, self.here);
+        // Folders ahead of files, where that's wanted for this order; otherwise each takes its
+        // place among the files.
+        let folders_first = f.folders_first.applies(sort);
+        // Sorted by date, the list can be split under headings. Then a heading's files stay
+        // together whatever else is asked: folders come first under each, not ahead of them all.
+        let grouping = f.group_dates;
+        let today = (grouping.applies(sort) && !self.virtual_dir() && items.iter().any(|it| it.modified.is_some())).then(group::today);
+        let filed = |it: &Item| today.as_ref().map_or(0, |today| group::key(grouping, it.day(), today));
         // A folder's size is what's been counted of it, where folders are counted: one not
         // counted yet comes before the smallest. Where they aren't, folders have none, and
-        // stay in the order of their names.
+        // stay together in the order of their names.
         let counted = f.folder_sizes.then_some(&self.sizes.known);
         let size = |it: &Item| if it.dir { counted.and_then(|known| known.get(&it.path).copied()) } else { Some(it.size) };
         let mut rows: Vec<usize> = (0..items.len()).filter(|&i| (hidden || !items[i].hidden) && (i >= here || needle.is_empty() || needle.matches(&items[i].name))).collect();
@@ -1357,7 +1717,9 @@ impl Browser {
             }
             let (x, y) = (&items[a], &items[b]);
             let by_name = || view_core::natural::compare(&x.name, &y.name);
-            y.dir.cmp(&x.dir).then_with(|| {
+            let folders = if folders_first { y.dir.cmp(&x.dir) } else { std::cmp::Ordering::Equal };
+            let groups = if descending { filed(y).cmp(&filed(x)) } else { filed(x).cmp(&filed(y)) };
+            groups.then(folders).then_with(|| {
                 let order = match sort {
                     FilesSort::Name => by_name(),
                     FilesSort::Modified => x.modified.cmp(&y.modified).then_with(by_name),
@@ -1368,6 +1730,27 @@ impl Browser {
             })
         });
         // Nothing stays selected out of sight, where Delete would take it unseen.
+        let mut groups: Vec<Group> = Vec::new();
+        if let Some(today) = &today {
+            // What a search found below starts its own headings, under the folder's own files.
+            let mut last = None;
+            for &i in &rows {
+                let at = (i < here, filed(&items[i]));
+                if last != Some(at) {
+                    groups.push(Group { len: 0, label: group::label(grouping, at.1, today, group::long_date), cards: false });
+                    last = Some(at);
+                }
+                if let Some(group) = groups.last_mut() {
+                    group.len += 1;
+                }
+            }
+        }
+        self.show_rows(rows, groups);
+    }
+
+    /// These are the rows now, under these headings. Nothing stays selected out of sight.
+    fn show_rows(&mut self, rows: Vec<usize>, groups: Vec<Group>) {
+        self.groups = groups;
         let shown: HashSet<usize> = rows.iter().copied().collect();
         self.selected.retain(|i| shown.contains(i));
         self.focus = self.focus.filter(|i| shown.contains(i));
@@ -1383,7 +1766,8 @@ impl Browser {
     fn reveal(&mut self, row: usize) {
         let g = self.geo();
         let c = g.cell(row, 0.0);
-        let (top, bottom) = (c.top - g.list.top - g.pad_top, c.bottom - g.list.top + g.pad_top);
+        // The first of a group brings its heading with it.
+        let (top, bottom) = (c.top - g.lead(row) - g.list.top - g.pad_top, c.bottom - g.list.top + g.pad_top);
         if top < self.scroll {
             self.scroll = top;
         } else if bottom > self.scroll + g.view_h() {
@@ -1394,6 +1778,9 @@ impl Browser {
 
     /// The address bar's steps: each folder on the way down to this one, with what it's called.
     fn crumbs(&self) -> Vec<(String, PathBuf)> {
+        if fileops::is_home(&self.dir) {
+            return vec![("Home".to_string(), self.dir.clone())];
+        }
         // On the network the way down starts at "Network", then the computer, then its share.
         let whole = self.dir.to_string_lossy();
         if let Some(rest) = whole.strip_prefix("\\\\").filter(|r| !r.starts_with(['?', '.'])) {
@@ -1480,7 +1867,20 @@ impl Browser {
                 | Act::ShellMenu
                 | Act::Duplicate
         );
-        if self.virtual_dir() && files_only {
+        // Home's files are real ones, to look at and open; its folders and drives stay put.
+        let chosen = !self.selected.is_empty();
+        let plain = chosen && self.selected.iter().all(|&i| self.items[i].special.is_none());
+        let on_home = self.home()
+            && match a {
+                Act::Preview | Act::OpenWith | Act::OpenWithApp(_) => chosen,
+                Act::Copy | Act::Properties => plain,
+                _ => false,
+            };
+        if self.virtual_dir() && files_only && !on_home {
+            return;
+        }
+        // Home is laid out its own way: it isn't sorted, grouped or shown as a grid.
+        if self.home() && matches!(a, Act::Sort(_) | Act::Groups(_) | Act::Layout(_)) {
             return;
         }
         match a {
@@ -1488,9 +1888,11 @@ impl Browser {
             Act::Preview => {
                 if let Some(it) = self.focus.or_else(|| self.selected.iter().next().copied()).map(|i| &self.items[i]) {
                     if !it.dir {
+                        let path = it.path.clone();
                         if let Ok(exe) = std::env::current_exe() {
-                            let _ = std::process::Command::new(exe).arg(&it.path).spawn();
+                            let _ = std::process::Command::new(exe).arg(&path).spawn();
                         }
+                        self.note_opened(&[path]);
                     }
                 }
             }
@@ -1556,6 +1958,18 @@ impl Browser {
                 self.arrive = Some((Instant::now(), 0.0));
                 self.look_changed();
             }
+            Act::Groups(groups) => {
+                self.settings.files.group_dates = groups;
+                // Only dates make groups, so asking for them asks for that order too.
+                if groups != DateGroups::Off && self.settings.files.sort != FilesSort::Modified && !self.virtual_dir() {
+                    return self.act(Act::Sort(FilesSort::Modified));
+                }
+                self.rebuild_rows();
+                self.arrive = Some((Instant::now(), 0.0));
+                if let Some(row) = self.focus.and_then(|i| self.row_of(i)) {
+                    self.reveal(row);
+                }
+            }
             Act::Layout(view) => {
                 if self.settings.files.view != view {
                     self.arrive = Some((Instant::now(), 0.0));
@@ -1574,13 +1988,10 @@ impl Browser {
                 self.rebuild_rows();
             }
             Act::Terminal => fileops::terminal(&self.dir),
-            Act::Explorer => {
-                let network = fileops::net(&self.dir) == Some(fileops::Net::Root);
-                let _ = if network { std::process::Command::new("explorer.exe").arg("shell:NetworkPlacesFolder").spawn() } else { std::process::Command::new("explorer.exe").arg(&self.dir).spawn() };
-            }
+            Act::Explorer => in_explorer(&self.dir),
             Act::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("--files").arg(if self.prefs.up { fileops::home() } else { self.dir.clone() }).spawn();
+                    let _ = std::process::Command::new(exe).arg("--files").arg(if self.prefs.up { PathBuf::from(fileops::HOME) } else { self.dir.clone() }).spawn();
                 }
             }
             Act::SelectAll => self.selected = self.rows.iter().copied().collect(),
@@ -1609,11 +2020,12 @@ impl Browser {
                 }
             }
             Act::EditPath => {
-                self.edit = Some(Edit::Path(Field::with_text(&self.dir.to_string_lossy(), 2048)));
+                let shown = if self.home() { "Home".to_string() } else { self.dir.to_string_lossy().into_owned() };
+                self.edit = Some(Edit::Path(Field::with_text(&shown, 2048)));
                 self.field_scroll = 0.0;
             }
             Act::ClearFilter => self.clear_filter(),
-            Act::NewTab => self.new_tab(if self.settings.files.new_tab_home || self.prefs.up { fileops::home() } else { self.dir.clone() }, true),
+            Act::NewTab => self.new_tab(if self.settings.files.new_tab_home || self.prefs.up { PathBuf::from(fileops::HOME) } else { self.dir.clone() }, true),
             Act::GoTab(tab) => self.switch_tab(tab.min(self.tabs.len() - 1)),
             Act::ReopenTab => match self.closed.pop() {
                 Some(tab) if self.tabs.len() < self.tabs_fit() => {
@@ -1630,6 +2042,7 @@ impl Browser {
             Act::OpenWithApp(app) => {
                 if let (Some(handler), Some(path)) = (self.handlers.get(app), self.selection().first()) {
                     handler.open(path);
+                    self.note_opened(&[path.clone()]);
                 }
             }
             Act::Zip => self.zip_selected(),
@@ -1653,6 +2066,30 @@ impl Browser {
             Act::UnpinSelected => {
                 for dir in self.selection() {
                     self.unpin(&dir);
+                }
+            }
+            Act::ClearRecent => {
+                self.clear_recent();
+                self.relist_home();
+            }
+            Act::Side(what) => {
+                let Some(dir) = self.side_menu.clone() else { return };
+                match what {
+                    Side::Open => self.go(dir),
+                    Side::Tab => self.new_tab(dir, true),
+                    Side::Window => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).arg("--files").arg(dir).spawn();
+                        }
+                    }
+                    Side::CopyPath => {
+                        if shell::copy_text(self.hwnd, &dir.to_string_lossy()) {
+                            self.say("Copied the path");
+                        }
+                    }
+                    Side::Terminal => fileops::terminal(&dir),
+                    Side::Explorer => in_explorer(&dir),
+                    Side::Properties => shell::properties(self.hwnd, &dir),
                 }
             }
             Act::Wallpaper => {
@@ -1713,7 +2150,13 @@ impl Browser {
                 self.save();
                 self.say("Every folder opens this way now");
             }
-            Act::Pane => self.settings.files.preview = !self.settings.files.preview,
+            Act::Pane => {
+                self.settings.files.preview = !self.settings.files.preview;
+                // Asked for where it can't go, it says why nothing came.
+                if self.settings.files.preview && self.geo().pane <= 0.0 {
+                    self.say("The window's too narrow for the preview");
+                }
+            }
             Act::Options => self.open_settings(),
             Act::Choose(choice, picked) => self.choose(choice, picked as usize),
             Act::Keys => self.show_sheet(Some(Sheet::Keys)),
@@ -1777,9 +2220,11 @@ impl Browser {
             }
         }
         // A slip with a whole folder selected shouldn't open hundreds of windows.
-        for &i in picked.iter().filter(|&&i| !self.items[i].dir).take(16) {
-            shell::open_default(&self.items[i].path);
+        let files: Vec<PathBuf> = picked.iter().filter(|&&i| !self.items[i].dir).take(16).map(|&i| self.items[i].path.clone()).collect();
+        for path in &files {
+            shell::open_default(path);
         }
+        self.note_opened(&files);
     }
 
     fn start_rename(&mut self) {
@@ -1813,6 +2258,9 @@ impl Browser {
     fn commit_edit(&mut self) {
         match self.edit.take() {
             Some(Edit::Path(field)) => {
+                if field.text().trim().eq_ignore_ascii_case("home") {
+                    return self.go(PathBuf::from(fileops::HOME));
+                }
                 let typed = fileops::typed_path(&field.text());
                 let target = if typed.is_relative() { self.dir.join(&typed) } else { typed };
                 // A computer's name alone, or "Network": one of the network's lists.
@@ -1894,6 +2342,7 @@ impl Browser {
 
     /// Have the icons for these rows asked for, and what their kinds are called known.
     fn ensure_icons(&mut self, rows: std::ops::Range<usize>) {
+        let home = self.home();
         for row in rows {
             let Some(it) = self.rows.get(row).map(|&i| &self.items[i]) else { break };
             let kind = it.kind_key();
@@ -1901,7 +2350,8 @@ impl Browser {
                 self.kinds.insert(kind.to_string(), Kind { type_name: fileops::kind_name(kind), icon: None, born: None });
                 let _ = self.icon_tx.send(Ask::Kind(kind.to_string()));
             }
-            if !it.dir && fileops::own_icon(&it.ext) && self.icon_asked.insert(it.path.clone()) {
+            // Home's folders and drives have pictures of their own: Downloads', a disk's.
+            if ((home && it.dir) || (!it.dir && fileops::own_icon(&it.ext))) && self.icon_asked.insert(it.path.clone()) {
                 let _ = self.icon_tx.send(Ask::File(it.path.clone()));
             }
         }
@@ -2032,6 +2482,73 @@ impl Browser {
         if let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit {
             f.place(f.from_units(units), extend);
         }
+        self.invalidate();
+    }
+
+    /// Tell Windows which folder this window shows, while folders are View's to open, so a
+    /// "Show in folder" elsewhere comes here. Home, the network and the settings aren't
+    /// folders Windows could ask for.
+    pub(super) fn shell_sync(&mut self) {
+        let dir = (self.folders_ours && !self.virtual_dir()).then(|| self.dir.clone());
+        match (dir, &mut self.shell) {
+            (None, _) => self.shell = None,
+            (Some(dir), Some(there)) => there.navigate(&dir),
+            (Some(dir), None) => self.shell = crate::shellwin::register(self.hwnd, WM_SHELLSELECT, &dir),
+        }
+    }
+
+    /// Another program asked for a file to be picked out here. It asked of the folder that
+    /// was showing then, which may have been left since.
+    fn shell_select(&mut self, path: PathBuf, flags: u32) {
+        let here = path.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&self.dir.to_string_lossy()));
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|_| here && !self.virtual_dir()) else { return };
+        self.leave_fields();
+        // A search would hide it.
+        if !self.filter.is_empty() {
+            self.clear_filter();
+        }
+        let lower = name.to_lowercase();
+        match self.items.iter().position(|it| it.name.to_lowercase() == lower) {
+            Some(i) => {
+                if flags & crate::shellwin::DESELECT_OTHERS != 0 || flags & crate::shellwin::SELECT == 0 {
+                    self.selected.clear();
+                }
+                self.selected.insert(i);
+                self.focus = Some(i);
+                self.anchor = Some(i);
+                if let Some(row) = self.row_of(i) {
+                    self.reveal(row);
+                }
+            }
+            // Not read yet, or too new to have been: it's picked out when the folder arrives.
+            None => {
+                self.select_after = Some(name);
+                if !self.loading {
+                    self.list();
+                }
+            }
+        }
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.invalidate();
+    }
+
+    /// Done with whichever text box was being typed in: a new name is kept, a path dropped,
+    /// and the search box is no longer the one lit.
+    fn leave_fields(&mut self) {
+        if self.edit.is_none() && !self.search_lit {
+            return;
+        }
+        match self.edit {
+            Some(Edit::Rename { .. }) => self.commit_edit(),
+            Some(Edit::Path(_)) => self.edit = None,
+            None => {}
+        }
+        self.search_lit = false;
         self.invalidate();
     }
 
@@ -2247,14 +2764,7 @@ impl Browser {
             }
             Some(Hit::List) => self.selected.clear(),
             Some(Hit::Tab(i) | Hit::TabClose(i)) => return self.tab_menu(i),
-            Some(Hit::Pin(i)) => {
-                let entries = [Entry::Item { label: "Unpin from sidebar".into(), key: "", cmd: Cmd::Files(Act::Unpin(i)), mark: Mark::None, enabled: true }];
-                let mut pt = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
-                }
-                return self.popup(&entries, pt.x, pt.y, false, false);
-            }
+            Some(hit @ (Hit::Place(_) | Hit::Pin(_) | Hit::Drive(_) | Hit::Network)) => return self.side_menu(hit, false),
             _ => return,
         }
         self.paint();
@@ -2358,6 +2868,14 @@ impl Browser {
                     entry(&format!("Size{}", arrow(FilesSort::Size)), "", Act::Sort(FilesSort::Size), dot(f.sort == FilesSort::Size)),
                 ],
             },
+            Entry::Sub {
+                label: "Group by date".into(),
+                entries: vec![
+                    entry("Off", "", Act::Groups(DateGroups::Off), dot(f.group_dates == DateGroups::Off)),
+                    entry("Today, yesterday, last week…", "", Act::Groups(DateGroups::Periods), dot(f.group_dates == DateGroups::Periods)),
+                    entry("Each day", "", Act::Groups(DateGroups::Days), dot(f.group_dates == DateGroups::Days)),
+                ],
+            },
             entry("Details", "Ctrl+Shift+1", Act::Layout(FilesView::Details), dot(!grid)),
             entry("Grid", "Ctrl+Shift+2", Act::Layout(FilesView::Grid), dot(grid)),
             Entry::Sub {
@@ -2388,12 +2906,30 @@ impl Browser {
         let tabs = if n == 1 { "Open in new tab" } else { "Open in new tabs" };
         if self.virtual_dir() {
             if n > 0 {
+                let home = self.home();
+                let plain = picked.iter().all(|&i| self.items[i].special.is_none());
                 entries.push(item("Open", "Enter", Act::Open, true));
-                entries.push(item(tabs, "", Act::OpenInTab, true));
-                entries.push(item("Copy path", "Ctrl+Shift+C", Act::CopyPath, true));
+                if folders {
+                    entries.push(item(tabs, "", Act::OpenInTab, true));
+                }
+                // One of Home's files: it can be looked at here, or gone to where it is.
+                if home && n == 1 && !folders {
+                    entries.push(item("Show in View", "", Act::Preview, true));
+                    entries.push(item("Go to its folder", "", Act::Reveal, true));
+                }
+                entries.push(item(if n == 1 { "Copy path" } else { "Copy paths" }, "Ctrl+Shift+C", Act::CopyPath, true));
+                if home && folders && picked.iter().all(|&i| self.is_pinned(&self.items[i].path)) {
+                    entries.push(item("Unpin from sidebar", "", Act::UnpinSelected, true));
+                }
+                if home && plain && n == 1 {
+                    entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
+                }
                 entries.push(Entry::Separator);
             }
             entries.push(item("Refresh", "F5", Act::Refresh, true));
+            if self.home() && self.items.iter().any(|it| !it.dir) {
+                entries.push(item("Clear recent files", "", Act::ClearRecent, true));
+            }
             entries.push(item("Open in File Explorer", "", Act::Explorer, true));
         } else if n > 0 {
             // One long list, in the order things are reached for: opening, the clipboard,
@@ -2413,7 +2949,7 @@ impl Browser {
                 entries.push(item("Go to its folder", "", Act::Reveal, true));
             }
             if let Some((path, _)) = &one_file {
-                entries.push(item("Show in View", "Space", Act::Preview, true));
+                entries.push(item("Show in View", "", Act::Preview, true));
                 // The apps Windows suggests for it, listed here rather than behind a dialog.
                 self.handlers = shell::handlers(path);
                 let mut apps: Vec<Entry> = self.handlers.iter().enumerate().map(|(i, h)| item(&h.name, "", Act::OpenWithApp(i), true)).collect();
@@ -2607,6 +3143,13 @@ impl Browser {
                     self.side_focus = Some(at);
                 }
                 VK_ESCAPE | VK_F6 | VK_TAB | VK_RIGHT => self.side_focus = None,
+                VK_APPS | VK_F10 if key == VK_APPS || shift => {
+                    if let Some((hit, _)) = places.into_iter().nth(at) {
+                        self.invalidate();
+                        self.paint();
+                        self.side_menu(hit, true);
+                    }
+                }
                 _ => return false,
             }
             self.invalidate();
@@ -2615,21 +3158,23 @@ impl Browser {
         let g = self.geo();
         let count = self.rows.len();
         let at = self.focus.and_then(|i| self.row_of(i));
-        let page = ((g.view_h() / g.row_h).floor().max(1.0) as usize) * g.cols;
+        let page = (g.view_h() / g.row_h).floor().max(1.0) as isize;
         let to = |row: usize| row.min(count.saturating_sub(1));
         match key {
-            VK_DOWN if count > 0 => self.move_to(at.map_or(0, |r| to(r + g.cols)), shift),
-            VK_UP if count > 0 => self.move_to(at.map_or(count - 1, |r| if r >= g.cols { r - g.cols } else { r }), shift),
-            VK_RIGHT if count > 0 && g.grid => self.move_to(at.map_or(0, |r| to(r + 1)), shift),
-            VK_LEFT if count > 0 && g.grid => self.move_to(at.map_or(0, |r| r.saturating_sub(1)), shift),
-            VK_NEXT if count > 0 => self.move_to(at.map_or(0, |r| to(r + page)), shift),
-            VK_PRIOR if count > 0 => self.move_to(at.map_or(0, |r| r.saturating_sub(page)), shift),
+            VK_DOWN if count > 0 => self.move_to(at.map_or(0, |r| g.step(r, 1)), shift),
+            VK_UP if count > 0 => self.move_to(at.map_or(count - 1, |r| g.step(r, -1)), shift),
+            VK_RIGHT if count > 0 && (g.grid || at.is_some_and(|r| g.band(r).cards)) => self.move_to(at.map_or(0, |r| to(r + 1)), shift),
+            VK_LEFT if count > 0 && (g.grid || at.is_some_and(|r| g.band(r).cards)) => self.move_to(at.map_or(0, |r| r.saturating_sub(1)), shift),
+            VK_NEXT if count > 0 => self.move_to(at.map_or(0, |r| g.step(r, page)), shift),
+            VK_PRIOR if count > 0 => self.move_to(at.map_or(0, |r| g.step(r, -page)), shift),
             VK_HOME if count > 0 => self.move_to(0, shift),
             VK_END if count > 0 => self.move_to(count - 1, shift),
             VK_RETURN => self.act(Act::Open),
+            // Space is for a look at the file, as it is in File Explorer: the preview window
+            // comes up over this one, and goes with the next press.
             VK_SPACE if self.filter.is_empty() && !ctrl => {
                 self.eat_char = true;
-                self.act(Act::Preview);
+                self.peek_toggle();
             }
             VK_BACK => {
                 if self.filter.is_empty() {
@@ -2640,7 +3185,9 @@ impl Browser {
                 }
             }
             VK_ESCAPE => {
-                if !self.filter.is_empty() {
+                if self.peek_close() {
+                    // The preview was what Esc was for.
+                } else if !self.filter.is_empty() {
                     self.clear_filter();
                 } else if self.search_lit {
                     self.search_lit = false;
@@ -2798,7 +3345,7 @@ impl Browser {
         // copied here, unless here is where they came from.
         let into = match self.hit(x, y) {
             Some(Hit::Row(row)) => self.rows.get(row).map(|&i| &self.items[i]).filter(|it| it.dir && it.special.is_none() && !paths.contains(&it.path)).map(|it| it.path.clone()),
-            Some(Hit::Tab(tab)) if tab != self.tab => self.tabs.get(tab).filter(|t| !t.settings).map(|t| t.dir.clone()).filter(|dir| fileops::net(dir).is_none()),
+            Some(Hit::Tab(tab)) if tab != self.tab => self.tabs.get(tab).filter(|t| !t.settings).map(|t| t.dir.clone()).filter(|dir| fileops::net(dir).is_none() && !fileops::is_home(dir)),
             _ => None,
         };
         match into {
@@ -2823,6 +3370,7 @@ impl Browser {
         // If it can't be read just now, nothing is saved: writing would put every other
         // setting of View's back to how it started.
         let Some(mut saved) = Settings::saved(&file) else { return };
+        self.settings.files.merge_recent(&saved.files);
         // What's kept as every folder's layout is the usual one, not that of the folder showing.
         let mut ours = self.settings.files.clone();
         (ours.view, ours.sort, ours.descending) = (self.look.view, self.look.sort, self.look.descending);
@@ -2892,6 +3440,16 @@ impl Browser {
                 let (x, y) = point();
                 self.on_mouse_down(x, y, msg == WM_LBUTTONDBLCLK);
             }
+            // A click on the title bar or the window's edge is a click away from a text box
+            // too. Windows still does what the click was for.
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
+                self.leave_fields();
+                return None;
+            }
+            WM_SHELLSELECT => {
+                let path = unsafe { Box::from_raw(lp.0 as *mut PathBuf) };
+                self.shell_select(*path, wp.0 as u32);
+            }
             WM_LBUTTONUP => self.on_mouse_up(),
             WM_CAPTURECHANGED => self.press = None,
             WM_RBUTTONUP => {
@@ -2932,6 +3490,7 @@ impl Browser {
                     self.pane_send();
                 }
                 TIMER_WATCH => self.pane_watch(),
+                TIMER_PEEK => self.peek_follow(),
                 TIMER_RELIST => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_RELIST);
@@ -2997,8 +3556,14 @@ impl Browser {
             }
             WM_ICONS => self.take_icons(),
             WM_DRIVES => {
-                if let Some(d) = self.drives_slot.lock().unwrap().take() {
+                let arrived = self.drives_slot.lock().unwrap().take();
+                if let Some(d) = arrived {
+                    // Home lists the drives: one that's come or gone is one to read it again for.
+                    let changed = d != self.drives;
                     self.drives = d;
+                    if changed {
+                        self.relist_home();
+                    }
                     self.invalidate();
                 }
             }
@@ -3009,6 +3574,7 @@ impl Browser {
             }
             WM_CLOSE => {
                 self.save();
+                self.peek_close();
                 if !self.pane_end() {
                     // A viewer is still there, and taking this window away would wait on its
                     // window inside this one. Everything is saved: the process just ends, and
@@ -3021,7 +3587,11 @@ impl Browser {
                     let _ = DestroyWindow(self.hwnd);
                 }
             }
-            WM_DESTROY => unsafe { PostQuitMessage(0) },
+            WM_DESTROY => unsafe {
+                taskbar_identity(self.hwnd, false);
+                self.shell = None;
+                PostQuitMessage(0)
+            },
             _ => return None,
         }
         Some(LRESULT(0))
@@ -3063,8 +3633,50 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// The browser's taskbar ID. View's shortcuts are left without one: a shortcut that carried it
+/// would lend the browser's button its own icon, the eye.
+const APP_ID: &str = "Beroris.View.Files";
+
+/// Give the browser a taskbar button of its own, apart from the viewer's, with the folder icon
+/// however the taskbar groups its buttons, and so that pinning it pins `view.exe --files`.
+/// `on` false takes it off again, as Windows asks before the window goes.
+fn taskbar_identity(hwnd: HWND, on: bool) {
+    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::Shell::SHStrDupW;
+    // System.AppUserModel: RelaunchCommand 2, RelaunchIconResource 3, RelaunchDisplayNameResource 4, ID 5.
+    let key = |pid| PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy();
+    // The relaunch details go before the ID, which the taskbar reads them by; off, the ID goes first.
+    let mut values = vec![(2, format!("\"{exe}\" --files")), (3, format!("{exe},-2")), (4, "View".to_string()), (5, APP_ID.to_string())];
+    if !on {
+        values.reverse();
+    }
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
+        for (pid, text) in values {
+            // The taskbar only takes these as VT_LPWSTR, which PROPVARIANT's own From makes as BSTR.
+            let mut value = PROPVARIANT::default();
+            if on {
+                let Ok(copy) = SHStrDupW(Wide::new(&text).pcwstr()) else { return };
+                value = PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 { vt: VT_LPWSTR, Anonymous: PROPVARIANT_0_0_0 { pwszVal: copy }, ..Default::default() }) } };
+            }
+            let _ = store.SetValue(&key(pid), &value);
+        }
+    }
+}
+
 /// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
 /// closed. Returns the process's exit code.
+/// Whether a window is a file browser's.
+pub fn is_browser(hwnd: HWND) -> bool {
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+    String::from_utf16_lossy(&name[..n]) == "View.Files"
+}
+
 pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     // The slow part of starting, begun first and done alongside the rest.
     let d3d = std::thread::Builder::new().name("gpu".into()).spawn(crate::gfx::create_d3d).expect("thread");
@@ -3084,7 +3696,9 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
-        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(1 as _)) }.unwrap_or_default(),
+        // The folder, not the viewer's eye: resource 2 in app.rc.
+        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(2 as _)) }.unwrap_or_default(),
+        hIconSm: unsafe { LoadImageW(Some(instance.into()), PCWSTR(2 as _), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR) }.map(|h| HICON(h.0)).unwrap_or_default(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         hbrBackground: unsafe { CreateSolidBrush(COLORREF(colors.chrome.colorref())) },
         lpszClassName: class.pcwstr(),
@@ -3094,6 +3708,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     // Where the browser was last time, not where a photo was.
     let (r, maximized) = crate::app::initial_rect(&Settings { placement: settings.files.placement, ..settings.clone() });
     let Ok(hwnd) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class.pcwstr(), Wide::new("View").pcwstr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(instance.into()), None) }) else { return 1 };
+    taskbar_identity(hwnd, true);
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
     unsafe { DragAcceptFiles(hwnd, true) };
@@ -3150,8 +3765,12 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         sheet_scroll: 0.0,
         sheet_max: 0.0,
         side_focus: None,
+        side_menu: None,
         search_lit: false,
+        folders_ours: crate::filetypes::folders_ours(),
+        shell: None,
         pane: pane::Pane::default(),
+        peeked: None,
         sizes: more::Sizes::default(),
         dragged: None,
         palette,
@@ -3165,6 +3784,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         items: Vec::new(),
         here: 0,
         rows: Vec::new(),
+        groups: Vec::new(),
         selected: HashSet::new(),
         focus: None,
         anchor: None,
@@ -3223,12 +3843,13 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     BROWSER.store(Box::into_raw(b), Ordering::Release);
     let b = unsafe { &mut *BROWSER.load(Ordering::Acquire) };
 
-    // A file means its folder, with the file picked out.
-    let start = start.map(|p| std::path::absolute(&p).unwrap_or(p));
+    // A file means its folder, with the file picked out. The network and a computer on it
+    // aren't folders on a disk, and are gone to as they're named.
+    let start = start.map(|p| if fileops::net(&p).is_some() || fileops::is_home(&p) { p } else { std::path::absolute(&p).unwrap_or(p) });
     let (dir, select) = match start {
-        Some(p) if p.is_dir() => (p, None),
+        Some(p) if fileops::net(&p).is_some() || fileops::is_home(&p) || p.is_dir() => (p, None),
         Some(p) if p.is_file() => (p.parent().map(Path::to_path_buf).unwrap_or_else(fileops::home), p.file_name().map(|n| n.to_string_lossy().into_owned())),
-        _ => (fileops::home(), None),
+        _ => (PathBuf::from(fileops::HOME), None),
     };
     // Folders are in every folder: their icon can be fetched while the window is being made.
     b.kinds.insert(fileops::KIND_FOLDER.to_string(), Kind { type_name: fileops::kind_name(fileops::KIND_FOLDER), icon: None, born: None });
@@ -3259,4 +3880,80 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list 400 wide and 300 tall, of cells 100 by 50, with its rows in runs this long.
+    fn laid_out(lens: &[usize], cols: usize, head: f32) -> Geo {
+        let list = D2D_RECT_F { left: 0.0, top: 100.0, right: 400.0, bottom: 400.0 };
+        let none = D2D_RECT_F::default();
+        Geo { s: 1.0, w: 400.0, h: 400.0, side: 0.0, strip: 0.0, top: 0.0, header: none, list, status: none, grid: cols > 1, cols, cell_w: 100.0, row_h: 50.0, pad_x: 10.0, pad_top: 10.0, count: lens.iter().sum(), pane: 0.0, thumb: 0.0, show: (true, true, true), head, bands: banded(&lens.iter().map(|&len| Run { len, cols, cell_w: 100.0, row_h: 50.0, cards: false }).collect::<Vec<_>>(), head) }
+    }
+
+    #[test]
+    fn cards_over_rows_each_keep_their_own_size() {
+        // Home: five cards two across, then three rows, each under a heading.
+        let mut g = laid_out(&[8], 1, 30.0);
+        g.bands = banded(&[Run { len: 5, cols: 2, cell_w: 150.0, row_h: 60.0, cards: true }, Run { len: 3, cols: 1, cell_w: 380.0, row_h: 20.0, cards: false }], 30.0);
+        assert_eq!(g.content_h(), 20.0 + 30.0 + 3.0 * 60.0 + 30.0 + 3.0 * 20.0);
+        let card = g.cell(3, 0.0);
+        assert_eq!((card.left, card.top, card.right, card.bottom), (160.0, 200.0, 310.0, 260.0));
+        let row = g.cell(6, 0.0);
+        assert_eq!((row.left, row.top, row.right, row.bottom), (10.0, 370.0, 390.0, 390.0));
+        assert_eq!(g.row_at(170.0, 205.0, 0.0), Some(3));
+        assert_eq!(g.row_at(15.0, 375.0, 0.0), Some(6));
+        // The rows' heading, and the room beside the cards, are nothing.
+        assert_eq!(g.row_at(15.0, 345.0, 0.0), None);
+        assert_eq!(g.row_at(315.0, 145.0, 0.0), None);
+        // Down off the cards is the first row; up from it, the last line of cards.
+        assert_eq!((g.step(3, 1), g.step(4, 1), g.step(5, -1), g.step(7, 1)), (4, 5, 4, 7));
+        assert_eq!((g.lead(1), g.lead(3), g.lead(5), g.lead(6)), (30.0, 0.0, 30.0, 0.0));
+    }
+
+    #[test]
+    fn a_list_in_one_piece_is_laid_out_in_even_lines() {
+        let g = laid_out(&[8], 3, 0.0);
+        assert_eq!(g.content_h(), 20.0 + 3.0 * 50.0);
+        let c = g.cell(4, 0.0);
+        assert_eq!((c.left, c.top), (110.0, 160.0));
+        assert_eq!(g.row_at(115.0, 165.0, 0.0), Some(4));
+        assert_eq!(g.row_at(215.0, 215.0, 0.0), None);
+        assert_eq!(g.visible(0.0), 0..8);
+        assert_eq!((g.step(1, 1), g.step(4, -1), g.step(1, -1), g.step(5, 1), g.step(6, 1), g.step(7, -9)), (4, 1, 1, 7, 7, 0));
+        assert!(g.heads(0.0).is_empty());
+        assert_eq!(g.lead(0), 0.0);
+        // Nothing at all is nothing to draw or to land on.
+        let empty = laid_out(&[0], 1, 0.0);
+        assert_eq!((empty.content_h(), empty.visible(0.0), empty.row_at(15.0, 115.0, 0.0), empty.step(0, 1)), (20.0, 0..0, None, 0));
+    }
+
+    #[test]
+    fn groups_start_on_lines_of_their_own_under_a_heading() {
+        // Four, two and seven, three to a line: the headings are 30 tall.
+        let g = laid_out(&[4, 2, 7], 3, 30.0);
+        assert_eq!(g.content_h(), 20.0 + 3.0 * 30.0 + 6.0 * 50.0);
+        let top = |row: usize| (g.cell(row, 0.0).left, g.cell(row, 0.0).top);
+        assert_eq!(top(0), (10.0, 140.0));
+        assert_eq!(top(3), (10.0, 190.0));
+        assert_eq!(top(4), (10.0, 270.0));
+        assert_eq!(top(7), (110.0, 350.0));
+        // A heading isn't a row, and nor is the gap a short line leaves.
+        assert_eq!(g.row_at(15.0, 115.0, 0.0), None);
+        assert_eq!(g.row_at(15.0, 145.0, 0.0), Some(0));
+        assert_eq!(g.row_at(15.0, 195.0, 0.0), Some(3));
+        assert_eq!(g.row_at(115.0, 195.0, 0.0), None);
+        assert_eq!(g.row_at(15.0, 275.0, 0.0), Some(4));
+        assert_eq!(g.row_at(15.0, 75.0 + 200.0, 200.0), Some(12));
+        // Up and down keep to a column across the headings, as far as the lines reach.
+        assert_eq!((g.step(0, 1), g.step(1, 1), g.step(3, 1), g.step(5, 1), g.step(7, -1), g.step(2, 2)), (3, 3, 4, 7, 5, 5));
+        assert_eq!((g.step(12, 1), g.step(1, -1), g.step(8, -5), g.step(0, 9)), (12, 1, 0, 12));
+        assert_eq!((g.lead(0), g.lead(2), g.lead(3), g.lead(4), g.lead(9)), (30.0, 30.0, 0.0, 30.0, 0.0));
+        assert_eq!(g.visible(0.0), 0..13);
+        assert_eq!(g.visible(200.0), 4..13);
+        assert_eq!(g.heads(0.0).iter().map(|(i, r)| (*i, r.top)).collect::<Vec<_>>(), [(0, 110.0), (1, 240.0), (2, 320.0)]);
+        assert_eq!(g.heads(200.0).iter().map(|(i, r)| (*i, r.top)).collect::<Vec<_>>(), [(2, 120.0)]);
+    }
 }

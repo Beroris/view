@@ -160,6 +160,22 @@ fn hover_key(hit: Hit) -> u64 {
     }
 }
 
+/// The outline of a box that's typed in: a hairline, and while it's the one being typed in, a
+/// single slightly thicker line in the accent colour, eased in and out. Nothing is drawn
+/// outside the box: a second, fainter band around it read as two outlines.
+fn field_ring(gpu: &Gpu, fades: &mut Fades, c: &Colors, s: f32, r: D2D_RECT_F, radius: f32, key: u64, focused: bool) {
+    let v = fades.get(key, focused, 220.0);
+    gpu.stroke_round(r, radius, 1.0, c.edge.d2d(c.line * (1.0 - v)));
+    if v > 0.0 {
+        gpu.stroke_round(r, radius, 1.0 + 0.5 * s * v, c.accent.d2d(0.75 * v));
+    }
+}
+
+/// What the text boxes' rings are eased under: the address box, the search box, a new name.
+const RING_PATH: u64 = 20;
+const RING_SEARCH: u64 = 21;
+const RING_NAME: u64 = 22;
+
 /// How lit something is by the mouse being on it.
 fn lit(fades: &mut Fades, hover: Option<Hit>, hit: Hit) -> f32 {
     fades.get(hover_key(hit), hover == Some(hit), 160.0)
@@ -265,6 +281,9 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
                 if b.tabs[i].settings {
                     // The settings' tab has a cog where a folder's has a folder.
                     cx.glyph('\u{E713}', rect(left + px(1.0), ty, size, th), 13.0, if here { c.text } else { c.dim }, 1.0);
+                } else if let Some(glyph) = b.tab_glyph(i) {
+                    // A folder the sidebar lists has the sidebar's icon for it.
+                    cx.glyph(glyph, rect(left, ty, size, th), 14.0, if here { c.text } else { c.dim }, 1.0);
                 } else if let Some(icon) = folder {
                     cx.picture(icon, rect(left, (ty + (th - size) / 2.0).round(), size, size), 0.0, 0.6 + 0.4 * on);
                 }
@@ -347,7 +366,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let r = rect(right - fw, by, fw, bh);
         let on = !b.filter.is_empty();
         gpu.fill_round(r, px(6.0), c.field.d2d(1.0));
-        gpu.stroke_round(r, px(6.0), 1.0, if on || b.search_lit { c.accent.d2d(0.9) } else { c.edge.d2d(c.line) });
+        field_ring(gpu, fades, &c, g.s, r, px(6.0), RING_SEARCH, on || b.search_lit);
         cx.glyph('\u{E721}', rect(r.left + px(6.0), r.top, px(24.0), bh), 13.0, c.dim, 1.0);
         let text = rect(r.left + px(32.0), r.top, fw - px(32.0) - if on { px(30.0) } else { px(8.0) }, bh);
         if on {
@@ -361,7 +380,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             hits.push((r, Hit::FilterBox));
             hits.push((clear, Hit::ClearFilter));
         } else {
-            cx.label(if b.search_lit { "Search here and below" } else { "Type to search" }, text, 13.0, 400, Align::Left, c.dim, 0.8);
+            cx.label("Type to search", text, 13.0, 400, Align::Left, c.dim, 0.8);
             hits.push((r, Hit::FilterBox));
         }
         right -= fw + px(8.0);
@@ -371,7 +390,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     let path_box = rect(x + px(6.0), by, (right - x - px(6.0)).max(px(40.0)), bh);
     let editing_path = matches!(b.edit, Some(Edit::Path(_)));
     gpu.fill_round(path_box, px(6.0), c.field.d2d(1.0));
-    gpu.stroke_round(path_box, px(6.0), 1.0, if editing_path { c.accent.d2d(0.9) } else { c.edge.d2d(c.line) });
+    field_ring(gpu, fades, &c, g.s, path_box, px(6.0), RING_PATH, editing_path);
     if let Some(Edit::Path(field)) = &b.edit {
         let area = rect(path_box.left + px(10.0), path_box.top, path_box.right - path_box.left - px(20.0), bh);
         if let Some((layout, ox)) = cx.field(field, area, &mut b.field_scroll) {
@@ -467,7 +486,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
                 mark_to = Some(y + px(16.0));
             }
             backing(fades, r, here, HERE_PIN | i as u64, Hit::Pin(i));
-            cx.glyph('\u{E8B7}', rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
+            cx.glyph(super::PIN_GLYPH, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
             cx.label(&super::place_name(pin), rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
             hits.push((r, Hit::Pin(i)));
             y += px(34.0);
@@ -490,8 +509,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
                 mark_to = Some(y + px(27.0));
             }
             backing(fades, r, here, HERE_DRIVE | i as u64, Hit::Drive(i));
-            let glyph = if drive.network { '\u{E8CE}' } else if drive.removable { '\u{E88E}' } else { '\u{EDA2}' };
-            cx.glyph(glyph, rect(r.left + px(10.0), y, px(22.0), px(54.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
+            cx.glyph(super::drive_glyph(drive), rect(r.left + px(10.0), y, px(22.0), px(54.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
             let (tx, tw) = (r.left + px(42.0), w - px(54.0));
             cx.label(&drive.label, rect(tx, y + px(5.0), tw, px(20.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
             if drive.total > 0 {
@@ -516,7 +534,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
                 mark_to = Some(y + px(16.0));
             }
             backing(fades, r, network_here, HERE_NETWORK, Hit::Network);
-            cx.glyph('\u{E968}', rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if network_here { c.text } else { c.dim }, 1.0);
+            cx.glyph(super::NETWORK_GLYPH, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if network_here { c.text } else { c.dim }, 1.0);
             cx.label("Network", rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if network_here { 500 } else { 400 }, Align::Left, c.text, 1.0);
             hits.push((r, Hit::Network));
         }
@@ -545,7 +563,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     let compact = !g.grid && g.row_h < px(30.0);
     let name_left = g.list.left + g.pad_x + if compact { px(36.0) } else { px(42.0) };
     let name_right = g.name_right();
-    if !g.grid {
+    if g.header.bottom > g.header.top {
         let f = &b.settings.files;
         let (top, hh) = (g.header.top, g.header.bottom - g.header.top);
         let mut column = |label: &str, key: FilesSort, x: f32, w: f32, align: Align| {
@@ -603,7 +621,44 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             }
         };
         let name_box;
-        if g.grid {
+        let band = g.band(row);
+        if band.cards {
+            // One of Home's folders or drives: a card, with where the folder is or how full
+            // the drive is under its name.
+            let r = rect(cell.left + px(4.0), cell.top + px(4.0), band.cell_w - px(8.0), band.row_h - px(8.0));
+            gpu.fill_round(r, px(8.0), c.edge.d2d(c.hover * 0.5));
+            highlight(r, px(8.0));
+            let i = px(28.0);
+            if let Some((icon, a)) = icon {
+                cx.picture(icon, rect(r.left + px(14.0), (r.top + (r.bottom - r.top - i) / 2.0).round(), i, i), 0.0, a);
+            }
+            let (tx, tw) = (r.left + px(54.0), (r.right - r.left - px(68.0)).max(1.0));
+            let drive = b.drives.iter().find(|d| d.root == it.path).filter(|d| it.special.is_some() && d.total > 0);
+            name_box = rect(tx, r.top + px(if drive.is_some() { 8.0 } else { 11.0 }), tw, px(20.0));
+            cx.label(&it.name, name_box, 13.0, 500, Align::Left, c.text, 1.0);
+            match drive {
+                Some(d) => {
+                    let used = 1.0 - d.free as f32 / d.total as f32;
+                    let bar = rect(tx, r.top + px(32.0), tw, px(3.0));
+                    gpu.fill_round(bar, px(1.5), c.edge.d2d(0.12));
+                    // Nearly full is worth noticing.
+                    let fill = if used > 0.92 { Rgb(0xE5, 0x48, 0x4D) } else { c.accent };
+                    gpu.fill_round(rect(bar.left, bar.top, (tw * used.clamp(0.0, 1.0)).max(px(3.0)), px(3.0)), px(1.5), fill.d2d(1.0));
+                    cx.label(&format!("{} free of {}", crate::fileops::size_text(d.free), crate::fileops::size_text(d.total)), rect(tx, r.top + px(38.0), tw, px(18.0)), 11.5, 400, Align::Left, c.dim, 1.0);
+                }
+                None => {
+                    // How much is in it, counted when Home was read: one less than its size.
+                    let said = match it.size {
+                        0 => String::new(),
+                        1 => "Empty".to_string(),
+                        2 => "1 item".to_string(),
+                        n if n > 1000 => "999+ items".to_string(),
+                        n => format!("{} items", n - 1),
+                    };
+                    cx.label(&said, rect(tx, r.top + px(30.0), tw, px(18.0)), 11.5, 400, Align::Left, c.dim, 1.0);
+                }
+            }
+        } else if g.grid {
             let r = rect(cell.left + px(3.0), cell.top + px(3.0), g.cell_w - px(6.0), g.row_h - px(6.0));
             highlight(r, px(7.0));
             let t = g.thumb;
@@ -661,12 +716,27 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             if *item == index {
                 let r = rect(name_box.left - px(6.0), name_box.top, name_box.right - name_box.left + px(6.0), name_box.bottom - name_box.top);
                 gpu.fill_round(r, px(4.0), c.field.d2d(1.0));
-                gpu.stroke_round(r, px(4.0), 1.0, c.accent.d2d(1.0));
+                field_ring(gpu, fades, &c, g.s, r, px(4.0), RING_NAME, true);
                 let area = rect(r.left + px(6.0), r.top, r.right - r.left - px(10.0), r.bottom - r.top);
                 if let Some((layout, ox)) = cx.field(field, area, &mut b.field_scroll) {
                     field_hit = Some((layout, ox, area));
                 }
             }
+        }
+    }
+    // The headings a folder sorted by date is split under: what the group is, how many are
+    // in it, and a rule out to the edge.
+    for (i, r) in g.heads(scroll - rise) {
+        let Some(group) = b.groups.get(i) else { continue };
+        let left = g.list.left + g.pad_x + px(if g.grid { 6.0 } else { 12.0 });
+        let line = D2D_RECT_F { left, top: r.top + px(6.0), right: g.list.right - px(26.0), bottom: r.bottom };
+        cx.label(&group.label, line, 12.5, 600, Align::Left, c.text, 0.92);
+        let mut at = left + cx.measure(&group.label, 12.5, 600) + px(8.0);
+        let count = group.len.to_string();
+        cx.label(&count, D2D_RECT_F { left: at, ..line }, 12.0, 400, Align::Left, c.dim, 0.9);
+        at += cx.measure(&count, 12.0, 400) + px(12.0);
+        if line.right > at {
+            gpu.fill(rect(at, ((line.top + line.bottom) / 2.0).round(), line.right - at, 1.0), c.edge.d2d(c.line));
         }
     }
     if veil > 0.0 {
@@ -805,8 +875,15 @@ fn pane(cx: &Cx, b: &Browser, g: &Geo, hits: &mut Vec<(D2D_RECT_F, Hit)>) {
             y += px(27.0);
             // A folder has a size only once it's been counted.
             let size = if it.dir { b.sizes.known.get(&it.path).copied() } else { Some(it.size) };
-            let mut rows: Vec<(&str, String)> = size.map(|s| ("Size", crate::fileops::size_text(s))).into_iter().collect();
-            rows.push(("Modified", it.date().to_string()));
+            // A drive on Home says how full it is instead; nothing there has a date but the files.
+            let drive = b.drives.iter().find(|d| it.special.is_some() && d.root == it.path && d.total > 0);
+            let mut rows: Vec<(&str, String)> = match drive {
+                Some(d) => vec![("Free", crate::fileops::size_text(d.free)), ("Used", crate::fileops::size_text(d.total.saturating_sub(d.free))), ("Size", crate::fileops::size_text(d.total))],
+                None => size.map(|s| ("Size", crate::fileops::size_text(s))).into_iter().collect(),
+            };
+            if it.modified.is_some() {
+                rows.push(("Modified", it.date().to_string()));
+            }
             rows.extend(b.pane.details.iter().take(6).map(|(label, value)| (*label, value.clone())));
             for (label, value) in rows {
                 cx.label(label, rect(x, y, px(84.0), px(22.0)), 12.0, 400, Align::Left, c.dim, 1.0);

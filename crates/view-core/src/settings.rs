@@ -106,7 +106,48 @@ pub enum FilesView {
     Grid,
 }
 
-/// What the file browser orders a folder by. Folders always come first.
+/// Whether the file browser lists a folder's folders ahead of its files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldersFirst {
+    Always,
+    /// Only when sorted by name: by date, type or size they take their place among the files.
+    #[default]
+    ByName,
+    Never,
+}
+
+impl FoldersFirst {
+    /// Whether folders come first in a folder sorted this way.
+    pub fn applies(self, sort: FilesSort) -> bool {
+        match self {
+            FoldersFirst::Always => true,
+            FoldersFirst::ByName => sort == FilesSort::Name,
+            FoldersFirst::Never => false,
+        }
+    }
+}
+
+/// Whether a folder sorted by date is split under headings, and what the headings are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateGroups {
+    #[default]
+    Off,
+    /// By how long ago, as File Explorer does: today, yesterday, last week and so on.
+    Periods,
+    /// A heading for every day.
+    Days,
+}
+
+impl DateGroups {
+    /// Whether a folder sorted this way is split: only dates make groups.
+    pub fn applies(self, sort: FilesSort) -> bool {
+        self != DateGroups::Off && sort == FilesSort::Modified
+    }
+}
+
+/// What the file browser orders a folder by. Whether folders come first is `FoldersFirst`'s.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilesSort {
@@ -131,6 +172,16 @@ pub struct FolderView {
 
 /// The most folders whose own layout is remembered.
 pub const FOLDER_VIEWS: usize = 400;
+
+/// A file opened from the file browser, and when, in seconds since 1970.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Opened {
+    pub path: String,
+    pub at: u64,
+}
+
+/// The most opened files that are remembered.
+pub const RECENT_FILES: usize = 40;
 
 /// The file browser's own choices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +227,15 @@ pub struct Files {
     pub everything: bool,
     /// Work out how big folders are, and show it.
     pub folder_sizes: bool,
+    /// When folders are listed ahead of files.
+    pub folders_first: FoldersFirst,
+    /// Whether a folder sorted by date is split under headings.
+    pub group_dates: DateGroups,
+    /// The files opened from the browser, newest first: Home lists them.
+    pub recent: Vec<Opened>,
+    /// Home lists nothing opened before this, in seconds since 1970: when its list was last
+    /// cleared.
+    pub recent_since: u64,
 }
 
 impl Default for Files {
@@ -204,6 +264,10 @@ impl Default for Files {
             hide_single_tab: false,
             everything: true,
             folder_sizes: false,
+            folders_first: FoldersFirst::ByName,
+            group_dates: DateGroups::Off,
+            recent: Vec::new(),
+            recent_since: 0,
         }
     }
 }
@@ -220,6 +284,38 @@ impl Files {
 
     pub fn remembered(&self, folder: &str) -> Option<FolderView> {
         self.folders.get(&folder.to_lowercase()).copied()
+    }
+
+    /// A file was opened: it goes to the front of the ones remembered, once, and the oldest
+    /// go when there are too many.
+    pub fn opened(&mut self, path: &str, at: u64) {
+        let key = path.to_lowercase();
+        self.recent.retain(|o| o.path.to_lowercase() != key);
+        self.recent.insert(0, Opened { path: path.to_string(), at });
+        self.recent.truncate(RECENT_FILES);
+    }
+
+    /// Forget what was opened, and have Home show nothing from before now.
+    pub fn clear_recent(&mut self, at: u64) {
+        self.recent.clear();
+        self.recent_since = at;
+    }
+
+    /// Take in what's been opened, or cleared, as another window saved it: each window keeps
+    /// its own copy of this, and the last to save would otherwise undo the others.
+    pub fn merge_recent(&mut self, theirs: &Files) {
+        self.recent_since = self.recent_since.max(theirs.recent_since);
+        for o in &theirs.recent {
+            let key = o.path.to_lowercase();
+            match self.recent.iter_mut().find(|m| m.path.to_lowercase() == key) {
+                Some(mine) => mine.at = mine.at.max(o.at),
+                None => self.recent.push(o.clone()),
+            }
+        }
+        let since = self.recent_since;
+        self.recent.retain(|o| o.at >= since);
+        self.recent.sort_by(|a, b| b.at.cmp(&a.at));
+        self.recent.truncate(RECENT_FILES);
     }
 }
 
@@ -351,6 +447,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_come_first_by_name_unless_told_otherwise() {
+        // A settings file from before the choice existed gets the usual answer.
+        let s: Settings = serde_json::from_str(r#"{"files":{"sort":"modified"}}"#).unwrap();
+        assert_eq!(s.files.folders_first, FoldersFirst::ByName);
+        assert!(FoldersFirst::ByName.applies(FilesSort::Name));
+        for sort in [FilesSort::Modified, FilesSort::Kind, FilesSort::Size] {
+            assert!(!FoldersFirst::ByName.applies(sort));
+            assert!(FoldersFirst::Always.applies(sort));
+        }
+        assert!(!FoldersFirst::Never.applies(FilesSort::Name));
+        let s: Settings = serde_json::from_str(r#"{"files":{"folders_first":"always"}}"#).unwrap();
+        assert_eq!(s.files.folders_first, FoldersFirst::Always);
+    }
+
+    #[test]
+    fn dates_are_only_grouped_when_asked_and_sorted_by_date() {
+        let s: Settings = serde_json::from_str(r#"{"files":{"sort":"modified"}}"#).unwrap();
+        assert_eq!(s.files.group_dates, DateGroups::Off);
+        assert!(!DateGroups::Off.applies(FilesSort::Modified));
+        for groups in [DateGroups::Periods, DateGroups::Days] {
+            assert!(groups.applies(FilesSort::Modified));
+            assert!(!groups.applies(FilesSort::Name));
+        }
+        let s: Settings = serde_json::from_str(r#"{"files":{"group_dates":"days"}}"#).unwrap();
+        assert_eq!(s.files.group_dates, DateGroups::Days);
+    }
+
+    #[test]
     fn partial_files_fill_in_defaults() {
         let s: Settings = serde_json::from_str(r#"{"theme":"light","unknown":1}"#).unwrap();
         assert_eq!(s.theme, Theme::Light);
@@ -379,6 +503,38 @@ mod tests {
         assert_eq!(f.remembered("C:\\FOLDER 404").map(|v| v.view), Some(FilesView::Grid));
         let s: Settings = serde_json::from_str(r#"{"files":{"view":"grid"}}"#).unwrap();
         assert!(s.files.extensions && s.files.show_size && s.files.thumb == 96);
+    }
+
+    #[test]
+    fn opened_files_are_kept_newest_first_and_once() {
+        let mut f = Files::default();
+        for n in 0..RECENT_FILES as u64 + 5 {
+            f.opened(&format!("C:\\File {n}.txt"), n);
+        }
+        assert_eq!(f.recent.len(), RECENT_FILES);
+        assert_eq!(f.recent[0].at, RECENT_FILES as u64 + 4);
+        // Opened again, however it's spelled: it moves to the front rather than being listed twice.
+        f.opened("c:\\file 10.TXT", 99);
+        assert_eq!((f.recent.len(), f.recent[0].at), (RECENT_FILES, 99));
+        assert_eq!(f.recent.iter().filter(|o| o.path.to_lowercase() == "c:\\file 10.txt").count(), 1);
+        // Another window opened one of the same later, and one of its own.
+        let mut other = Files::default();
+        other.opened("C:\\File 10.txt", 150);
+        other.opened("C:\\Other.txt", 140);
+        f.merge_recent(&other);
+        assert_eq!(f.recent.iter().take(3).map(|o| o.at).collect::<Vec<_>>(), [150, 140, RECENT_FILES as u64 + 4]);
+        assert_eq!(f.recent.len(), RECENT_FILES);
+        f.clear_recent(120);
+        assert!(f.recent.is_empty() && f.recent_since == 120);
+        // A window that hasn't heard of the clearing doesn't bring the old ones back.
+        let mut stale = Files::default();
+        stale.opened("C:\\Old.txt", 100);
+        stale.opened("C:\\New.txt", 130);
+        stale.merge_recent(&f);
+        assert_eq!(stale.recent.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(), ["C:\\New.txt"]);
+        // Settings from before any of this still load.
+        let s: Settings = serde_json::from_str(r#"{"files":{"view":"grid"}}"#).unwrap();
+        assert!(s.files.recent.is_empty() && s.files.recent_since == 0);
     }
 
     #[test]

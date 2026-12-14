@@ -839,6 +839,12 @@ impl App {
             }
             return;
         };
+        // In the file browser's pane a file plays because it was selected, not because it was
+        // asked for, so it starts without its sound. The pane's sound button turns it on for
+        // that file; the pane saves no settings, so this goes no further.
+        if self.peek.as_ref().is_some_and(|p| p.pane) {
+            self.settings.muted = true;
+        }
         let (volume, muted) = (self.settings.volume as f64, self.settings.muted);
         match Player::open(path, &d3d, self.hwnd, true, volume, muted) {
             Ok(mut p) => {
@@ -3578,6 +3584,7 @@ impl App {
                 let mut doc = Doc::open(&path, kind, self.hwnd);
                 waits = kind == Kind::Pdf;
                 if let Some(peek) = &mut self.peek {
+                    doc.snug = peek.pane;
                     if let Some(&place) = peek.places.get(&path) {
                         doc.resume_at(place);
                     }

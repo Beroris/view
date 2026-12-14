@@ -124,7 +124,7 @@ fn peek_with(prop: windows::core::PCWSTR) -> Option<HWND> {
     peek_window().filter(|&h| unsafe { IsWindowVisible(h).as_bool() && !GetPropW(h, prop).is_invalid() })
 }
 
-fn peek_visible() -> bool {
+pub(crate) fn peek_visible() -> bool {
     peek_window().is_some_and(|h| unsafe { IsWindowVisible(h) }.as_bool())
 }
 
@@ -237,7 +237,9 @@ extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if typed && !held(VK_CONTROL) && !held(VK_MENU) {
                     LAST_TYPED.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
                 }
-                if (typed || moves) && peek_visible() {
+                // Only Explorer's selection is followed from here: View's own file browser
+                // shows the preview too, and keeps it in step itself.
+                if (typed || moves) && peek_visible() && explorer::explorer_in_front() {
                     post(WM_FOLLOW, 0);
                 }
             }
@@ -268,7 +270,7 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             f.anchor = anchor;
             f.path = None;
             if let Some(path) = explorer::selected_file(anchor) {
-                show(anchor, &path);
+                show(anchor, &path, 1000);
                 f.path = Some(path);
                 unsafe { SetTimer(Some(hwnd), TIMER_POLL, 300, None) };
             }
@@ -303,11 +305,15 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 return LRESULT(0);
             }
+            // Up over something else, such as View's file browser, it isn't Explorer's to change.
+            if !explorer::explorer_in_front() {
+                return LRESULT(0);
+            }
             // The selection can change by keyboard or by mouse; either way, show what's selected.
             let f = following();
             if let Some(path) = explorer::selected_file(f.anchor) {
                 if f.path.as_ref() != Some(&path) {
-                    show(f.anchor, &path);
+                    show(f.anchor, &path, 1000);
                     f.path = Some(path);
                 }
             }
@@ -330,8 +336,19 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+/// Take the preview window away, if it's up.
+pub(crate) fn hide() {
+    if let Some(peek) = peek_window() {
+        unsafe {
+            let _ = PostMessageW(Some(peek), WM_PEEK_HIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Show `path` in the preview window, starting the preview process if it isn't running.
-fn show(anchor: HWND, path: &std::path::Path) {
+/// `anchor` is the window it's shown over, and `wait` how many milliseconds a preview that's
+/// busy is waited on: it still gets what it was sent.
+pub(crate) fn show(anchor: HWND, path: &std::path::Path, wait: u32) {
     trace(&format!("space: {}", path.display()));
     if let Some(peek) = peek_window() {
         let text: Vec<u16> = format!("{}\n{}", anchor.0 as isize, path.display()).encode_utf16().collect();
@@ -339,7 +356,7 @@ fn show(anchor: HWND, path: &std::path::Path) {
         unsafe {
             let host = HWND(HOST.load(Ordering::Acquire) as *mut _);
             let mut result = 0usize;
-            let _ = SendMessageTimeoutW(peek, WM_COPYDATA, WPARAM(host.0 as usize), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut result));
+            let _ = SendMessageTimeoutW(peek, WM_COPYDATA, WPARAM(host.0 as usize), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, wait, Some(&mut result));
         }
         return;
     }

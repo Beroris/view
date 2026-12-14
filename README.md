@@ -123,7 +123,7 @@ cargo run --release -p view-core --example decodebench -- <files>   # timings fo
 bero-view --render <picture> <out.png>                         # draw one frame to a file with no window, with timings
 view.exe --decode-bench <files>                                # decode timings, written to %TEMP%\view-bench.txt
 set VIEW_TRACE=1                                               # startup and decode timings in %TEMP%\view-trace.txt
-node scripts/gen_icon.mjs                                      # redraw the icon
+node scripts/gen_icon.mjs                                      # redraw the icons
 ```
 
 ## Layout

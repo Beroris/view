@@ -1,5 +1,7 @@
 #include <winver.h>
 1 ICON "app.ico"
+// The file browser's window and taskbar button: a folder rather than the eye.
+2 ICON "files.ico"
 // The icons File Explorer shows for files View opens, drawn by scripts/gen_file_icons.mjs:
 // light pages from 10, dark from 30, in the order of FileIcon in src/filetypes.rs.
 10 ICON "files/light-picture.ico"

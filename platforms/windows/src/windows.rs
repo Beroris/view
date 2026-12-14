@@ -18,6 +18,7 @@ mod pdf;
 mod pick;
 mod popup;
 mod shell;
+mod shellwin;
 mod spacebar;
 mod text;
 mod thumbs;
@@ -47,6 +48,12 @@ fn main() {
     // From the installer: tell Windows about the file types View opens, or forget them again.
     if args.iter().any(|a| a == "--register") {
         filetypes::register(view_core::settings::Settings::load(&util::settings_file()).file_icons);
+        return;
+    }
+    // `--folders on` or `off`: have Windows open folders in this View, or give them back to
+    // File Explorer. What the switch in the file browser's settings does.
+    if let Some(i) = args.iter().position(|a| a == "--folders") {
+        filetypes::take_folders(args.get(i + 1).is_some_and(|a| a == "on"));
         return;
     }
     if args.iter().any(|a| a == "--unregister") {
@@ -87,6 +94,31 @@ fn main() {
     };
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
+    // `--folder <what>`: Windows opening a folder, when View is what opens them. Windows calls
+    // more things folders than are on a disk (This PC, Control Panel, the Recycle Bin): those
+    // are File Explorer's still.
+    if let Some(i) = args.iter().position(|a| a == "--folder") {
+        let asked = args.get(i + 1).cloned().unwrap_or_default();
+        let dir = filetypes::folder_asked(&asked);
+        if dir.is_dir() {
+            // Spelled the one way, so a file asked for in it later is known to be in it.
+            let dir = std::path::absolute(&dir).unwrap_or(dir);
+            // A browser window already on it comes forward, as File Explorer's would.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                if let Some(there) = shellwin::showing(&dir).filter(|&w| files::is_browser(w)) {
+                    if IsIconic(there).as_bool() {
+                        let _ = ShowWindow(there, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(there);
+                    return;
+                }
+            }
+            std::process::exit(files::run(Some(dir), settings));
+        }
+        filetypes::hand_to_explorer(&asked);
+        return;
+    }
     // The file browser: asked for, or handed a folder rather than a file.
     if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
         std::process::exit(files::run(path, settings));
