@@ -596,6 +596,7 @@ pub fn drag_out(path: &Path) -> bool {
 // ---- The file browser's menus ----
 
 /// An app that opens a kind of file, for the "Open with" list.
+#[derive(Clone)]
 pub struct Handler {
     pub name: String,
     handler: IAssocHandler,
@@ -610,6 +611,42 @@ impl Handler {
             let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(p.pcwstr(), None) else { return };
             let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
             let _ = self.handler.Invoke(&data);
+        }
+    }
+
+    /// What tells this app's icon from another's: where Windows says it is.
+    pub fn icon_at(&self) -> Option<(String, i32)> {
+        let (mut path, mut index) = (windows::core::PWSTR::null(), 0);
+        unsafe {
+            self.handler.GetIconLocation(&mut path, &mut index).ok()?;
+            let text = path.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(path.0 as *const _));
+            (!text.is_empty()).then_some((text, index))
+        }
+    }
+
+    /// The app's icon, `px` pixels square where it has one that size.
+    pub fn icon(&self, (path, index): &(String, i32), px: u32) -> Option<view_core::picture::Bitmap> {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        use windows::Win32::UI::WindowsAndMessaging::HICON;
+        use windows::core::Interface;
+        unsafe {
+            // An app from the Store keeps a picture rather than an icon, under a name only
+            // Windows can follow. Its entry in the list of apps has the icon made from it.
+            if path.starts_with('@') {
+                let id = self.handler.cast::<IObjectWithAppUserModelID>().ok()?.GetAppID().ok()?;
+                let name = format!("shell:AppsFolder\\{}", id.to_string().unwrap_or_default());
+                CoTaskMemFree(Some(id.0 as *const _));
+                let factory: IShellItemImageFactory = SHCreateItemFromParsingName(Wide::new(&name).pcwstr(), None).ok()?;
+                let hbm = factory.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY).ok()?;
+                let pixels = hbitmap_pixels(hbm);
+                let _ = DeleteObject(hbm.into());
+                return pixels;
+            }
+            let mut icon = HICON::default();
+            let got = SHDefExtractIconW(Wide::new(path).pcwstr(), *index, 0, Some(&mut icon), None, px);
+            if got.is_err() || icon.is_invalid() { None } else { crate::fileops::icon_pixels(icon) }
         }
     }
 }

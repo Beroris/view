@@ -16,12 +16,14 @@
 use crate::cmd::Cmd;
 use crate::gfx::{Gpu, Texture, rect};
 use crate::popup::{Entry, Mark};
-use crate::text::Text;
+use crate::text::{Align, Text};
 use crate::theme::{self, Palette, Rgb};
 use crate::util::{self, Wide};
 use crate::{fileops, shell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -396,13 +398,41 @@ enum Edit {
 enum Press {
     /// A file: dragged far enough, it's dragged out. `collapse` is for a press on one of several
     /// selected files, which only becomes the whole selection if it's let go without dragging.
-    Row { row: usize, x: f32, y: f32, collapse: bool, plain: bool },
+    /// With `around`, dragging draws a box from here instead: the press was beside the file's
+    /// name, on one that wasn't selected.
+    Row { row: usize, x: f32, y: f32, collapse: bool, plain: bool, around: Option<Around> },
+    /// The space between files, or beside their names: dragging draws a box, and selects what
+    /// it touches.
+    Box(Boxed),
     /// The preview pane's edge, to make it wider or narrower.
     Divider,
     /// The scroll bar's thumb, held this far below its top.
     Thumb { grab: f32 },
     /// The text box, to select by dragging.
     Field,
+}
+
+/// Icons of the apps in "Open with": where each is kept, how big it was wanted, and the icon.
+type AppIcons = Rc<RefCell<HashMap<((String, i32), u32), Option<Rc<Bitmap>>>>>;
+
+/// What was selected before a box was started, and what the box does to it.
+struct Around {
+    before: HashSet<PathBuf>,
+    /// Ctrl: what's in the box is turned over, selected if it wasn't and not if it was. Without
+    /// it, it's added to what there was.
+    toggle: bool,
+}
+
+/// A box being drawn over the files.
+struct Boxed {
+    /// The corner it was started from, with the list scrolled to its top, so that it stays on
+    /// the same file as the list scrolls.
+    from: (f32, f32),
+    /// Where the mouse is, in the window.
+    to: (f32, f32),
+    /// The mouse has gone far enough for it to be a box and not a click.
+    drawn: bool,
+    around: Around,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -636,6 +666,37 @@ impl Geo {
         (at < b.len).then_some(b.first + at)
     }
 
+    /// The rows a box touches, in runs. The box is where it would be with the list scrolled to
+    /// its top, as `cell` gives a row for a scroll of nothing. A tile counts from the edge of
+    /// its picture and name, so a box started between two doesn't take one at once.
+    fn within(&self, r: &D2D_RECT_F) -> Vec<std::ops::Range<usize>> {
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        for b in &self.bands {
+            let (ix, iy) = if b.cards { (4.0 * self.s, 4.0 * self.s) } else if self.grid { (12.0 * self.s, 8.0 * self.s) } else { (0.0, 0.0) };
+            // Which lines, or columns, of this band come between two edges: the first, and one
+            // past the last.
+            let span = |from: f32, to: f32, start: f32, size: f32, inset: f32, n: usize| {
+                let first = ((from - start + inset) / size).floor().max(0.0) as usize;
+                let last = ((to - start - inset) / size).floor() + 1.0;
+                (first, (last.max(0.0) as usize).min(n))
+            };
+            let (l0, l1) = span(r.top, r.bottom, self.list.top + self.pad_top + b.top + self.head, b.row_h, iy, b.lines());
+            let (c0, c1) = span(r.left, r.right, self.list.left + self.pad_x, b.cell_w, ix, b.cols);
+            if c0 >= c1 {
+                continue;
+            }
+            for line in l0..l1 {
+                let (from, to) = (b.first + line * b.cols + c0, b.first + (line * b.cols + c1).min(b.len));
+                match out.last_mut() {
+                    _ if from >= to => {}
+                    Some(last) if last.end == from => last.end = to,
+                    _ => out.push(from..to),
+                }
+            }
+        }
+        out
+    }
+
     /// The rows at least partly in view.
     fn visible(&self, scroll: f32) -> std::ops::Range<usize> {
         // The start of the line this far down, or with `past` the end of it.
@@ -744,6 +805,8 @@ pub struct Browser {
     rename_all: Vec<PathBuf>,
     /// The apps in the "Open with" list last shown.
     handlers: Vec<shell::Handler>,
+    /// Their icons, by where each is kept and how big it was wanted.
+    app_icons: AppIcons,
     /// The settings, while their tab is the one showing.
     prefs: more::Prefs,
     /// A menu the wheel put away, fading out, and how far down the list was when it did if
@@ -1352,6 +1415,10 @@ impl Browser {
         self.error = None;
         self.select_after = select;
         self.scroll_after = Some(scroll);
+        // A box was over the files that were here.
+        if matches!(self.press, Some(Press::Box(_))) {
+            self.press = None;
+        }
         self.rename_after = false;
         self.file_icons.clear();
         self.icon_asked.clear();
@@ -2396,9 +2463,14 @@ impl Browser {
             }
             self.hover = self.hit(pt.x as f32, pt.y as f32);
         }
+        let mut moving = self.box_scroll(dt);
+        self.box_select();
         let mut fades = std::mem::take(&mut self.fades);
         fades.begin(dt, self.motion);
-        let mut moving = draw::paint(self, &gpu, &mut fades, dt);
+        let scrolled = self.scroll_shown;
+        moving |= draw::paint(self, &gpu, &mut fades, dt);
+        // What the box touches is worked out from where the list had got to: once more, then.
+        moving |= self.scroll_shown != scrolled && self.boxed().is_some();
         moving |= fades.end();
         // A menu the wheel put away goes with the list, and is gone in a twentieth of a second.
         let (ms, at) = (self.fade_ms(), self.scroll_shown.round());
@@ -2650,6 +2722,11 @@ impl Browser {
                     }
                     return;
                 }
+                // Beside a file's name there's nothing of the file to take hold of, so dragging
+                // from there draws a box, unless it's selected already. In a list of places,
+                // which can't be dragged out, it does wherever it starts.
+                let toggle = ctrl;
+                let around = (self.virtual_dir() || (!self.on_file(row, x, y) && (ctrl || !self.selected.contains(&item)))).then(|| Around { before: if ctrl || shift { self.selection().into_iter().collect() } else { HashSet::new() }, toggle });
                 let mut collapse = false;
                 if ctrl {
                     if !self.selected.remove(&item) {
@@ -2665,16 +2742,111 @@ impl Browser {
                 } else {
                     self.select_only(row);
                 }
-                self.press = Some(Press::Row { row, x, y, collapse, plain: !ctrl && !shift });
+                self.press = Some(Press::Row { row, x, y, collapse, plain: !ctrl && !shift, around });
                 unsafe { SetCapture(self.hwnd) };
             }
-            Some(Hit::List) | None => {
+            Some(Hit::List) => {
+                if !ctrl && !shift {
+                    self.selected.clear();
+                }
+                let around = Around { before: self.selection().into_iter().collect(), toggle: ctrl };
+                self.press = Some(Press::Box(Boxed { from: (x, y + self.scroll_shown), to: (x, y), drawn: false, around }));
+                unsafe { SetCapture(self.hwnd) };
+            }
+            None => {
                 if !ctrl && !shift {
                     self.selected.clear();
                 }
             }
         }
         self.invalidate();
+    }
+
+    /// Whether a point in a row is on the file itself, its icon or its name, and not on the
+    /// empty space beside them.
+    fn on_file(&self, row: usize, x: f32, y: f32) -> bool {
+        let g = self.geo();
+        let px = |d: f32| (d * g.s).round();
+        let b = g.band(row);
+        if b.cards {
+            return true;
+        }
+        let c = g.cell(row, self.scroll_shown.round());
+        let wide = |size: f32| {
+            let name = self.shown_name(&self.items[self.rows[row]]);
+            self.text.format(px(size), 400, Align::Left, false).and_then(|f| self.text.layout(name, &f, 10_000.0, 100.0)).map_or(0.0, |l| Text::size(&l).0)
+        };
+        if g.grid {
+            let mid = (c.left + c.right) / 2.0;
+            let picture = c.top + px(10.0) + g.thumb;
+            let half = if y < picture + px(3.0) { g.thumb / 2.0 } else { (wide(12.0) / 2.0 + px(4.0)).min(g.cell_w / 2.0 - px(8.0)) };
+            return y >= c.top + px(10.0) && y < picture + px(28.0) && (x - mid).abs() <= half;
+        }
+        let left = c.left + if g.row_h < px(30.0) { px(36.0) } else { px(42.0) };
+        x < (left + wide(13.0) + px(6.0)).min(g.name_right())
+    }
+
+    /// The box being drawn, if there is one: where it is in the window.
+    fn boxed(&self) -> Option<D2D_RECT_F> {
+        let Some(Press::Box(Boxed { from, to, drawn: true, .. })) = &self.press else { return None };
+        let l = self.geo().list;
+        // Held to the list, though the mouse can be dragged off it.
+        let (x, y) = (to.0.clamp(l.left, l.right), to.1.clamp(l.top, l.bottom));
+        let (x0, y0) = (from.0, from.1 - self.scroll_shown);
+        Some(D2D_RECT_F { left: x0.min(x), top: y0.min(y), right: x0.max(x), bottom: y0.max(y) })
+    }
+
+    /// Select what the box touches, with what was selected before it. What was is kept by path,
+    /// since the files can be read again while it's being drawn.
+    fn box_select(&mut self) {
+        let Some(mut r) = self.boxed() else { return };
+        r.top += self.scroll_shown;
+        r.bottom += self.scroll_shown;
+        let inside = self.geo().within(&r);
+        let Some(Press::Box(Boxed { from, to, around, .. })) = &self.press else { return };
+        let mut now: HashSet<usize> = if around.before.is_empty() { HashSet::new() } else { self.rows.iter().copied().filter(|&i| around.before.contains(&self.items[i].path)).collect() };
+        for row in inside.iter().cloned().flatten() {
+            let Some(&item) = self.rows.get(row) else { continue };
+            if !now.insert(item) && around.toggle {
+                now.remove(&item);
+            }
+        }
+        // The keyboard is left at the end the mouse is at, so Shift and the arrows go on from it.
+        if let (Some(first), Some(last)) = (inside.first().map(|r| r.start), inside.last().map(|r| r.end - 1)) {
+            let (start, end) = if to.1 + self.scroll_shown < from.1 { (last, first) } else { (first, last) };
+            self.anchor = self.rows.get(start).copied();
+            self.focus = self.rows.get(end).copied();
+        }
+        self.selected = now;
+    }
+
+    /// With the mouse held above or below the list, the list scrolls, faster the further off it
+    /// is. True if it did.
+    fn box_scroll(&mut self, dt: f32) -> bool {
+        let Some(Press::Box(Boxed { to, drawn: true, .. })) = &self.press else { return false };
+        let g = self.geo();
+        let off = if to.1 < g.list.top { to.1 - g.list.top } else { (to.1 - g.list.bottom).max(0.0) };
+        if off == 0.0 {
+            return false;
+        }
+        let speed = (off.abs() * 14.0).clamp(160.0 * g.s, 2600.0 * g.s) * off.signum();
+        let was = self.scroll;
+        self.scroll = (self.scroll + speed * dt).clamp(0.0, g.max_scroll());
+        self.scroll != was
+    }
+
+    /// Put the box away and the selection back to what it was. False if there wasn't one.
+    fn box_drop(&mut self) -> bool {
+        if !matches!(self.press, Some(Press::Box(Boxed { drawn: true, .. }))) {
+            return false;
+        }
+        if let Some(Press::Box(b)) = self.press.take() {
+            self.selected = self.rows.iter().copied().filter(|&i| b.around.before.contains(&self.items[i].path)).collect();
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        true
     }
 
     fn drag_thumb(&mut self, g: &Geo, track: D2D_RECT_F, thumb_h: f32, y: f32, grab: f32) {
@@ -2708,6 +2880,28 @@ impl Browser {
                 self.settings.files.preview_width = width as u32;
                 return self.invalidate();
             }
+            Some(Press::Box(_)) => {
+                let far = 4.0 * self.scale();
+                let scroll = self.scroll_shown;
+                if let Some(Press::Box(b)) = &mut self.press {
+                    b.to = (x, y);
+                    b.drawn |= (x - b.from.0).abs() > far || (y + scroll - b.from.1).abs() > far;
+                }
+                self.hover = None;
+                return self.invalidate();
+            }
+            Some(Press::Row { x: x0, y: y0, around: Some(_), .. }) => {
+                let far = 4.0 * self.scale();
+                if (x - x0).abs() > far || (y - y0).abs() > far {
+                    let from = (x0, y0 + self.scroll_shown);
+                    if let Some(Press::Row { around: Some(around), .. }) = self.press.take() {
+                        self.press = Some(Press::Box(Boxed { from, to: (x, y), drawn: true, around }));
+                    }
+                    self.hover = None;
+                    self.invalidate();
+                }
+                return;
+            }
             Some(Press::Row { x: x0, y: y0, .. }) => {
                 let far = 6.0 * self.scale();
                 if ((x - x0).abs() > far || (y - y0).abs() > far) && !self.virtual_dir() {
@@ -2716,6 +2910,12 @@ impl Browser {
                         let _ = ReleaseCapture();
                     }
                     let paths = self.selection();
+                    // A test's mouse has no button down: a real drag would drop the files at
+                    // once, wherever the actual pointer happened to be.
+                    #[cfg(debug_assertions)]
+                    if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+                        return self.say(&format!("Would drag {}", paths.len()));
+                    }
                     self.dragging = true;
                     fileops::drag(&paths);
                     self.dragging = false;
@@ -2734,11 +2934,16 @@ impl Browser {
     }
 
     fn on_mouse_up(&mut self) {
+        // Where the mouse was let go counts, whether or not it's been drawn yet.
+        self.box_select();
         // Taken first: letting the mouse go tells this window it's lost it, there and then,
         // which forgets the press.
         let press = self.press.take();
         unsafe {
             let _ = ReleaseCapture();
+        }
+        if matches!(press, Some(Press::Box(_))) {
+            self.invalidate();
         }
         if let Some(Press::Row { row, collapse, plain, .. }) = press {
             if collapse {
@@ -2952,7 +3157,19 @@ impl Browser {
                 entries.push(item("Show in View", "", Act::Preview, true));
                 // The apps Windows suggests for it, listed here rather than behind a dialog.
                 self.handlers = shell::handlers(path);
-                let mut apps: Vec<Entry> = self.handlers.iter().enumerate().map(|(i, h)| item(&h.name, "", Act::OpenWithApp(i), true)).collect();
+                let size = (crate::popup::PICTURE * self.scale()).round() as u32;
+                let mut apps: Vec<Entry> = Vec::new();
+                for (i, h) in self.handlers.iter().enumerate() {
+                    let (app, icons) = (h.clone(), self.app_icons.clone());
+                    let icon = move || {
+                        let since = Instant::now();
+                        let at = app.icon_at()?;
+                        let icon = icons.borrow_mut().entry((at, size)).or_insert_with_key(|(at, size)| app.icon(at, *size).map(Rc::new)).clone();
+                        util::trace(&format!("files: {}'s icon in {:.2} ms", app.name, since.elapsed().as_secs_f64() * 1000.0));
+                        icon
+                    };
+                    apps.push(Entry::Item { label: h.name.clone(), key: "", cmd: Cmd::Files(Act::OpenWithApp(i)), mark: Mark::Picture(Box::new(icon)), enabled: true });
+                }
                 if !apps.is_empty() {
                     apps.push(Entry::Separator);
                 }
@@ -3185,7 +3402,9 @@ impl Browser {
                 }
             }
             VK_ESCAPE => {
-                if self.peek_close() {
+                if self.box_drop() {
+                    // Let go of the box, not of what was selected before it.
+                } else if self.peek_close() {
                     // The preview was what Esc was for.
                 } else if !self.filter.is_empty() {
                     self.clear_filter();
@@ -3451,7 +3670,11 @@ impl Browser {
                 self.shell_select(*path, wp.0 as u32);
             }
             WM_LBUTTONUP => self.on_mouse_up(),
-            WM_CAPTURECHANGED => self.press = None,
+            WM_CAPTURECHANGED => {
+                if self.press.take().is_some() {
+                    self.invalidate();
+                }
+            }
             WM_RBUTTONUP => {
                 let (x, y) = point();
                 self.on_right_click(x, y);
@@ -3588,7 +3811,7 @@ impl Browser {
                 }
             }
             WM_DESTROY => unsafe {
-                taskbar_identity(self.hwnd, false);
+                util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
                 self.shell = None;
                 PostQuitMessage(0)
             },
@@ -3633,51 +3856,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// The browser's taskbar ID. View's shortcuts are left without one: a shortcut that carried it
-/// would lend the browser's button its own icon, the eye.
-const APP_ID: &str = "Beroris.View.Files";
-
-/// Give the browser a taskbar button of its own, apart from the viewer's, with the folder icon
-/// however the taskbar groups its buttons, and so that pinning it pins `view.exe --files`.
-/// `on` false takes it off again, as Windows asks before the window goes.
-fn taskbar_identity(hwnd: HWND, on: bool) {
-    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
-    use windows::Win32::System::Variant::VT_LPWSTR;
-    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-    use windows::Win32::UI::Shell::SHStrDupW;
-    // System.AppUserModel: RelaunchCommand 2, RelaunchIconResource 3, RelaunchDisplayNameResource 4, ID 5.
-    let key = |pid| PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid };
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = exe.to_string_lossy();
-    // The relaunch details go before the ID, which the taskbar reads them by; off, the ID goes first.
-    let mut values = vec![(2, format!("\"{exe}\" --files")), (3, format!("{exe},-2")), (4, "View".to_string()), (5, APP_ID.to_string())];
-    if !on {
-        values.reverse();
-    }
-    unsafe {
-        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
-        for (pid, text) in values {
-            // The taskbar only takes these as VT_LPWSTR, which PROPVARIANT's own From makes as BSTR.
-            let mut value = PROPVARIANT::default();
-            if on {
-                let Ok(copy) = SHStrDupW(Wide::new(&text).pcwstr()) else { return };
-                value = PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 { vt: VT_LPWSTR, Anonymous: PROPVARIANT_0_0_0 { pwszVal: copy }, ..Default::default() }) } };
-            }
-            let _ = store.SetValue(&key(pid), &value);
-        }
-    }
-}
-
-/// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
-/// closed. Returns the process's exit code.
 /// Whether a window is a file browser's.
 pub fn is_browser(hwnd: HWND) -> bool {
     let mut name = [0u16; 32];
     let n = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
-    String::from_utf16_lossy(&name[..n]) == "View.Files"
+    String::from_utf16_lossy(&name[..n]) == CLASS
 }
 
+/// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
+/// closed. Returns the process's exit code.
 pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
+    util::taskbar_process(util::Taskbar::Files);
     // The slow part of starting, begun first and done alongside the rest.
     let d3d = std::thread::Builder::new().name("gpu".into()).spawn(crate::gfx::create_d3d).expect("thread");
     unsafe {
@@ -3708,7 +3897,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     // Where the browser was last time, not where a photo was.
     let (r, maximized) = crate::app::initial_rect(&Settings { placement: settings.files.placement, ..settings.clone() });
     let Ok(hwnd) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class.pcwstr(), Wide::new("View").pcwstr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(instance.into()), None) }) else { return 1 };
-    taskbar_identity(hwnd, true);
+    util::taskbar_identity(hwnd, util::Taskbar::Files, true);
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
     unsafe { DragAcceptFiles(hwnd, true) };
@@ -3759,6 +3948,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         select_next: None,
         rename_all: Vec::new(),
         handlers: Vec::new(),
+        app_icons: AppIcons::default(),
         prefs: more::Prefs::default(),
         fading: None,
         sheet: None,
@@ -3911,6 +4101,30 @@ mod tests {
         // Down off the cards is the first row; up from it, the last line of cards.
         assert_eq!((g.step(3, 1), g.step(4, 1), g.step(5, -1), g.step(7, 1)), (4, 5, 4, 7));
         assert_eq!((g.lead(1), g.lead(3), g.lead(5), g.lead(6)), (30.0, 0.0, 30.0, 0.0));
+    }
+
+    #[test]
+    fn a_box_takes_the_rows_it_touches() {
+        let at = |left: f32, top: f32, right: f32, bottom: f32| D2D_RECT_F { left, top, right, bottom };
+        // Rows of 50 from 110 down, and nothing under the last.
+        let g = laid_out(&[4], 1, 0.0);
+        assert_eq!(g.within(&at(20.0, 165.0, 30.0, 215.0)), vec![1..3]);
+        assert_eq!(g.within(&at(20.0, 165.0, 20.0, 165.0)), vec![1..2]);
+        assert!(g.within(&at(20.0, 320.0, 30.0, 900.0)).is_empty());
+        assert_eq!(g.within(&at(20.0, 0.0, 30.0, 900.0)), vec![0..4]);
+        assert!(g.within(&at(20.0, 0.0, 30.0, 90.0)).is_empty());
+        assert!(g.within(&at(200.0, 0.0, 300.0, 900.0)).is_empty());
+        // Tiles 100 by 50, three across: whole lines run together, parts of lines don't, and
+        // the space between two tiles is neither's.
+        let g = laid_out(&[8], 3, 0.0);
+        assert_eq!(g.within(&at(50.0, 130.0, 150.0, 180.0)), vec![0..2, 3..5]);
+        assert_eq!(g.within(&at(0.0, 130.0, 400.0, 230.0)), vec![0..8]);
+        assert!(g.within(&at(250.0, 230.0, 260.0, 240.0)).is_empty());
+        assert!(g.within(&at(105.0, 130.0, 115.0, 140.0)).is_empty());
+        // Under headings, a heading takes nothing.
+        let g = laid_out(&[2, 3], 1, 30.0);
+        assert!(g.within(&at(20.0, 245.0, 30.0, 265.0)).is_empty());
+        assert_eq!(g.within(&at(20.0, 195.0, 30.0, 275.0)), vec![1..3]);
     }
 
     #[test]

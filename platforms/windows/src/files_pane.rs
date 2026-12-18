@@ -179,8 +179,9 @@ impl Browser {
             }
             return;
         }
+        // A box on its way past one file isn't a file chosen to look at.
         let target = match self.selected.len() {
-            1 if !self.virtual_dir() || self.home() => self.selected.iter().next().map(|&i| &self.items[i]).filter(|it| it.special.is_none()).map(|it| it.path.clone()),
+            1 if self.boxed().is_none() && (!self.virtual_dir() || self.home()) => self.selected.iter().next().map(|&i| &self.items[i]).filter(|it| it.special.is_none()).map(|it| it.path.clone()),
             _ => None,
         };
         if target != self.pane.want {

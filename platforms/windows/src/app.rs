@@ -3497,6 +3497,7 @@ impl App {
                 None
             }
             WM_DESTROY => {
+                crate::util::taskbar_identity(self.hwnd, crate::util::Taskbar::Viewer, false);
                 // Saves can't be undone once the window's gone: the copies kept for that go.
                 for u in &self.undo {
                     if let Undo::Save { before, .. } = u {
@@ -4718,6 +4719,10 @@ pub fn create(start: Start) -> Option<HWND> {
     }
     .ok()?;
     trace("window created");
+    // The ones with a taskbar button: the main window, and a file in a window of its own.
+    if start.standalone || (start.peek.is_none() && !start.pane) {
+        crate::util::taskbar_identity(hwnd, crate::util::Taskbar::Viewer, true);
+    }
     style_frame(hwnd, &palette);
     unsafe { DragAcceptFiles(hwnd, true) };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);

@@ -7,11 +7,12 @@
 
 use crate::app::App;
 use crate::cmd::Cmd;
-use crate::gfx::{Gpu, rect};
+use crate::gfx::{Gpu, Texture, rect};
 use crate::text::{Align, Text};
 use crate::theme::{Palette, Rgb};
 use crate::util::Wide;
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -20,6 +21,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
+use view_core::picture::Bitmap;
 
 pub enum Mark {
     None,
@@ -27,6 +29,9 @@ pub enum Mark {
     Tick,
     /// A dot, for the chosen one of several.
     Dot,
+    /// A picture of what the line is for: an app's icon. Asked for when the menu the line is
+    /// in opens, so a submenu's cost nothing until it's looked at.
+    Picture(Box<dyn Fn() -> Option<Rc<Bitmap>>>),
 }
 
 pub enum Entry {
@@ -54,6 +59,8 @@ const RIGHT: f32 = 14.0;
 const ARROW: f32 = 22.0;
 const TEXT: f32 = 13.0;
 const KEY: f32 = 12.0;
+/// How big a line's picture is.
+pub const PICTURE: f32 = 16.0;
 
 const CLASS: &str = "View.Menu";
 
@@ -69,6 +76,8 @@ struct Level {
     path: Vec<usize>,
     /// Top and height of each entry, in pixels from the window's top.
     rows: Vec<(f32, f32)>,
+    /// Each entry's picture, ready to draw, for those that have one.
+    pictures: Vec<Option<Texture>>,
     hover: Option<usize>,
     /// On screen.
     rect: RECT,
@@ -76,6 +85,7 @@ struct Level {
 
 impl Drop for Level {
     fn drop(&mut self) {
+        self.pictures.clear();
         self.gpu = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -295,7 +305,14 @@ impl Menu<'_> {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         }
         let gpu = Gpu::new(hwnd, self.d3d, w as u32, h as u32).ok();
-        let level = Level { hwnd, gpu, path, rows, hover: None, rect: RECT { left, top, right: left + w, bottom: top + h } };
+        let pictures = list
+            .iter()
+            .map(|e| match e {
+                Entry::Item { mark: Mark::Picture(find), .. } => gpu.as_ref()?.upload(&*find()?),
+                _ => None,
+            })
+            .collect();
+        let level = Level { hwnd, gpu, path, rows, pictures, hover: None, rect: RECT { left, top, right: left + w, bottom: top + h } };
         self.levels.push(level);
         let i = self.levels.len() - 1;
         self.paint(i);
@@ -336,6 +353,13 @@ impl Menu<'_> {
                     match mark {
                         Mark::Tick => glyph(text, gpu, '\u{E73E}', mark_box, px(12.0), ink, a),
                         Mark::Dot => gpu.fill_circle((mark_box.left + mark_box.right) / 2.0, top + h / 2.0, px(3.5), ink.d2d(a)),
+                        Mark::Picture(_) => {
+                            if let Some(t) = &level.pictures[n] {
+                                let size = px(PICTURE);
+                                let (x, y) = (((mark_box.left + mark_box.right - size) / 2.0).round(), (top + (h - size) / 2.0).round());
+                                gpu.draw_texture_round(t, rect(x, y, size, size), 0.0, a);
+                            }
+                        }
                         Mark::None => {}
                     }
                     line(text, gpu, label, rect(px(GUTTER), top, w - px(GUTTER), h), px(TEXT), Align::Left, ink, a);

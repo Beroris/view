@@ -739,6 +739,12 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             gpu.fill(rect(at, ((line.top + line.bottom) / 2.0).round(), line.right - at, 1.0), c.edge.d2d(c.line));
         }
     }
+    // The box being dragged over the files, in the selection's colour.
+    if let Some(r) = b.boxed() {
+        let r = D2D_RECT_F { left: r.left.round(), top: r.top.round(), right: r.right.round(), bottom: r.bottom.round() };
+        gpu.fill_round(r, px(3.0), c.accent.d2d(if c.dark { 0.14 } else { 0.10 }));
+        gpu.stroke_round(r, px(3.0), 1.0, c.accent.d2d(0.75));
+    }
     if veil > 0.0 {
         // Clear of the panel's rounded corner, which the grid starts right under.
         gpu.fill(D2D_RECT_F { top: g.list.top + if g.grid { px(8.0) } else { 0.0 }, left: g.list.left + 1.0, ..g.list }, c.content.d2d(veil));

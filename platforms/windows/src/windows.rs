@@ -123,6 +123,8 @@ fn main() {
     if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
         std::process::exit(files::run(path, settings));
     }
+    // Everything from here on is the viewer, which is an app of its own on the taskbar.
+    util::taskbar_process(util::Taskbar::Viewer);
     // A model, a document, text or a font: shown the way the preview shows them, in a window of
     // its own. The main window is for pictures and what plays.
     let standalone = peek.is_none() && path.as_deref().is_some_and(app::shows_on_its_own);

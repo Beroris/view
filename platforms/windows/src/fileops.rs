@@ -336,7 +336,7 @@ pub fn shares(server: &str) -> Result<Vec<String>, String> {
 }
 
 /// An icon handle's pixels, as premultiplied BGRA. The handle is destroyed.
-fn icon_pixels(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Bitmap> {
+pub fn icon_pixels(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Bitmap> {
     use windows::Win32::Graphics::Gdi::DeleteObject;
     unsafe {
         let mut info = ICONINFO::default();

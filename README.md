@@ -2,7 +2,7 @@
 
 # View
 
-A fast viewer for Windows: photos first, and videos and music too. Double-click a photo and it's there, sharp, before you've let go of the mouse. Arrow keys flip through the folder with no wait, because the next pictures are already decoded. Select a file in File Explorer and press Space to see it, like Quick Look on a Mac. Nothing phones home, and the whole thing is one small exe.
+A fast viewer for Windows: photos first, and videos and music too. Double-click a photo and it's there, sharp, before you've let go of the mouse. Arrow keys flip through the folder with no wait, because the next pictures are already decoded. Select a file in File Explorer and press Space to see it, like Quick Look on a Mac. It has a file browser of its own too, for when File Explorer feels like a lot. Nothing phones home, and the whole thing is one small exe.
 
 ## What it does
 
@@ -24,6 +24,22 @@ A fast viewer for Windows: photos first, and videos and music too. Double-click 
 - **The picture gets the window.** No title bar: the name and window buttons float over the top of the photo, the tools sit in a frosted-glass bar at the bottom, and the arrows only appear when the mouse nears a side. All of it fades when the mouse rests, and Tab hides it altogether. One picture fades into the next. Light, dark or Windows' own theme, in your Windows accent colour.
 - **Space to preview, in File Explorer.** Turn it on in the installer or in View's menu (Options), then select any file in Explorer or on the desktop and press Space. Pictures open in a window sized to them, videos at a size you can watch, and songs play with their cover. PDFs show their pages, Markdown is laid out like a page, code and JSON are coloured, and CSV files show as a table. SVG files show as the picture they draw, sharp at any zoom (Ctrl and the wheel, or + and −); like Markdown and web pages, they have a Visual and Text switch at the top for seeing the code instead. PowerPoint slides show as they look, with their layouts, theme colours and fonts, pictures, tables and shapes; Word and Excel files show their text and tables; archives (zip, 7z, RAR, and tar on its own or packed with gzip, bzip2, xz or Zstandard) show their folders, which open with a click, fonts show their letters at several sizes, and folders show how many files they hold, how big they are, and a few of their pictures. Pages and text glide when you scroll. Select text by dragging, in PDFs too (double-click picks a word, and holding the mouse past the edge carries on down the document), then copy it with Ctrl+C or the Copy button. Hold Alt and drag to move a zoomed-in PDF or drawing about by hand; zoomed out, a PDF sits in the middle of the window, and you can scroll up until its first page does too. Over a page, the name at the top gets out of the way, and comes back when the mouse is near it. Ctrl+F finds text (F3 or Enter for the next match; the box takes clicks, drags, double-clicks, Shift with the arrows, Ctrl+A, cut and paste like any other), and Ctrl+G, or clicking the page number, goes to a page. Scanned PDFs with no text in them are read with Windows' text recognition, so you can find and select their text too. Each document opens where you left it. 3D models (STL, 3MF, OBJ, STEP parts and assemblies from CAD programs, glTF and GLB, FBX, PLY, OFF, 3DS, COLLADA, AMF, VRML and X3D) show in 3D with their size in millimetres: drag to turn them, Shift+drag or the middle button to move them, and scroll to zoom in on the spot under the mouse; double-click sets them straight again. Their toolbar steps through the front, right, top and left views, draws them solid, with their triangles' edges, or as a see-through wireframe, switches between perspective and orthographic, and turns them like a turntable. The ruler measures: click two points on the model (it snaps to corners) for the distance between them in millimetres, with how far apart they are along each axis; Ctrl+C copies it. A model lying on its back stands up with Up axis in the right-click menu (Z, Y or X up), or U: SolidWorks, Inventor and Creo draw Y up, while slicers and most others use Z. For STEP, STL, OBJ and the other kinds of file that don't say which way is up, View remembers your pick for every file of that kind. In a window of their own, the arrows turn them (Shift moves them), 1, 3 and 7 show the front, right and top (Ctrl for the opposite side), 0 or Home goes back, and W, P, U, M and Space are the shading, the projection, the up axis, measuring and the turntable. Other files show their thumbnail, type, size and date. Space or Esc closes it, and the arrow keys move to the next file with the preview following. It closes when you click away, like a pop-up; or, picked in Options, it stays open on top of everything, or stays open like any other window that comes back up with Explorer. Kept open, it can be dragged by its top edge. It's a tiny helper that starts when you sign in (about 2 MB of memory, no CPU while you're not pressing keys), and it's off unless you turn it on.
 - **Big and broken files are safe.** A 384-megapixel PNG opens in under half a second at screen size. Files that are cut short show what's there; files that aren't images, or say they're impossibly large, get a plain message instead of a crash.
+
+## The file browser
+
+"View" in the Start menu opens a file browser. It's there for the times File Explorer feels heavy: it's quick, stays out of the way, and is the same small exe. Opening a file still opens the viewer.
+
+- **Home.** Your folders and drives as cards, the folders you've pinned, and the files you opened lately.
+- **A list or a grid of thumbnails**, with your places, pinned folders, drives and the network down the side. Sort by name, date, type or size, group by date like File Explorer does, and let each folder keep its own view if you like. Folder sizes can be shown, and sorted by.
+- **Tabs.** Ctrl+T for a new one, a middle click to open a folder in one, Ctrl+Shift+T to bring back the one you just closed. Each tab keeps its own history, place and search.
+- **Just type to search.** It looks through the open folder and everything below it, on every core. `kind:image` or `kind:video` narrows it down, `*` and `?` match whole names, and if [Everything](https://www.voidtools.com) is running, View asks it instead and the answer is instant.
+- **A preview pane** on the right (Alt+P) that is View itself, so it shows everything the viewer does: photos, video, PDFs, documents, code and 3D models. Space pops the file up in a preview window, as it does in File Explorer.
+- **The usual file work.** Copy, cut, paste, duplicate, rename (several at once too), delete, new folders and files, zip and extract. Ctrl+Z undoes renames, moves, copies, deletes and new files. Drag files onto a folder or a tab: they move within a drive and copy to another, with Ctrl and Shift to say otherwise. Drag a box around files to select them.
+- **One right-click menu**, as a plain list in the Windows 10 style, with "Open with" and its apps, copy path, compress and extract. "More options…" brings up Windows' own menu, with other apps' entries.
+- **Settings in a tab** (Ctrl+,), and F1 for every key.
+- **Open folders in View** (Settings, General). Turn it on and folders opened from other apps come to View instead of File Explorer, and "Show in folder" in a browser opens the folder with the file selected. It's off unless you turn it on, and turning it off, or uninstalling, gives folders back to File Explorer. Win+E and Windows' own Open and Save dialogs stay with File Explorer.
+
+It has its own button on the taskbar, with a folder for an icon, so folders and open files don't pile into one.
 
 ## Formats
 
@@ -76,9 +92,27 @@ If a codec is missing, View says which extension to install instead of failing q
 | Mouse back / forward buttons | Previous / next image |
 | Right-click, Menu key | Everything else: sorting, appearance and options |
 
+In the file browser, F1 lists every key. The ones worth knowing first:
+
+| Key | What it does |
+|---|---|
+| Enter / Space | Open / preview |
+| Backspace, Alt+Left / Alt+Right, Alt+Up | Back, forward, up a folder |
+| Any letters | Search this folder and the ones below |
+| Ctrl+T / Ctrl+W / Ctrl+Shift+T | New tab / close tab / reopen the closed one |
+| Ctrl+N | New window |
+| Ctrl+C / Ctrl+X / Ctrl+V, Ctrl+D | Copy / cut / paste, duplicate |
+| F2, Delete, Shift+Delete | Rename, delete, delete for good |
+| Ctrl+Z | Undo |
+| Ctrl+Shift+N | New folder |
+| Ctrl+Shift+1 / Ctrl+Shift+2 | Details / grid |
+| Alt+P | Preview pane |
+| Ctrl+H | Hidden files |
+| Ctrl+, | Settings |
+
 ## Install
 
-Download **View-&lt;version&gt;-Setup.exe** from [Releases](https://github.com/Beroris/view/releases/latest) and run it. It installs for you only, so it doesn't ask for admin rights. It adds View to the Start menu and to "Open with" for images. To make View the default, tick the last option in the installer, or go to Settings → Apps → Default apps → View. Uninstall it from Settings → Apps like any other app.
+Download **View-&lt;version&gt;-Setup.exe** from [Releases](https://github.com/Beroris/view/releases/latest) and run it. It installs for you only, so it doesn't ask for admin rights. It adds View to the Start menu, where it opens the file browser, and to "Open with" for the files it shows. To make View the default, tick the last option in the installer, or go to Settings → Apps → Default apps → View. Uninstall it from Settings → Apps like any other app.
 
 To run View without installing, download **View-&lt;version&gt;-Portable.exe** instead. Run it from anywhere, a USB stick included. It keeps its settings in a "View settings" folder beside itself rather than in your profile.
 
@@ -131,7 +165,7 @@ node scripts/gen_icon.mjs                                      # redraw the icon
 | Path | What |
 |---|---|
 | `crates/view-core` | Platform-neutral: folder scanning and natural sorting, zoom and pan, the decoded-image cache, EXIF orientation and metadata, colour profile names, settings, the GIF, WebP, APNG, HEIC and AVIF decoders, the 3D model readers (STL, 3MF, OBJ, STEP, glTF, FBX, PLY, OFF, 3DS, COLLADA, AMF, VRML and X3D), the PDF text reader (with decryption for PDFs that open without a password), the zip, 7z, RAR and tar listing, the SVG renderer, the Word and Excel readers, PowerPoint slides laid out with their layouts, masters and themes, and the text, Markdown and CSV parsing behind the previews, and the photo edits (crop, straighten, light and colour). No OS calls. |
-| `platforms/windows` | The Windows app: Win32, Direct2D on Direct3D 11, WIC for decoding and colour management, DirectWrite, Media Foundation for video and music, Windows' PDF renderer, and Direct3D for 3D models. |
+| `platforms/windows` | The Windows app, viewer and file browser: Win32, Direct2D on Direct3D 11, WIC for decoding and colour management, DirectWrite, Media Foundation for video and music, Windows' PDF renderer, and Direct3D for 3D models. |
 | `platforms/desktop` | `bero-view`, for Linux and macOS: winit for the window, every pixel decoded and drawn on the CPU across all cores. `packaging/bero-view.desktop` is the menu entry for Linux. |
 | `installer` | The setup wizard (Inno Setup), built by `scripts/package-windows.ps1`. |
 | `assets/fonts` | Geist, the interface font, built into the exe (SIL Open Font License; see `Geist-LICENSE.txt`). |
