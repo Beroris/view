@@ -64,8 +64,11 @@ Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescript
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "View images"
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "View images"; Tasks: desktopicon
+; View's shortcuts open its file browser; the viewer opens when a file is opened. They have the
+; browser's icon (the second in the exe) and its taskbar ID: Windows matches them to the browser's
+; windows either way, and the taskbar button takes the shortcut's icon over the window's own.
+Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"; IconFilename: "{app}\{#AppExe}"; IconIndex: 1; AppUserModelID: "Beroris.View.Files"
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"; IconFilename: "{app}\{#AppExe}"; IconIndex: 1; AppUserModelID: "Beroris.View.Files"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "View Space preview"; ValueData: """{app}\{#AppExe}"" --space-preview"; Tasks: spacepreview; Flags: uninsdeletevalue

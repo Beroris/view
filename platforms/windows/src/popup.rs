@@ -7,11 +7,13 @@
 
 use crate::app::App;
 use crate::cmd::Cmd;
-use crate::gfx::{Gpu, rect};
+use crate::gfx::{Gpu, Texture, rect};
 use crate::text::{Align, Text};
 use crate::theme::{Palette, Rgb};
 use crate::util::Wide;
 use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::*;
@@ -19,6 +21,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
+use view_core::picture::Bitmap;
 
 pub enum Mark {
     None,
@@ -26,6 +29,9 @@ pub enum Mark {
     Tick,
     /// A dot, for the chosen one of several.
     Dot,
+    /// A picture of what the line is for: an app's icon. Asked for when the menu the line is
+    /// in opens, so a submenu's cost nothing until it's looked at.
+    Picture(Box<dyn Fn() -> Option<Rc<Bitmap>>>),
 }
 
 pub enum Entry {
@@ -53,6 +59,8 @@ const RIGHT: f32 = 14.0;
 const ARROW: f32 = 22.0;
 const TEXT: f32 = 13.0;
 const KEY: f32 = 12.0;
+/// How big a line's picture is.
+pub const PICTURE: f32 = 16.0;
 
 const CLASS: &str = "View.Menu";
 
@@ -68,6 +76,8 @@ struct Level {
     path: Vec<usize>,
     /// Top and height of each entry, in pixels from the window's top.
     rows: Vec<(f32, f32)>,
+    /// Each entry's picture, ready to draw, for those that have one.
+    pictures: Vec<Option<Texture>>,
     hover: Option<usize>,
     /// On screen.
     rect: RECT,
@@ -75,6 +85,7 @@ struct Level {
 
 impl Drop for Level {
     fn drop(&mut self) {
+        self.pictures.clear();
         self.gpu = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -101,21 +112,90 @@ struct Menu<'a> {
     palette: Palette,
     s: f32,
     levels: Vec<Level>,
+    /// Turning the wheel puts the menu away, and is handed back for the window to scroll by.
+    wheel: bool,
+    /// The top menu's right edge goes where it was asked for, not its left.
+    hang_right: bool,
+}
+
+/// How a menu ended: with a line picked, with nothing, or with the wheel turned.
+pub enum Shown {
+    Picked(Cmd),
+    Nothing,
+    /// The wheel's message, and the menu itself, still up, to fade away as the window scrolls.
+    Wheel(WPARAM, LPARAM, Fading),
+}
+
+/// A menu that's been put away but is still on screen, on its way out.
+pub struct Fading {
+    levels: Vec<Level>,
+    since: Instant,
+    moved: i32,
+}
+
+impl Fading {
+    /// Carry the menu `dy` pixels from where it was shown and fade it a little further, to
+    /// nothing after `ms`. False once it has gone.
+    pub fn step(&mut self, dy: i32, ms: f32) -> bool {
+        let t = self.since.elapsed().as_secs_f32() * 1000.0 / ms.max(1.0);
+        if t >= 1.0 {
+            return false;
+        }
+        for l in &self.levels {
+            unsafe {
+                if dy != self.moved {
+                    let _ = SetWindowPos(l.hwnd, None, l.rect.left, l.rect.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                let _ = SetLayeredWindowAttributes(l.hwnd, COLORREF(0), ((1.0 - t) * 255.0) as u8, LWA_ALPHA);
+            }
+        }
+        self.moved = dy;
+        true
+    }
 }
 
 /// Show `entries` with the top-left corner at screen point `x`, `y` (or the bottom-left, if
 /// `upward`), and wait for the user. Returns the command picked, if any.
 pub fn show(app: &App, entries: &[Entry], x: i32, y: i32, upward: bool) -> Option<Cmd> {
-    let d3d = app.d3d.as_ref()?;
     register();
-    let mut menu = Menu { root: entries, owner: app.hwnd, d3d, text: &app.text, palette: app.palette, s: app.scale(), levels: Vec::new() };
+    let mut menu = Menu { root: entries, owner: app.hwnd, d3d: app.d3d.as_ref()?, text: &app.text, palette: app.palette, s: app.scale(), levels: Vec::new(), wheel: false, hang_right: false };
     menu.open(Vec::new(), x, y, upward, None)?;
     let picked = menu.run();
     menu.levels.clear();
     unsafe {
         let _ = ReleaseCapture();
     }
-    picked
+    match picked {
+        Shown::Picked(cmd) => Some(cmd),
+        _ => None,
+    }
+}
+
+/// The same, for any window of View's: the file browser has menus too. There the menu hangs
+/// by its right edge from `x` if `hang_right`, and the wheel puts it away.
+#[allow(clippy::too_many_arguments)]
+pub fn show_for(owner: HWND, d3d: &ID3D11Device, text: &Text, palette: Palette, s: f32, entries: &[Entry], x: i32, y: i32, hang_right: bool) -> Shown {
+    register();
+    let mut menu = Menu { root: entries, owner, d3d, text, palette, s, levels: Vec::new(), wheel: true, hang_right };
+    if menu.open(Vec::new(), x, y, false, None).is_none() {
+        return Shown::Nothing;
+    }
+    let mut shown = menu.run();
+    if let Shown::Wheel(_, _, fading) = &mut shown {
+        // The windows live on in what's handed back, see-through from here on.
+        fading.levels = std::mem::take(&mut menu.levels);
+        for l in &fading.levels {
+            unsafe {
+                SetWindowLongPtrW(l.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(l.hwnd, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize);
+                let _ = SetLayeredWindowAttributes(l.hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+    menu.levels.clear();
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    shown
 }
 
 fn register() {
@@ -201,7 +281,7 @@ impl Menu<'_> {
                 left = row.left - w + overlap;
             }
             top = row.top - self.px(PAD) as i32;
-        } else if left + w > work.right {
+        } else if self.hang_right || left + w > work.right {
             left = x - w;
         }
         if top + h > work.bottom {
@@ -225,7 +305,14 @@ impl Menu<'_> {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         }
         let gpu = Gpu::new(hwnd, self.d3d, w as u32, h as u32).ok();
-        let level = Level { hwnd, gpu, path, rows, hover: None, rect: RECT { left, top, right: left + w, bottom: top + h } };
+        let pictures = list
+            .iter()
+            .map(|e| match e {
+                Entry::Item { mark: Mark::Picture(find), .. } => gpu.as_ref()?.upload(&*find()?),
+                _ => None,
+            })
+            .collect();
+        let level = Level { hwnd, gpu, path, rows, pictures, hover: None, rect: RECT { left, top, right: left + w, bottom: top + h } };
         self.levels.push(level);
         let i = self.levels.len() - 1;
         self.paint(i);
@@ -266,6 +353,13 @@ impl Menu<'_> {
                     match mark {
                         Mark::Tick => glyph(text, gpu, '\u{E73E}', mark_box, px(12.0), ink, a),
                         Mark::Dot => gpu.fill_circle((mark_box.left + mark_box.right) / 2.0, top + h / 2.0, px(3.5), ink.d2d(a)),
+                        Mark::Picture(_) => {
+                            if let Some(t) = &level.pictures[n] {
+                                let size = px(PICTURE);
+                                let (x, y) = (((mark_box.left + mark_box.right - size) / 2.0).round(), (top + (h - size) / 2.0).round());
+                                gpu.draw_texture_round(t, rect(x, y, size, size), 0.0, a);
+                            }
+                        }
                         Mark::None => {}
                     }
                     line(text, gpu, label, rect(px(GUTTER), top, w - px(GUTTER), h), px(TEXT), Align::Left, ink, a);
@@ -281,7 +375,8 @@ impl Menu<'_> {
                         gpu.fill_round(row, px(6.0), p.hover.d2d(p.hover_alpha * 1.5));
                     }
                     line(text, gpu, label, rect(px(GUTTER), top, w - px(GUTTER), h), px(TEXT), Align::Left, p.text, 1.0);
-                    glyph(text, gpu, '\u{E76C}', rect(w - px(RIGHT) - px(14.0), top, px(14.0), h), px(10.0), p.dim, 1.0);
+                    // Its right edge in line with the keys named on the other rows.
+                    glyph(text, gpu, '\u{E76C}', rect(w - px(RIGHT) - px(12.0), top, px(14.0), h), px(10.0), p.dim, 1.0);
                 }
             }
         }
@@ -361,16 +456,16 @@ impl Menu<'_> {
         }
     }
 
-    fn run(&mut self) -> Option<Cmd> {
+    fn run(&mut self) -> Shown {
         let mut msg = MSG::default();
         loop {
-            let root = self.levels.first()?.hwnd;
+            let Some(root) = self.levels.first().map(|l| l.hwnd) else { return Shown::Nothing };
             if unsafe { GetCapture() } != root {
-                return None; // something else took the mouse: switching apps, a dialog
+                return Shown::Nothing; // something else took the mouse: switching apps, a dialog
             }
             if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 unsafe { PostQuitMessage(msg.wParam.0 as i32) };
-                return None;
+                return Shown::Nothing;
             }
             let screen = || {
                 let mut pt = POINT { x: (msg.lParam.0 & 0xFFFF) as i16 as i32, y: ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32 };
@@ -383,15 +478,18 @@ impl Menu<'_> {
                 WM_MOUSEMOVE => {
                     if let Some((i, row)) = self.at(screen()) {
                         let row = row.filter(|&n| entries_at(self.root, &self.levels[i].path)[n].selectable());
-                        self.set_hover(i, row);
+                        // What hangs off this level changes first, and the level is drawn
+                        // after: drawn before, the row a submenu was open from stayed lit
+                        // beside the one the mouse had moved to.
+                        let deeper = self.levels.get(i + 1).map(|l| l.hwnd);
                         match row {
                             Some(n) if matches!(entries_at(self.root, &self.levels[i].path)[n], Entry::Sub { .. }) => self.open_sub(i, n),
-                            Some(_) => {
-                                if self.levels.len() > i + 1 {
-                                    self.levels.truncate(i + 1);
-                                }
-                            }
+                            Some(_) => self.levels.truncate(i + 1),
                             None => {}
+                        }
+                        if self.levels[i].hover != row || self.levels.get(i + 1).map(|l| l.hwnd) != deeper {
+                            self.levels[i].hover = row;
+                            self.paint(i);
                         }
                     } else if let Some(last) = self.levels.last() {
                         // Off the menus: keep an open submenu's parent row lit, nothing else.
@@ -403,16 +501,17 @@ impl Menu<'_> {
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                     if self.at(screen()).is_none() {
-                        return None; // a click elsewhere closes the menu
+                        return Shown::Nothing; // a click elsewhere closes the menu
                     }
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
                     if let Some((i, Some(n))) = self.at(screen()) {
                         if let Some(cmd) = self.activate(i, n) {
-                            return Some(cmd);
+                            return Shown::Picked(cmd);
                         }
                     }
                 }
+                WM_MOUSEWHEEL if self.wheel => return Shown::Wheel(msg.wParam, msg.lParam, Fading { levels: Vec::new(), since: Instant::now(), moved: 0 }),
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let deepest = self.levels.len() - 1;
                     match VIRTUAL_KEY(msg.wParam.0 as u16) {
@@ -428,24 +527,24 @@ impl Menu<'_> {
                         VK_LEFT if deepest > 0 => self.levels.truncate(deepest),
                         VK_ESCAPE => {
                             if deepest == 0 {
-                                return None;
+                                return Shown::Nothing;
                             }
                             self.levels.truncate(deepest);
                         }
                         VK_RETURN | VK_SPACE => {
                             if let Some(n) = self.levels[deepest].hover {
                                 if let Some(cmd) = self.activate(deepest, n) {
-                                    return Some(cmd);
+                                    return Shown::Picked(cmd);
                                 }
                             }
                         }
-                        VK_MENU | VK_F10 | VK_APPS | VK_TAB => return None,
+                        VK_MENU | VK_F10 | VK_APPS | VK_TAB => return Shown::Nothing,
                         _ => {}
                     }
                 }
                 WM_ACTIVATEAPP if msg.wParam.0 == 0 => unsafe {
                     DispatchMessageW(&msg);
-                    return None;
+                    return Shown::Nothing;
                 },
                 WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_MOUSEWHEEL | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK => {}
                 _ => unsafe {

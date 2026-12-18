@@ -5,6 +5,9 @@ mod cmd;
 mod doc;
 mod editor;
 mod explorer;
+mod fileops;
+mod files;
+mod search;
 mod filetypes;
 mod gfx;
 mod media;
@@ -15,6 +18,7 @@ mod pdf;
 mod pick;
 mod popup;
 mod shell;
+mod shellwin;
 mod spacebar;
 mod text;
 mod thumbs;
@@ -46,6 +50,12 @@ fn main() {
         filetypes::register(view_core::settings::Settings::load(&util::settings_file()).file_icons);
         return;
     }
+    // `--folders on` or `off`: have Windows open folders in this View, or give them back to
+    // File Explorer. What the switch in the file browser's settings does.
+    if let Some(i) = args.iter().position(|a| a == "--folders") {
+        filetypes::take_folders(args.get(i + 1).is_some_and(|a| a == "on"));
+        return;
+    }
     if args.iter().any(|a| a == "--unregister") {
         filetypes::unregister();
         return;
@@ -70,6 +80,10 @@ fn main() {
     }
     // `--peek <explorer window> <file>`: the Space preview, started by the helper.
     let peek = args.iter().position(|a| a == "--peek").and_then(|i| args.get(i + 1)).and_then(|h| h.parse::<isize>().ok()).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+    // `--pane <browser window>`: the file browser's preview pane, a window inside the browser's
+    // own, shown the way the Space preview shows a file.
+    let pane = args.iter().position(|a| a == "--pane").and_then(|i| args.get(i + 1)).and_then(|h| h.parse::<isize>().ok()).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+    let peek = pane.or(peek);
     // Held for as long as any View runs (several can), so the installer can tell when the last one
     // has gone after asking them to quit. Deliberately never closed.
     let _running = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\View.Running")) };
@@ -80,6 +94,37 @@ fn main() {
     };
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
+    // `--folder <what>`: Windows opening a folder, when View is what opens them. Windows calls
+    // more things folders than are on a disk (This PC, Control Panel, the Recycle Bin): those
+    // are File Explorer's still.
+    if let Some(i) = args.iter().position(|a| a == "--folder") {
+        let asked = args.get(i + 1).cloned().unwrap_or_default();
+        let dir = filetypes::folder_asked(&asked);
+        if dir.is_dir() {
+            // Spelled the one way, so a file asked for in it later is known to be in it.
+            let dir = std::path::absolute(&dir).unwrap_or(dir);
+            // A browser window already on it comes forward, as File Explorer's would.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                if let Some(there) = shellwin::showing(&dir).filter(|&w| files::is_browser(w)) {
+                    if IsIconic(there).as_bool() {
+                        let _ = ShowWindow(there, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(there);
+                    return;
+                }
+            }
+            std::process::exit(files::run(Some(dir), settings));
+        }
+        filetypes::hand_to_explorer(&asked);
+        return;
+    }
+    // The file browser: asked for, or handed a folder rather than a file.
+    if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
+        std::process::exit(files::run(path, settings));
+    }
+    // Everything from here on is the viewer, which is an app of its own on the taskbar.
+    util::taskbar_process(util::Taskbar::Viewer);
     // A model, a document, text or a font: shown the way the preview shows them, in a window of
     // its own. The main window is for pictures and what plays.
     let standalone = peek.is_none() && path.as_deref().is_some_and(app::shows_on_its_own);
@@ -106,7 +151,7 @@ fn main() {
     }
     let at = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|t| t.parse::<f64>().ok());
     let updated = args.iter().any(|a| a == update::UPDATED_ARG);
-    let start = app::Start { path, settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone };
+    let start = app::Start { path: path.filter(|_| pane.is_none()), settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone, pane: pane.is_some() };
     if app::create(start).is_none() {
         return;
     }
@@ -122,7 +167,7 @@ fn main() {
 /// Close every View window, the Space preview and its helper, and wait (up to a few seconds)
 /// for them to go.
 fn quit_all() {
-    let classes = [app::CLASS, app::FILE_CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
+    let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
     for _ in 0..50 {
         let found: Vec<_> = classes.iter().filter_map(|c| unsafe { FindWindowW(c.pcwstr(), None) }.ok()).collect();
         if found.is_empty() {

@@ -22,7 +22,7 @@ const BUDGET: usize = 160 << 20;
 const THREADS: usize = 2;
 
 enum Slot {
-    Ready { texture: Texture, used: u64 },
+    Ready { texture: Texture, used: u64, born: std::time::Instant },
     Failed,
 }
 
@@ -44,6 +44,7 @@ pub struct Thumbs {
     clock: u64,
     bytes: usize,
     started: bool,
+    threads: usize,
 }
 
 impl Drop for Thumbs {
@@ -55,7 +56,12 @@ impl Drop for Thumbs {
 
 impl Thumbs {
     pub fn new() -> Thumbs {
-        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), clock: 0, bytes: 0, started: false }
+        Thumbs::with_threads(THREADS)
+    }
+
+    /// With more hands than usual, for a grid that fills a whole window.
+    pub fn with_threads(threads: usize) -> Thumbs {
+        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), clock: 0, bytes: 0, started: false, threads }
     }
 
     /// Ask for these files' thumbnails, most wanted first. Anything asked for before and not
@@ -71,7 +77,7 @@ impl Thumbs {
         self.shared.wake.notify_all();
         if !self.started {
             self.started = true;
-            for i in 0..THREADS {
+            for i in 0..self.threads {
                 let shared = self.shared.clone();
                 let _ = std::thread::Builder::new().name(format!("thumbs{i}")).spawn(move || work(shared));
             }
@@ -82,9 +88,21 @@ impl Thumbs {
     pub fn get(&mut self, path: &Path) -> Option<&Texture> {
         self.clock += 1;
         match self.slots.get_mut(path) {
-            Some(Slot::Ready { texture, used }) => {
+            Some(Slot::Ready { texture, used, .. }) => {
                 *used = self.clock;
                 Some(texture)
+            }
+            _ => None,
+        }
+    }
+
+    /// A file's thumbnail and how many seconds ago it arrived, for fading it in.
+    pub fn get_aged(&mut self, path: &Path) -> Option<(&Texture, f32)> {
+        self.clock += 1;
+        match self.slots.get_mut(path) {
+            Some(Slot::Ready { texture, used, born }) => {
+                *used = self.clock;
+                Some((texture, born.elapsed().as_secs_f32()))
             }
             _ => None,
         }
@@ -105,7 +123,7 @@ impl Thumbs {
             let slot = match texture {
                 Some(texture) => {
                     self.bytes += texture.width as usize * texture.height as usize * 4;
-                    Slot::Ready { texture, used: self.clock }
+                    Slot::Ready { texture, used: self.clock, born: std::time::Instant::now() }
                 }
                 None => Slot::Failed,
             };
@@ -126,7 +144,7 @@ impl Thumbs {
             .slots
             .iter()
             .filter_map(|(p, s)| match s {
-                Slot::Ready { texture, used } => Some((*used, p.clone(), texture.width as usize * texture.height as usize * 4)),
+                Slot::Ready { texture, used, .. } => Some((*used, p.clone(), texture.width as usize * texture.height as usize * 4)),
                 Slot::Failed => None,
             })
             .collect();

@@ -95,9 +95,234 @@ pub struct Placement {
     pub maximized: bool,
 }
 
+/// How the file browser lays a folder out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesView {
+    /// One file a line, with its date, type and size.
+    #[default]
+    Details,
+    /// Thumbnails.
+    Grid,
+}
+
+/// Whether the file browser lists a folder's folders ahead of its files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldersFirst {
+    Always,
+    /// Only when sorted by name: by date, type or size they take their place among the files.
+    #[default]
+    ByName,
+    Never,
+}
+
+impl FoldersFirst {
+    /// Whether folders come first in a folder sorted this way.
+    pub fn applies(self, sort: FilesSort) -> bool {
+        match self {
+            FoldersFirst::Always => true,
+            FoldersFirst::ByName => sort == FilesSort::Name,
+            FoldersFirst::Never => false,
+        }
+    }
+}
+
+/// Whether a folder sorted by date is split under headings, and what the headings are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateGroups {
+    #[default]
+    Off,
+    /// By how long ago, as File Explorer does: today, yesterday, last week and so on.
+    Periods,
+    /// A heading for every day.
+    Days,
+}
+
+impl DateGroups {
+    /// Whether a folder sorted this way is split: only dates make groups.
+    pub fn applies(self, sort: FilesSort) -> bool {
+        self != DateGroups::Off && sort == FilesSort::Modified
+    }
+}
+
+/// What the file browser orders a folder by. Whether folders come first is `FoldersFirst`'s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesSort {
+    #[default]
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+/// How one folder is laid out, where that differs from the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderView {
+    pub view: FilesView,
+    pub sort: FilesSort,
+    pub descending: bool,
+    /// When it was last chosen or used, in seconds since 1970: the oldest go first when there
+    /// are too many to keep.
+    pub used: u64,
+}
+
+/// The most folders whose own layout is remembered.
+pub const FOLDER_VIEWS: usize = 400;
+
+/// A file opened from the file browser, and when, in seconds since 1970.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Opened {
+    pub path: String,
+    pub at: u64,
+}
+
+/// The most opened files that are remembered.
+pub const RECENT_FILES: usize = 40;
+
+/// The file browser's own choices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Files {
+    /// How a folder is laid out, unless it has a layout of its own in `folders`.
+    pub view: FilesView,
+    pub sort: FilesSort,
+    pub descending: bool,
+    /// Show hidden files.
+    pub hidden: bool,
+    pub placement: Option<Placement>,
+    /// How big the grid's thumbnails are, in DIPs.
+    pub thumb: u32,
+    /// Rows closer together in the details view.
+    pub compact: bool,
+    /// The details view's columns after the name.
+    pub show_date: bool,
+    pub show_type: bool,
+    pub show_size: bool,
+    /// A layout chosen in a folder stays with that folder, rather than becoming everyone's.
+    pub per_folder: bool,
+    /// A folder that's mostly pictures and videos opens as a grid, unless it has its own layout.
+    pub auto_grid: bool,
+    /// Folders with a layout of their own, by path in lower case.
+    pub folders: BTreeMap<String, FolderView>,
+    /// The preview pane down the right, and how wide it is in DIPs.
+    pub preview: bool,
+    pub preview_width: u32,
+    /// Folders the user has put in the sidebar.
+    pub pins: Vec<String>,
+    /// A new tab opens the user's own folder rather than the one showing.
+    pub new_tab_home: bool,
+    /// One click opens, as a link does.
+    pub single_click: bool,
+    /// Show files' extensions.
+    pub extensions: bool,
+    /// Ask before sending files to the Recycle Bin.
+    pub confirm_delete: bool,
+    /// No tab strip while there's only the one tab.
+    pub hide_single_tab: bool,
+    /// Let Everything answer searches when it's running.
+    pub everything: bool,
+    /// Work out how big folders are, and show it.
+    pub folder_sizes: bool,
+    /// When folders are listed ahead of files.
+    pub folders_first: FoldersFirst,
+    /// Whether a folder sorted by date is split under headings.
+    pub group_dates: DateGroups,
+    /// The files opened from the browser, newest first: Home lists them.
+    pub recent: Vec<Opened>,
+    /// Home lists nothing opened before this, in seconds since 1970: when its list was last
+    /// cleared.
+    pub recent_since: u64,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Files {
+            view: FilesView::Details,
+            sort: FilesSort::Name,
+            descending: false,
+            hidden: false,
+            placement: None,
+            thumb: 96,
+            compact: false,
+            show_date: true,
+            show_type: true,
+            show_size: true,
+            per_folder: true,
+            auto_grid: true,
+            folders: BTreeMap::new(),
+            preview: false,
+            preview_width: 340,
+            pins: Vec::new(),
+            new_tab_home: false,
+            single_click: false,
+            extensions: true,
+            confirm_delete: false,
+            hide_single_tab: false,
+            everything: true,
+            folder_sizes: false,
+            folders_first: FoldersFirst::ByName,
+            group_dates: DateGroups::Off,
+            recent: Vec::new(),
+            recent_since: 0,
+        }
+    }
+}
+
+impl Files {
+    /// Remember a folder's own layout, forgetting the ones longest unused if there are too many.
+    pub fn remember(&mut self, folder: &str, look: FolderView) {
+        self.folders.insert(folder.to_lowercase(), look);
+        while self.folders.len() > FOLDER_VIEWS {
+            let Some(oldest) = self.folders.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
+            self.folders.remove(&oldest);
+        }
+    }
+
+    pub fn remembered(&self, folder: &str) -> Option<FolderView> {
+        self.folders.get(&folder.to_lowercase()).copied()
+    }
+
+    /// A file was opened: it goes to the front of the ones remembered, once, and the oldest
+    /// go when there are too many.
+    pub fn opened(&mut self, path: &str, at: u64) {
+        let key = path.to_lowercase();
+        self.recent.retain(|o| o.path.to_lowercase() != key);
+        self.recent.insert(0, Opened { path: path.to_string(), at });
+        self.recent.truncate(RECENT_FILES);
+    }
+
+    /// Forget what was opened, and have Home show nothing from before now.
+    pub fn clear_recent(&mut self, at: u64) {
+        self.recent.clear();
+        self.recent_since = at;
+    }
+
+    /// Take in what's been opened, or cleared, as another window saved it: each window keeps
+    /// its own copy of this, and the last to save would otherwise undo the others.
+    pub fn merge_recent(&mut self, theirs: &Files) {
+        self.recent_since = self.recent_since.max(theirs.recent_since);
+        for o in &theirs.recent {
+            let key = o.path.to_lowercase();
+            match self.recent.iter_mut().find(|m| m.path.to_lowercase() == key) {
+                Some(mine) => mine.at = mine.at.max(o.at),
+                None => self.recent.push(o.clone()),
+            }
+        }
+        let since = self.recent_since;
+        self.recent.retain(|o| o.at >= since);
+        self.recent.sort_by(|a, b| b.at.cmp(&a.at));
+        self.recent.truncate(RECENT_FILES);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub files: Files,
     pub theme: Theme,
     /// The accent colour as "#rrggbb", or empty for the system's.
     pub accent: String,
@@ -144,6 +369,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            files: Files::default(),
             theme: Theme::System,
             accent: String::new(),
             backdrop: Backdrop::Theme,
@@ -180,15 +406,29 @@ impl Settings {
         std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
+    /// What's saved, for adding to and saving again: defaults if nothing has been saved yet,
+    /// or what's there can't be made sense of. `None` if it's there but couldn't be read just
+    /// now, when saving over it would throw away whatever it holds.
+    pub fn saved(path: &Path) -> Option<Settings> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Some(serde_json::from_str(&text).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Settings::default()),
+            Err(_) => None,
+        }
+    }
+
     /// Save by writing a new file and moving it into place, so a crash mid-write can't leave
-    /// half a file.
+    /// half a file. The new file is this process's own: two windows saving at once each
+    /// write a whole one, and the last moved into place is what's kept.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 
     /// The accent colour, if a valid one is set.
@@ -207,6 +447,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_come_first_by_name_unless_told_otherwise() {
+        // A settings file from before the choice existed gets the usual answer.
+        let s: Settings = serde_json::from_str(r#"{"files":{"sort":"modified"}}"#).unwrap();
+        assert_eq!(s.files.folders_first, FoldersFirst::ByName);
+        assert!(FoldersFirst::ByName.applies(FilesSort::Name));
+        for sort in [FilesSort::Modified, FilesSort::Kind, FilesSort::Size] {
+            assert!(!FoldersFirst::ByName.applies(sort));
+            assert!(FoldersFirst::Always.applies(sort));
+        }
+        assert!(!FoldersFirst::Never.applies(FilesSort::Name));
+        let s: Settings = serde_json::from_str(r#"{"files":{"folders_first":"always"}}"#).unwrap();
+        assert_eq!(s.files.folders_first, FoldersFirst::Always);
+    }
+
+    #[test]
+    fn dates_are_only_grouped_when_asked_and_sorted_by_date() {
+        let s: Settings = serde_json::from_str(r#"{"files":{"sort":"modified"}}"#).unwrap();
+        assert_eq!(s.files.group_dates, DateGroups::Off);
+        assert!(!DateGroups::Off.applies(FilesSort::Modified));
+        for groups in [DateGroups::Periods, DateGroups::Days] {
+            assert!(groups.applies(FilesSort::Modified));
+            assert!(!groups.applies(FilesSort::Name));
+        }
+        let s: Settings = serde_json::from_str(r#"{"files":{"group_dates":"days"}}"#).unwrap();
+        assert_eq!(s.files.group_dates, DateGroups::Days);
+    }
+
+    #[test]
     fn partial_files_fill_in_defaults() {
         let s: Settings = serde_json::from_str(r#"{"theme":"light","unknown":1}"#).unwrap();
         assert_eq!(s.theme, Theme::Light);
@@ -222,6 +490,51 @@ mod tests {
         assert_eq!(Settings::load(&path), s);
         assert_eq!(s.accent_rgb(), Some((0x4c, 0x8d, 0xff)));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn folders_keep_their_own_layout_up_to_a_point() {
+        let mut f = Files::default();
+        for n in 0..FOLDER_VIEWS as u64 + 5 {
+            f.remember(&format!("C:\\Folder {n}"), FolderView { view: FilesView::Grid, used: n, ..FolderView::default() });
+        }
+        assert_eq!(f.folders.len(), FOLDER_VIEWS);
+        assert_eq!(f.remembered("c:\\folder 0"), None);
+        assert_eq!(f.remembered("C:\\FOLDER 404").map(|v| v.view), Some(FilesView::Grid));
+        let s: Settings = serde_json::from_str(r#"{"files":{"view":"grid"}}"#).unwrap();
+        assert!(s.files.extensions && s.files.show_size && s.files.thumb == 96);
+    }
+
+    #[test]
+    fn opened_files_are_kept_newest_first_and_once() {
+        let mut f = Files::default();
+        for n in 0..RECENT_FILES as u64 + 5 {
+            f.opened(&format!("C:\\File {n}.txt"), n);
+        }
+        assert_eq!(f.recent.len(), RECENT_FILES);
+        assert_eq!(f.recent[0].at, RECENT_FILES as u64 + 4);
+        // Opened again, however it's spelled: it moves to the front rather than being listed twice.
+        f.opened("c:\\file 10.TXT", 99);
+        assert_eq!((f.recent.len(), f.recent[0].at), (RECENT_FILES, 99));
+        assert_eq!(f.recent.iter().filter(|o| o.path.to_lowercase() == "c:\\file 10.txt").count(), 1);
+        // Another window opened one of the same later, and one of its own.
+        let mut other = Files::default();
+        other.opened("C:\\File 10.txt", 150);
+        other.opened("C:\\Other.txt", 140);
+        f.merge_recent(&other);
+        assert_eq!(f.recent.iter().take(3).map(|o| o.at).collect::<Vec<_>>(), [150, 140, RECENT_FILES as u64 + 4]);
+        assert_eq!(f.recent.len(), RECENT_FILES);
+        f.clear_recent(120);
+        assert!(f.recent.is_empty() && f.recent_since == 120);
+        // A window that hasn't heard of the clearing doesn't bring the old ones back.
+        let mut stale = Files::default();
+        stale.opened("C:\\Old.txt", 100);
+        stale.opened("C:\\New.txt", 130);
+        stale.merge_recent(&f);
+        assert_eq!(stale.recent.iter().map(|o| o.path.as_str()).collect::<Vec<_>>(), ["C:\\New.txt"]);
+        // Settings from before any of this still load.
+        let s: Settings = serde_json::from_str(r#"{"files":{"view":"grid"}}"#).unwrap();
+        assert!(s.files.recent.is_empty() && s.files.recent_since == 0);
     }
 
     #[test]

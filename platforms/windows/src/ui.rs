@@ -686,7 +686,10 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
             drew = true;
         }
     }
-    if alpha > 0.01 && !has_card && !has_doc && !audio && !has_font {
+    // In the browser's pane a picture rarely reaches the name, and a shade there would only
+    // show where the pane's window ends: it's kept for a video, which fills it.
+    let in_pane = app.peek.as_ref().is_some_and(|p| p.pane);
+    if alpha > 0.01 && !has_card && !has_doc && !audio && !has_font && (media || !in_pane) {
         shades(gpu, &p, cw, ch, s, alpha, true, media);
     }
     if scene {
@@ -779,6 +782,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         let left = cw - (cx.px(CAPTION_W).round() * 3.0);
         caption_buttons(app, gpu, cw, alpha);
         rect(left, m, 0.0, d)
+    } else if app.peek.as_ref().is_some_and(|k| k.pane) {
+        // The browser's pane has nothing of its own to close.
+        rect(cw - m + cx.px(8.0), m, 0.0, d)
     } else {
         let close = rect(cw - m - d, m, d, d);
         glass_box(gpu, &p, close, d / 2.0, s, alpha);
@@ -793,8 +799,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     let cx = Ctx { text: &app.text, s };
 
     // Open for real. A file in a window of its own is already open: its toolbar has the rest.
+    // The browser's pane has no button for it either: the file is right there in the list.
     let mut left_edge = close.left;
-    if !app.is_standalone() {
+    if !app.is_standalone() && !app.peek.as_ref().is_some_and(|k| k.pane) {
         let text = if has_card || has_doc || has_model || has_font { "Open" } else { "Open in View" };
         let w = (measure(&cx, text, 12.5, 600) + cx.px(28.0)).round();
         let open = rect(close.left - cx.px(8.0) - w, m, w, d);
@@ -858,7 +865,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     // In the preview, a card, a song or a font shows its own name. A window of its own always
     // has the name along the top: it's what shows the information card, and what the window is
     // held by. Drawn last, to keep clear of the buttons.
-    if app.is_standalone() || (!has_card && !audio && !has_font) {
+    // The browser's pane has the name under it already.
+    let pane = app.peek.as_ref().is_some_and(|k| k.pane);
+    if !pane && (app.is_standalone() || (!has_card && !audio && !has_font)) {
         // In line with the window buttons, in a window of its own.
         let mid = (s * if app.is_standalone() { TITLE / 2.0 } else { 25.0 }).round();
         title(app, gpu, cw, mid, alpha, Some(left_edge - cx.px(8.0)));
@@ -1281,9 +1290,37 @@ fn mesh_icon(cx: &Ctx, gpu: &Gpu, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32) {
     }
 }
 
+/// Stands for which way is up in a model, drawn by hand too: see [`axes_icon`].
+const AXES: char = '\u{F8FE}';
+
+/// Three axes from one corner, as in a 3D program's corner gizmo: two along the floor, and an
+/// arrow standing up from where they meet.
+fn axes_icon(cx: &Ctx, gpu: &Gpu, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32) {
+    let (w, h) = (cx.px(dip * 1.0), cx.px(dip * 1.0));
+    let (mx, my) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let origin = (mx, my + h * 0.22);
+    let top = (mx, my - h / 2.0);
+    let left = (mx - w / 2.0, my + h / 2.0);
+    let right = (mx + w / 2.0, my + h * 0.36);
+    let ink = c.d2d(a);
+    let stroke = cx.px(1.0);
+    gpu.line(origin, left, stroke, ink);
+    gpu.line(origin, right, stroke, ink);
+    // The one that's up is the one that matters: stronger, with a head.
+    let up = cx.px(1.6);
+    gpu.line(origin, (top.0, top.1 + cx.px(0.6)), up, ink);
+    let head = cx.px(dip * 0.26);
+    gpu.line(top, (top.0 - head, top.1 + head), up, ink);
+    gpu.line(top, (top.0 + head, top.1 + head), up, ink);
+    gpu.fill_circle(origin.0, origin.1, cx.px(1.6), ink);
+}
+
 fn icon(cx: &Ctx, gpu: &Gpu, glyph: char, r: D2D_RECT_F, dip: f32, c: Rgb, a: f32, mirrored: bool) {
     if glyph == MESH {
         return mesh_icon(cx, gpu, r, dip, c, a);
+    }
+    if glyph == AXES {
+        return axes_icon(cx, gpu, r, dip, c, a);
     }
     let Some(f) = cx.text.icons(cx.px(dip)) else { return };
     let mut buf = [0u8; 4];
@@ -1534,10 +1571,12 @@ pub fn tooltip(app: &mut App, gpu: &mut Gpu) {
     label(&cx, gpu, text, b, 12.0, 500, Align::Center, p.text, fade);
 }
 
-/// A 3D model's tools: the named views, the shading and the projection, the turntable and
-/// measuring.
-const MODEL_TOOLS: [Item; 7] = [
+/// A 3D model's tools: the named views and which way is up, the shading and the projection,
+/// the turntable and measuring. Which way is up is here, and not only in the menu, because the
+/// Space preview and the file browser's pane have no menu.
+const MODEL_TOOLS: [Item; 8] = [
     Item::Button(Cmd::ModelView(None), '\u{F158}', false),
+    Item::Button(Cmd::ModelUp(None), AXES, false),
     Item::Gap,
     Item::Button(Cmd::ModelShading(None), MESH, false),
     Item::Button(Cmd::ModelOrtho, '\u{E809}', false),

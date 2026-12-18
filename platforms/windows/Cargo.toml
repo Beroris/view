@@ -14,6 +14,7 @@ path = "src/main.rs"
 view-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+memchr = "2"
 windows-core = "0.62"
 windows-numerics = "0.3"
 

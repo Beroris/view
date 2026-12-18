@@ -120,7 +120,7 @@ impl App {
                 return;
             }
         };
-        match shell::restore(&path) {
+        match shell::restore(&path, 0, u64::MAX) {
             Ok(()) => {
                 self.cache.remove(&path);
                 if let Some(g) = &mut self.grid {

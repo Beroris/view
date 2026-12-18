@@ -1,5 +1,7 @@
-// Draws View's icon from code: the suite's dark rounded tile with a blue arc over a white dot,
-// an eye half open. Writes platforms/windows/res/app.ico, assets/icon.png and assets/icon.svg.
+// Draws View's icons from code, each on the suite's dark rounded tile: the app's, a blue arc over
+// a white dot, an eye half open; and the file browser's, a blue folder with a white bar.
+// Writes platforms/windows/res/app.ico, assets/icon.png and assets/icon.svg, and the browser's
+// platforms/windows/res/files.ico, assets/files-icon.png and assets/files-icon.svg.
 // Run with: node scripts/gen_icon.mjs
 import { writeFileSync } from "node:fs";
 import { crc32, deflateSync } from "node:zlib";
@@ -12,6 +14,15 @@ const dot = (cx, cy, r) => ({
   sd: (x, y) => Math.hypot(x - cx, y - cy) - r,
   svg: (fill) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}"/>`,
 });
+// A rectangle with rounded corners, from its left, top, right and bottom edges.
+const box = (l, t, r, b, rad) => ({
+  sd: (x, y) => {
+    const qx = Math.abs(x - (l + r) / 2) - ((r - l) / 2 - rad);
+    const qy = Math.abs(y - (t + b) / 2) - ((b - t) / 2 - rad);
+    return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - rad;
+  },
+  svg: (fill) => `<rect x="${l}" y="${t}" width="${r - l}" height="${b - t}" rx="${rad}" fill="${fill}"/>`,
+});
 // The top half of a ring, with round ends.
 const arch = (cx, cy, r, w) => ({
   sd: (x, y) => (y <= cy ? Math.abs(Math.hypot(x - cx, y - cy) - r) : Math.min(Math.hypot(x - cx + r, y - cy), Math.hypot(x - cx - r, y - cy))) - w / 2,
@@ -23,17 +34,29 @@ const arch = (cx, cy, r, w) => ({
 const TILE = [[0x2f, 0x2f, 0x36], [0x19, 0x19, 0x1d]];
 const WHITE = [0xf4, 0xf4, 0xf5];
 const COLOUR = [[0x93, 0xc5, 0xfd], [0x3b, 0x82, 0xf6]];
-// Each part of the mark, and whether it is the white one.
-const MARK = [
-  [arch(512, 592, 250, 110), false],
-  [dot(512, 602, 92), true],
-];
+// Each part of a mark, and whether it is the white one.
+const MARKS = {
+  app: [
+    [arch(512, 592, 250, 110), false],
+    [dot(512, 602, 92), true],
+  ],
+  // A folder, its tab up on the left, with a white bar across the front where the eye has its
+  // dot. (A dot there made it look like a camera.) The tab reaches down past the body's rounded
+  // corner, so the left side runs straight instead of dipping in where the two meet. It fills
+  // more of the tile than the eye does: on a dark taskbar the tile hardly shows, and a solid
+  // block drawn the eye's width looked small beside other apps' icons.
+  files: [
+    [box(148, 226, 512, 626, 78), false],
+    [box(148, 304, 876, 788, 94), false],
+    [box(278, 600, 746, 694, 47), true],
+  ],
+};
 
 // How the tile sits in the square, and how big the mark is drawn.
 const LAYOUTS = {
-  normal: { inset: 72, scale: 1.1, hairlines: true, mark: MARK },
+  normal: { inset: 72, scale: 1.1, hairlines: true },
   // 24px and below: the tile fills more of the square and the mark is bolder, with no hairlines.
-  small: { inset: 28, scale: 1.22, hairlines: false, mark: MARK },
+  small: { inset: 28, scale: 1.22, hairlines: false },
 };
 
 const clamp = (v) => Math.max(0, Math.min(1, v));
@@ -41,7 +64,7 @@ const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * clamp(t));
 const hex = (c) => `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
 
 // The icon at `size` pixels, as RGBA with straight alpha.
-function render(size, l = size <= 24 ? LAYOUTS.small : LAYOUTS.normal) {
+function render(size, mark, l = size <= 24 ? LAYOUTS.small : LAYOUTS.normal) {
   const unit = size / 1024;
   const side = 1024 - l.inset * 2;
   const radius = l.square ? 0 : Math.round(side * 0.25);
@@ -67,15 +90,15 @@ function render(size, l = size <= 24 ? LAYOUTS.small : LAYOUTS.normal) {
       const mx = (x - 512) / l.scale + 512;
       const my = (y - 512) / l.scale + 512;
       const colour = mix(COLOUR[0], COLOUR[1], (my - 230) / 570);
-      for (const [shape, white] of l.mark) c = mix(c, white ? WHITE : colour, 0.5 - shape.sd(mx, my) * l.scale * unit);
+      for (const [shape, white] of mark) c = mix(c, white ? WHITE : colour, 0.5 - shape.sd(mx, my) * l.scale * unit);
       out.set([...c.map(Math.round), Math.round(inside * 255)], (row * size + col) * 4);
     }
   }
   return out;
 }
 
-function png(size) {
-  const rgba = render(size);
+function png(size, mark) {
+  const rgba = render(size, mark);
   const n = 4; // bytes per pixel
   const stride = size * n + 1;
   const rows = Buffer.alloc(size * stride);
@@ -101,8 +124,8 @@ function png(size) {
 }
 
 // One .ico image as a 32-bit bitmap: header, pixels bottom-up as BGRA, then a 1-bit transparency mask.
-function bitmap(size) {
-  const rgba = render(size);
+function bitmap(size, mark) {
+  const rgba = render(size, mark);
   const maskRow = Math.ceil(size / 32) * 4;
   const head = Buffer.alloc(40);
   head.writeUInt32LE(40, 0);
@@ -129,8 +152,8 @@ function bitmap(size) {
 }
 
 // 256px is stored as PNG and the rest as bitmaps, which is what Windows tools expect.
-function ico(sizes) {
-  const images = sizes.map((size) => (size >= 256 ? png(size) : bitmap(size)));
+function ico(sizes, mark) {
+  const images = sizes.map((size) => (size >= 256 ? png(size, mark) : bitmap(size, mark)));
   const head = Buffer.alloc(6 + 16 * sizes.length);
   head.writeUInt16LE(1, 2);
   head.writeUInt16LE(sizes.length, 4);
@@ -149,7 +172,7 @@ function ico(sizes) {
 }
 
 // The same drawing as an SVG, for the README and anywhere else that wants a vector.
-function svg() {
+function svg(mark) {
   const l = LAYOUTS.normal;
   const side = 1024 - l.inset * 2;
   const radius = Math.round(side * 0.25);
@@ -164,13 +187,21 @@ function svg() {
   <rect ${hairline} stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
   <rect ${hairline} stroke="url(#view-hi)" stroke-width="4"/>
   <g transform="translate(512 512) scale(${l.scale}) translate(-512 -512)">
-    ${l.mark.map(([shape, white]) => shape.svg(white ? hex(WHITE) : "url(#view-mk)")).join("\n    ")}
+    ${mark.map(([shape, white]) => shape.svg(white ? hex(WHITE) : "url(#view-mk)")).join("\n    ")}
   </g>
 </svg>
 `;
 }
 
-writeFileSync(at("platforms/windows/res/app.ico"), ico([16, 20, 24, 32, 40, 48, 64, 256]));
-writeFileSync(at("assets/icon.png"), png(256));
-writeFileSync(at("assets/icon.svg"), svg());
-console.log("wrote platforms/windows/res/app.ico, assets/icon.png, assets/icon.svg");
+// Each icon and where it goes.
+const OUT = [
+  ["app", "platforms/windows/res/app.ico", "assets/icon.png", "assets/icon.svg"],
+  ["files", "platforms/windows/res/files.ico", "assets/files-icon.png", "assets/files-icon.svg"],
+];
+for (const [name, icoPath, pngPath, svgPath] of OUT) {
+  const mark = MARKS[name];
+  writeFileSync(at(icoPath), ico([16, 20, 24, 32, 40, 48, 64, 256], mark));
+  writeFileSync(at(pngPath), png(256, mark));
+  writeFileSync(at(svgPath), svg(mark));
+  console.log(`wrote ${icoPath}, ${pngPath}, ${svgPath}`);
+}

@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=res/app.rc");
     println!("cargo:rerun-if-changed=res/app.manifest");
     println!("cargo:rerun-if-changed=res/app.ico");
+    println!("cargo:rerun-if-changed=res/files.ico");
     println!("cargo:rerun-if-changed=res/files");
     // The version in the file's properties, from the workspace version.
     let v = env!("CARGO_PKG_VERSION");

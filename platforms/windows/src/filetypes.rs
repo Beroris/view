@@ -144,8 +144,12 @@ pub fn register(style: FileIcons) {
     changed();
 }
 
-/// Undo everything `register` did, giving back the types View took.
+/// Undo everything `register` did, giving back the types View took, and folders if this copy
+/// opens them.
 pub fn unregister() {
+    if folders_ours() {
+        take_folders(false);
+    }
     for (e, before) in values(HKEY_CURRENT_USER, KEY_TAKEN) {
         give_back(&e, &before);
     }
@@ -297,6 +301,79 @@ fn class_exists(progid: &str) -> bool {
     exists(HKEY_CLASSES_ROOT, progid)
 }
 
+// ---- Folders ----
+
+/// Where Windows keeps what opens a folder, and what "explores" one, for this user. Other
+/// programs keep entries of their own beside these, so nothing above them is ever removed.
+const FOLDER_VERBS: [&str; 2] = ["Software\\Classes\\Folder\\shell\\open", "Software\\Classes\\Folder\\shell\\explore"];
+
+fn folder_command() -> Option<String> {
+    Some(format!("\"{}\" --folder \"%1\"", std::env::current_exe().ok()?.to_string_lossy()))
+}
+
+/// Whether folders opened anywhere in Windows come to this copy of View.
+pub fn folders_ours() -> bool {
+    let set = read(HKEY_CURRENT_USER, &format!("{}\\command", FOLDER_VERBS[0]), "");
+    matches!((folder_command(), set), (Some(ours), Some(set)) if ours.eq_ignore_ascii_case(&set))
+}
+
+/// Have folders open in this View rather than File Explorer, or give them back. Only this
+/// user's own entries are written: taking them away again leaves Windows' as they were. The
+/// empty `DelegateExecute` is what stops Windows using its own handler, which it would
+/// otherwise still find beside the command.
+pub fn take_folders(on: bool) {
+    let Some(command) = folder_command() else { return };
+    for verb in FOLDER_VERBS {
+        let key = format!("{verb}\\command");
+        if on {
+            set(HKEY_CURRENT_USER, &key, "", &command);
+            set(HKEY_CURRENT_USER, &key, "DelegateExecute", "");
+        } else {
+            delete_tree(HKEY_CURRENT_USER, &key);
+            // The verb's own key too, if nothing else is in it.
+            if values(HKEY_CURRENT_USER, verb).is_empty() {
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, Wide::new(verb).pcwstr());
+                }
+            }
+        }
+    }
+    changed();
+}
+
+/// The folder Windows asked for, from how it arrived on the command line. A drive arrives as
+/// `"C:\"`, whose last two characters read as a quotation mark that's part of the name.
+pub fn folder_asked(arg: &str) -> std::path::PathBuf {
+    let arg = arg.trim();
+    match arg.strip_suffix('"') {
+        Some(drive) => std::path::PathBuf::from(format!("{drive}\\")),
+        None => std::path::PathBuf::from(arg),
+    }
+}
+
+/// Something Windows calls a folder that View doesn't show: File Explorer opens it. Started
+/// by name, it opens what it's given itself rather than asking what opens folders, which
+/// would come straight back here. In case that's ever not so, the same thing isn't handed
+/// over twice within a couple of seconds.
+pub fn hand_to_explorer(what: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mark = std::env::temp_dir().join("view-folder-handed.txt");
+    if let Ok(last) = std::fs::read_to_string(&mark) {
+        if let Some((at, was)) = last.split_once('\n') {
+            if was == what && now.saturating_sub(at.parse().unwrap_or(0)) < 2 {
+                return;
+            }
+        }
+    }
+    let _ = std::fs::write(&mark, format!("{now}\n{what}"));
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    let mut explorer = std::process::Command::new(root.join("explorer.exe"));
+    if !what.trim().is_empty() {
+        explorer.arg(what);
+    }
+    let _ = explorer.spawn();
+}
+
 /// Tell Explorer the types changed, so it draws its icons again.
 fn changed() {
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
@@ -392,6 +469,14 @@ fn values(root: HKEY, key: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_arrives_as_windows_wrote_it() {
+        assert_eq!(folder_asked("C:\\Users\\Someone\\Downloads"), std::path::PathBuf::from("C:\\Users\\Someone\\Downloads"));
+        // `"C:\"` on a command line: the backslash and quotation mark read as a quotation mark.
+        assert_eq!(folder_asked("C:\""), std::path::PathBuf::from("C:\\"));
+        assert_eq!(folder_asked(" ::{20D04FE0-3AEA-1069-A2D8-08002B30309D} "), std::path::PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+    }
 
     #[test]
     fn every_extension_once() {

@@ -153,3 +153,72 @@ pub fn local_time(t: std::time::SystemTime) -> String {
         format!("{} {}", from_wide(&date), from_wide(&time))
     }
 }
+
+/// View is two apps to the taskbar: the viewer, under the eye, and the file browser, under the
+/// folder. Each kind of window stacks with its own kind.
+///
+/// Every window says which it is. One that didn't would be put by Windows with whichever
+/// shortcut or pin of `view.exe` it found, and a pinned browser is one: a file opened from
+/// the browser would then stack under the folder with it.
+#[derive(Clone, Copy)]
+pub enum Taskbar {
+    Viewer,
+    Files,
+}
+
+impl Taskbar {
+    /// The app's ID. The installer's shortcuts, which open the browser, carry the browser's ID
+    /// and its icon: the taskbar shows the icon of the shortcut it matches to an ID, over the
+    /// one the window gives.
+    fn id(self) -> &'static str {
+        match self {
+            Taskbar::Viewer => "Beroris.View",
+            Taskbar::Files => "Beroris.View.Files",
+        }
+    }
+}
+
+/// Say which app this process's windows are, for those that don't say themselves: the boxes
+/// Windows puts up for it, and anything else with a taskbar button.
+pub fn taskbar_process(app: Taskbar) {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(Wide::new(app.id()).pcwstr());
+    }
+}
+
+/// Say which app a window is, with the icon its taskbar button has however the taskbar groups
+/// its buttons, and what pinning the button pins. `on` false takes it off again, as Windows
+/// asks before the window goes.
+pub fn taskbar_identity(hwnd: windows::Win32::Foundation::HWND, app: Taskbar, on: bool) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::Shell::SHStrDupW;
+    // System.AppUserModel: RelaunchCommand 2, RelaunchIconResource 3, RelaunchDisplayNameResource 4, ID 5.
+    let key = |pid| PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy();
+    // The icons are resources 1 and 2 in app.rc.
+    let (command, icon) = match app {
+        Taskbar::Viewer => (format!("\"{exe}\""), format!("{exe},-1")),
+        Taskbar::Files => (format!("\"{exe}\" --files"), format!("{exe},-2")),
+    };
+    // The relaunch details go before the ID, which the taskbar reads them by; off, the ID goes first.
+    let mut values = vec![(2, command), (3, icon), (4, "View".to_string()), (5, app.id().to_string())];
+    if !on {
+        values.reverse();
+    }
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) else { return };
+        for (pid, text) in values {
+            // The taskbar only takes these as VT_LPWSTR, which PROPVARIANT's own From makes as BSTR.
+            let mut value = PROPVARIANT::default();
+            if on {
+                let Ok(copy) = SHStrDupW(Wide::new(&text).pcwstr()) else { return };
+                value = PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 { vt: VT_LPWSTR, Anonymous: PROPVARIANT_0_0_0 { pwszVal: copy }, ..Default::default() }) } };
+            }
+            let _ = store.SetValue(&key(pid), &value);
+        }
+    }
+}
