@@ -7,6 +7,7 @@ mod editor;
 mod explorer;
 mod fileops;
 mod files;
+mod folderwatch;
 mod search;
 mod filetypes;
 mod gfx;
@@ -56,6 +57,12 @@ fn main() {
         filetypes::take_folders(args.get(i + 1).is_some_and(|a| a == "on"));
         return;
     }
+    // `--picker on` or `off`: have other programs' Open and Save dialogs shown by this View,
+    // or give them back to Windows. What the switch in the file browser's settings does.
+    if let Some(i) = args.iter().position(|a| a == "--picker") {
+        filetypes::take_dialogs(args.get(i + 1).is_some_and(|a| a == "on"));
+        return;
+    }
     if args.iter().any(|a| a == "--unregister") {
         filetypes::unregister();
         return;
@@ -78,7 +85,18 @@ fn main() {
     if args.iter().any(|a| a == "--space-preview") {
         std::process::exit(spacebar::run());
     }
-    // `--peek <explorer window> <file>`: the Space preview, started by the helper.
+    // The helper that catches folders File Explorer opened anyway, while View opens folders.
+    if args.iter().any(|a| a == "--folder-watch") {
+        std::process::exit(folderwatch::run());
+    }
+    // `--pick <request>`: another program's Open or Save dialog, shown by the file browser.
+    // The program is waiting on how this ends: see `files_pick.rs`.
+    if let Some(i) = args.iter().position(|a| a == "--pick") {
+        let _running = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\View.Running")) };
+        let request = args.get(i + 1).map(PathBuf::from).unwrap_or_default();
+        std::process::exit(files::pick(&request, view_core::settings::Settings::load(&util::settings_file())));
+    }
+    // `--peek <explorer window> <file> [<beside it>...]`: the Space preview, started by the helper.
     let peek = args.iter().position(|a| a == "--peek").and_then(|i| args.get(i + 1)).and_then(|h| h.parse::<isize>().ok()).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
     // `--pane <browser window>`: the file browser's preview pane, a window inside the browser's
     // own, shown the way the Space preview shows a file.
@@ -103,25 +121,32 @@ fn main() {
         if dir.is_dir() {
             // Spelled the one way, so a file asked for in it later is known to be in it.
             let dir = std::path::absolute(&dir).unwrap_or(dir);
-            // A browser window already on it comes forward, as File Explorer's would.
+            // Most often a new window is needed: what it takes longest over starts now, while
+            // the windows there are get asked after.
+            let device = files::begin_device();
+            // A browser window already on it comes forward, as File Explorer's would. Windows
+            // keeps the list of what's open on what and is slow to ask, so it isn't for nothing.
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                if let Some(there) = shellwin::showing(&dir).filter(|&w| files::is_browser(w)) {
+                if let Some(there) = files::any_open().then(|| shellwin::showing(&dir)).flatten().filter(|&w| files::is_browser(w)) {
                     if IsIconic(there).as_bool() {
                         let _ = ShowWindow(there, SW_RESTORE);
                     }
                     let _ = SetForegroundWindow(there);
+                    // Not to end in the middle of loading a driver.
+                    let _ = device.join();
                     return;
                 }
             }
-            std::process::exit(files::run(Some(dir), settings));
+            trace("no window on it yet");
+            std::process::exit(files::run(Some(dir), settings, device));
         }
         filetypes::hand_to_explorer(&asked);
         return;
     }
     // The file browser: asked for, or handed a folder rather than a file.
     if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
-        std::process::exit(files::run(path, settings));
+        std::process::exit(files::run(path, settings, files::begin_device()));
     }
     // Everything from here on is the viewer, which is an app of its own on the taskbar.
     util::taskbar_process(util::Taskbar::Viewer);
@@ -139,7 +164,7 @@ fn main() {
         let p = std::path::absolute(p).unwrap_or(p.clone());
         let pixels = screen.0 as u64 * screen.1 as u64;
         if !app::is_media(&p) && !standalone {
-            pool.submit(worker::Job { path: p, task: worker::Task::Decode(Quality::Screen), priority: 0, screen, max_pixels: pixels });
+            pool.submit(worker::Job { path: p, task: worker::Task::Decode(Quality::Screen), priority: 0, screen, max_pixels: pixels, ahead: false });
         }
     }
     let d3d = std::thread::Builder::new().name("gpu".into()).spawn(gfx::create_d3d).expect("thread");
@@ -151,7 +176,9 @@ fn main() {
     }
     let at = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|t| t.parse::<f64>().ok());
     let updated = args.iter().any(|a| a == update::UPDATED_ARG);
-    let start = app::Start { path: path.filter(|_| pane.is_none()), settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone, pane: pane.is_some() };
+    // After the file the preview is for, the ones either side of it.
+    let beside: Vec<PathBuf> = args.iter().skip_while(|a| *a != "--peek").skip(3).map(PathBuf::from).collect();
+    let start = app::Start { beside, path: path.filter(|_| pane.is_none()), settings, pool, screen, d3d, fullscreen, peek, at, updated, standalone, pane: pane.is_some() };
     if app::create(start).is_none() {
         return;
     }
@@ -164,10 +191,10 @@ fn main() {
     }
 }
 
-/// Close every View window, the Space preview and its helper, and wait (up to a few seconds)
+/// Close every View window, the Space preview and the helpers, and wait (up to a few seconds)
 /// for them to go.
 fn quit_all() {
-    let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS].map(Wide::new);
+    let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS, folderwatch::CLASS].map(Wide::new);
     for _ in 0..50 {
         let found: Vec<_> = classes.iter().filter_map(|c| unsafe { FindWindowW(c.pcwstr(), None) }.ok()).collect();
         if found.is_empty() {
@@ -198,8 +225,8 @@ mod bench {
         for f in files {
             let path = std::path::Path::new(f);
             for (name, req) in [
-                ("screen", Request { max_width: 2560, max_height: 1440, max_pixels: 2560 * 1440, slack: 2.25, background: false }),
-                ("full", Request { max_width: 0, max_height: 0, max_pixels: 268_435_456, slack: 1.0, background: false }),
+                ("screen", Request { max_width: 2560, max_height: 1440, max_pixels: 2560 * 1440, slack: 2.25, background: false, still: false, ahead: false }),
+                ("full", Request { max_width: 0, max_height: 0, max_pixels: 268_435_456, slack: 1.0, background: false, still: false, ahead: false }),
             ] {
                 let mut best = f64::MAX;
                 let mut size = (0, 0);

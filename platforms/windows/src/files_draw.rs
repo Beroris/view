@@ -146,6 +146,9 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::NewTab => 10,
         Hit::PaneToggle => 11,
         Hit::SheetClose => 12,
+        Hit::Kind => 13,
+        Hit::Accept => 14,
+        Hit::Cancel => 15,
         Hit::Pin(i) => 6000 + i as u64,
         Hit::Opt(o) => 7000 + o as u64,
         Hit::Nav(i) => 8000 + i as u64,
@@ -175,6 +178,7 @@ fn field_ring(gpu: &Gpu, fades: &mut Fades, c: &Colors, s: f32, r: D2D_RECT_F, r
 const RING_PATH: u64 = 20;
 const RING_SEARCH: u64 = 21;
 const RING_NAME: u64 = 22;
+const RING_PICK: u64 = 23;
 
 /// How lit something is by the mouse being on it.
 fn lit(fades: &mut Fades, hover: Option<Hit>, hit: Hit) -> f32 {
@@ -189,6 +193,8 @@ fn ease(at: f32, to: f32, dt: f32, rate: f32) -> (f32, bool) {
 
 /// Draws the window. True if something in it is still moving, and it should be drawn again.
 pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
+    // A picker's name box says what's selected.
+    b.pick_sync();
     let g: Geo = b.geo();
     let motion = b.motion;
     let mut moving = false;
@@ -844,10 +850,104 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         b.sheet_max = max;
         b.sheet_scroll = b.sheet_scroll.clamp(0.0, max);
     }
+    if b.pick.is_some() {
+        let state = (b.pick_ready(), b.pick_folder(), b.edit.is_some());
+        if let Some(pick) = b.pick.as_deref_mut() {
+            pick_bar(&cx, pick, &g, fades, hover, &mut hits, state);
+        }
+    }
 
     b.hits = hits;
     b.field_hit = field_hit;
     moving
+}
+
+/// A picker's bar along the foot of the window, laid out as Windows' own dialogs are: the
+/// name, the kinds of file to show, and then the button that picks and Cancel at the far end.
+/// `state` is whether there's anything for the button to pick, the folder a folder picker
+/// would pick, and whether another text box is being typed in.
+fn pick_bar(cx: &Cx, pick: &mut super::picking::Pick, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>, (ready, folder, editing): (bool, Option<std::path::PathBuf>, bool)) {
+    use super::picking::Mode;
+    let (gpu, c) = (cx.gpu, cx.c);
+    let px = |d: f32| cx.px(d);
+    let bar = rect(0.0, g.h, g.w, g.foot);
+    gpu.fill(bar, c.chrome.d2d(1.0));
+    cx.hairline_h(0.0, g.h, g.w);
+    hits.push((bar, Hit::Foot));
+    let (pad, bh, gap) = (px(14.0), px(32.0), px(8.0));
+    let y = (g.h + (g.foot - bh) / 2.0).round();
+    let mut right = g.w - pad;
+
+    // Cancel, as quiet as the browser's other buttons.
+    let cw = (cx.measure("Cancel", 13.0, 500).ceil() + px(32.0)).max(px(84.0));
+    let cancel = rect(right - cw, y, cw, bh);
+    let over = lit(fades, hover, Hit::Cancel);
+    gpu.fill_round(cancel, px(6.0), c.edge.d2d(0.05 + c.hover * over));
+    gpu.stroke_round(cancel, px(6.0), 1.0, c.edge.d2d(c.line * 1.4));
+    cx.label("Cancel", cancel, 13.0, 500, Align::Center, c.text, 1.0);
+    hits.push((cancel, Hit::Cancel));
+    right -= cw + gap;
+
+    // The button that picks, in the accent colour: the one thing the window is up for.
+    let ow = (cx.measure(pick.ok(), 13.0, 600).ceil() + px(36.0)).max(px(92.0));
+    let accept = rect(right - ow, y, ow, bh);
+    let over = lit(fades, hover, Hit::Accept);
+    let can = fades.get(RING_PICK + 1, ready, 140.0);
+    gpu.fill_round(accept, px(6.0), c.accent.d2d(0.35 + 0.65 * can));
+    if over > 0.0 {
+        gpu.fill_round(accept, px(6.0), c.accent.ink().d2d(0.10 * over * can));
+    }
+    cx.label(pick.ok(), accept, 13.0, 600, Align::Center, c.accent.ink(), 0.55 + 0.45 * can);
+    hits.push((accept, Hit::Accept));
+    right -= ow + gap + px(4.0);
+
+    // The kinds of file to show, in a box that opens a list of them.
+    if let Some(kind) = pick.kind_name() {
+        let kw = (cx.measure(kind, 13.0, 400).ceil() + px(46.0)).clamp(px(130.0), px(280.0)).min(((right - pad) * 0.42).round());
+        if kw >= px(110.0) {
+            let button = rect(right - kw, y, kw, bh);
+            let over = lit(fades, hover, Hit::Kind);
+            gpu.fill_round(button, px(6.0), c.edge.d2d(0.05 + c.hover * over));
+            gpu.stroke_round(button, px(6.0), 1.0, c.edge.d2d(c.line * 1.4));
+            cx.label(kind, rect(button.left + px(12.0), y, kw - px(40.0), bh), 13.0, 400, Align::Left, c.text, 1.0);
+            cx.glyph('\u{E70D}', rect(button.right - px(26.0), y, px(14.0), bh), 9.0, c.dim, 1.0);
+            hits.push((button, Hit::Kind));
+            right -= kw + gap;
+        }
+    }
+
+    // What the name box is called, where there's room to say, and the box.
+    let mut left = pad;
+    let lw = cx.measure(pick.label(), 12.5, 400).ceil();
+    if right - left - lw - px(10.0) >= px(200.0) {
+        cx.label(pick.label(), rect(left, y, lw + 2.0, bh), 12.5, 400, Align::Left, c.dim, 1.0);
+        left += lw + px(10.0);
+    }
+    let name = rect(left, y, (right - left).max(px(40.0)), bh);
+    let area = rect(name.left + px(10.0), name.top, name.right - name.left - px(20.0), bh);
+    let typing = pick.typing && !editing && pick.req.mode != Mode::Folder;
+    gpu.fill_round(name, px(6.0), c.field.d2d(1.0));
+    field_ring(gpu, fades, &c, g.s, name, px(6.0), RING_PICK, typing);
+    pick.name_hit = None;
+    if pick.req.mode == Mode::Folder {
+        // Not somewhere to type: it says which folder the button would pick.
+        // By its name, as the list has it: the way to it is in the address box.
+        match folder {
+            Some(folder) => cx.label(&folder.file_name().map_or(folder.to_string_lossy(), |name| name.to_string_lossy()), area, 13.0, 400, Align::Left, c.text, 1.0),
+            None => cx.label("Pick a folder", area, 13.0, 400, Align::Left, c.dim, 0.8),
+        }
+        return;
+    }
+    if typing {
+        if let Some((layout, ox)) = cx.field(&pick.name, area, &mut pick.scroll) {
+            pick.name_hit = Some((layout, ox, area));
+        }
+    } else if pick.name.is_empty() {
+        cx.label(if pick.req.mode == Mode::Save { "Type a name" } else { "Pick a file, or type its name" }, area, 13.0, 400, Align::Left, c.dim, 0.8);
+    } else {
+        cx.label(&pick.name.text(), area, 13.0, 400, Align::Left, c.text, 1.0);
+    }
+    hits.push((name, Hit::Name));
 }
 
 /// The preview pane's own drawing: its edge, and under the viewer's window, what's known about

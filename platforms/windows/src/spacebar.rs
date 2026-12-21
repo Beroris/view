@@ -252,9 +252,11 @@ extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 struct Following {
     anchor: HWND,
     path: Option<PathBuf>,
+    /// When the preview was asked for, which is a moment before it's up.
+    since: u64,
 }
 
-static mut FOLLOWING: Following = Following { anchor: HWND(std::ptr::null_mut()), path: None };
+static mut FOLLOWING: Following = Following { anchor: HWND(std::ptr::null_mut()), path: None, since: 0 };
 
 #[allow(static_mut_refs)]
 fn following() -> &'static mut Following {
@@ -269,8 +271,9 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let f = following();
             f.anchor = anchor;
             f.path = None;
+            f.since = unsafe { GetTickCount64() };
             if let Some(path) = explorer::selected_file(anchor) {
-                show(anchor, &path, 1000);
+                show(anchor, &path, &[], 1000);
                 f.path = Some(path);
                 unsafe { SetTimer(Some(hwnd), TIMER_POLL, 300, None) };
             }
@@ -300,8 +303,11 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
             if !peek_visible() {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_POLL);
+                // Gone, unless it's still on its way up.
+                if unsafe { GetTickCount64() }.saturating_sub(following().since) > 3000 {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_POLL);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -313,7 +319,7 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let f = following();
             if let Some(path) = explorer::selected_file(f.anchor) {
                 if f.path.as_ref() != Some(&path) {
-                    show(f.anchor, &path, 1000);
+                    show(f.anchor, &path, &[], 1000);
                     f.path = Some(path);
                 }
             }
@@ -345,13 +351,24 @@ pub(crate) fn hide() {
     }
 }
 
+/// What a preview is sent to have it show `path`: the window it's for, the file, a number if
+/// the sender keeps count, and the files either side of it, a line each.
+pub(crate) fn request(anchor: HWND, path: &std::path::Path, seq: Option<u32>, beside: &[PathBuf]) -> Vec<u16> {
+    let mut text = format!("{}\n{}\n{}", anchor.0 as isize, path.display(), seq.map_or(String::new(), |n| n.to_string()));
+    for p in beside {
+        text.push('\n');
+        text.push_str(&p.to_string_lossy());
+    }
+    text.encode_utf16().collect()
+}
+
 /// Show `path` in the preview window, starting the preview process if it isn't running.
 /// `anchor` is the window it's shown over, and `wait` how many milliseconds a preview that's
-/// busy is waited on: it still gets what it was sent.
-pub(crate) fn show(anchor: HWND, path: &std::path::Path, wait: u32) {
+/// busy is waited on: it still gets what it was sent. `beside` is what may be asked for next.
+pub(crate) fn show(anchor: HWND, path: &std::path::Path, beside: &[PathBuf], wait: u32) {
     trace(&format!("space: {}", path.display()));
     if let Some(peek) = peek_window() {
-        let text: Vec<u16> = format!("{}\n{}", anchor.0 as isize, path.display()).encode_utf16().collect();
+        let text = request(anchor, path, None, beside);
         let data = COPYDATASTRUCT { dwData: COPY_SHOW, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
         unsafe {
             let host = HWND(HOST.load(Ordering::Acquire) as *mut _);
@@ -361,7 +378,7 @@ pub(crate) fn show(anchor: HWND, path: &std::path::Path, wait: u32) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    let _ = std::process::Command::new(exe).arg("--peek").arg((anchor.0 as isize).to_string()).arg(path).spawn();
+    let _ = std::process::Command::new(exe).arg("--peek").arg((anchor.0 as isize).to_string()).arg(path).args(beside.iter().filter(|p| p.to_str().is_some())).spawn();
 }
 
 /// The Run-key value that starts the helper when the user signs in.

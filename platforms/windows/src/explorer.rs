@@ -90,6 +90,77 @@ pub fn selected_file(window: HWND) -> Option<PathBuf> {
     }
 }
 
+/// What a File Explorer window is showing, to someone who'd rather show it themselves.
+pub enum Showing {
+    /// Nothing that can be asked about yet: the window is still being put together.
+    NotYet,
+    /// Something that isn't one folder on a disk: This PC, Control Panel, a search, several tabs.
+    Other,
+    /// A folder on a disk.
+    Folder(PathBuf),
+}
+
+/// What `window`, a File Explorer window, is showing.
+pub fn showing(window: HWND) -> Showing {
+    unsafe {
+        let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) else { return Showing::NotYet };
+        let mut tabs = tabs(&windows, window);
+        if tabs.len() > 1 {
+            return Showing::Other;
+        }
+        let Some(browser) = tabs.pop() else { return Showing::NotYet };
+        let Ok(view) = browser.QueryActiveShellView() else { return Showing::NotYet };
+        let Ok(view) = view.cast::<IFolderView>() else { return Showing::Other };
+        let Ok(folder) = view.GetFolder::<IPersistFolder2>() else { return Showing::Other };
+        let Ok(name) = folder.GetCurFolder() else { return Showing::Other };
+        let mut buf = vec![0u16; 32768];
+        let named = SHGetPathFromIDListEx(name, &mut buf, GPFIDL_DEFAULT).as_bool();
+        CoTaskMemFree(Some(name as *const _));
+        let path = from_wide(&buf);
+        match named && !path.is_empty() {
+            true => Showing::Folder(PathBuf::from(path)),
+            false => Showing::Other,
+        }
+    }
+}
+
+/// Every file picked out in `window`, a File Explorer window with one tab.
+pub fn selection(window: HWND) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) else { return out };
+        let Some(view) = tabs(&windows, window).pop().and_then(|b| b.QueryActiveShellView().ok()).and_then(|v| v.cast::<IFolderView2>().ok()) else { return out };
+        let Ok(selection) = view.GetSelection(false) else { return out };
+        for i in 0..selection.GetCount().unwrap_or(0) {
+            let Ok(name) = selection.GetItemAt(i).and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH)) else { continue };
+            let path = from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.0 as *const _));
+            if !path.is_empty() {
+                out.push(PathBuf::from(path));
+            }
+        }
+    }
+    out
+}
+
+/// The browser behind each tab of an Explorer window.
+fn tabs(windows: &IShellWindows, window: HWND) -> Vec<IShellBrowser> {
+    let mut out = Vec::new();
+    unsafe {
+        for i in 0..windows.Count().unwrap_or(0) {
+            let Ok(item) = windows.Item(&VARIANT::from(i)) else { continue };
+            let Ok(app) = item.cast::<IWebBrowserApp>() else { continue };
+            if app.HWND().map(|h| h.0 as isize) != Ok(window.0 as isize) {
+                continue;
+            }
+            if let Ok(browser) = item.cast::<IServiceProvider>().and_then(|p| p.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)) {
+                out.push(browser);
+            }
+        }
+    }
+    out
+}
+
 fn desktop_browser(windows: &IShellWindows) -> Option<IShellBrowser> {
     unsafe {
         let location = VARIANT::from(0i32); // CSIDL_DESKTOP

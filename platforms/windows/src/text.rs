@@ -132,6 +132,22 @@ impl Text {
         if unsafe { layout.GetMetrics(&mut m) }.is_ok() { (m.widthIncludingTrailingWhitespace, m.height) } else { (0.0, 0.0) }
     }
 
+    /// Load the fonts and set a little text in them, which is slow the first time only. For
+    /// when there's nothing to do but wait on the graphics driver: the first frame then has
+    /// its fonts ready.
+    pub fn warm(&self, scale: f32) {
+        let set = |s: &str, f: Option<IDWriteTextFormat>| {
+            if let Some(l) = f.and_then(|f| self.layout(s, &f, 400.0, 40.0)) {
+                Text::size(&l);
+            }
+        };
+        const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 .,-_()/:";
+        for weight in [400, 500, 600] {
+            set(LETTERS, self.format((13.0 * scale).round(), weight, Align::Left, false));
+        }
+        set("\u{E80F}\u{E72B}", self.icons((15.0 * scale).round()));
+    }
+
     /// Forget cached formats, after a DPI change.
     pub fn reset(&self) {
         self.formats.borrow_mut().clear();

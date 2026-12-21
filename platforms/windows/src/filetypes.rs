@@ -142,6 +142,15 @@ pub fn register(style: FileIcons) {
     }
     take_and_give_back();
     changed();
+    // After an update the helper that watches for folders has to start again, and a copy from
+    // before there was one gets it now.
+    if folders_ours() {
+        watch_folders(true);
+    }
+    // And the library that shows other programs' dialogs is this version's, where it's on.
+    if read(HKEY_CURRENT_USER, KEY_PICKER, "On").as_deref() == Some("1") {
+        take_dialogs(true);
+    }
 }
 
 /// Undo everything `register` did, giving back the types View took, and folders if this copy
@@ -149,6 +158,9 @@ pub fn register(style: FileIcons) {
 pub fn unregister() {
     if folders_ours() {
         take_folders(false);
+    }
+    if exists(HKEY_CURRENT_USER, KEY_PICKER) {
+        take_dialogs(false);
     }
     for (e, before) in values(HKEY_CURRENT_USER, KEY_TAKEN) {
         give_back(&e, &before);
@@ -338,7 +350,149 @@ pub fn take_folders(on: bool) {
             }
         }
     }
+    watch_folders(on);
     changed();
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const WATCH_VALUE: &str = "View folders";
+
+/// Keep the helper that catches folders File Explorer opened anyway (see `folderwatch`)
+/// running: now, and from every sign-in. Or stop it, and take it out of signing in.
+pub fn watch_folders(on: bool) {
+    if !on {
+        delete_value(HKEY_CURRENT_USER, RUN_KEY, WATCH_VALUE);
+        return crate::folderwatch::stop();
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let command = format!("\"{}\" --folder-watch", exe.to_string_lossy());
+    if read(HKEY_CURRENT_USER, RUN_KEY, WATCH_VALUE).as_deref() != Some(command.as_str()) {
+        set(HKEY_CURRENT_USER, RUN_KEY, WATCH_VALUE, &command);
+    }
+    crate::folderwatch::start();
+}
+
+// ---- Windows' Open and Save dialogs ----
+
+const KEY_PICKER: &str = "Software\\View\\Picker";
+/// What Windows calls its Open dialog and its Save dialog. A program asks for one by these
+/// names, and is given whatever library is registered under it: Windows' own, unless this
+/// user has another.
+const DIALOGS: [&str; 2] = ["{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}", "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"];
+/// View's library for them (`platforms/windows-picker`), which is installed beside View.
+const PICKER_LIBRARY: &str = "viewpick.dll";
+
+fn dialog_key(dialog: &str) -> String {
+    format!("{KEY_CLASSES}\\CLSID\\{dialog}\\InprocServer32")
+}
+
+/// Where the copies of the library that programs load are kept.
+fn picker_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("View").join("picker"))
+}
+
+/// Whether a library registered for a dialog is one of View's copies.
+fn picker_copy(library: &str) -> bool {
+    let library = std::path::Path::new(library);
+    library.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("viewpick-")) && picker_dir().is_some_and(|dir| library.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy())))
+}
+
+/// Whether this copy of View could show Windows' dialogs: only one that's installed, with
+/// its library beside it. A portable copy can be moved or deleted, and then no program could
+/// be handed a file by it.
+pub fn dialogs_possible() -> bool {
+    !crate::util::is_portable() && std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(PICKER_LIBRARY))).is_some_and(|library| library.is_file())
+}
+
+/// Whether other programs' Open and Save dialogs are shown by this copy of View.
+pub fn dialogs_ours() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    read(HKEY_CURRENT_USER, KEY_PICKER, "On").as_deref() == Some("1")
+        && read(HKEY_CURRENT_USER, KEY_PICKER, "Exe").is_some_and(|e| e.eq_ignore_ascii_case(&exe.to_string_lossy()))
+        && DIALOGS.iter().all(|dialog| read(HKEY_CURRENT_USER, &dialog_key(dialog), "").is_some_and(|library| picker_copy(&library) && std::path::Path::new(&library).is_file()))
+}
+
+/// Have other programs' Open and Save dialogs shown by this View, or give them back to
+/// Windows. True if it's now as asked.
+///
+/// Only this user's own entries are written, as with folders: taking them away again leaves
+/// Windows' as they were. Programs that run as administrator, and 32-bit ones, don't look at
+/// these entries, and keep Windows' dialog.
+///
+/// The library is loaded by every program that shows a dialog, and can't be replaced while
+/// one of them has it. So programs are given a copy, named after what's in it: a new version
+/// of View brings a new copy, and the old one goes when the last program lets go of it.
+pub fn take_dialogs(on: bool) -> bool {
+    let Some(dir) = picker_dir() else { return false };
+    let copies = || std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| picker_copy(&p.to_string_lossy()));
+    if !on {
+        for (n, dialog) in DIALOGS.iter().enumerate() {
+            let key = dialog_key(dialog);
+            if !read(HKEY_CURRENT_USER, &key, "").is_some_and(|library| picker_copy(&library)) {
+                continue;
+            }
+            // Whatever was there before View, if anything was, is there again.
+            match read(HKEY_CURRENT_USER, KEY_PICKER, &format!("Before{n}")) {
+                Some(before) => set(HKEY_CURRENT_USER, &key, "", &before),
+                None => {
+                    delete_tree(HKEY_CURRENT_USER, &key);
+                    // The dialog's own key too, if nothing else is in it.
+                    unsafe {
+                        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, Wide::new(&format!("{KEY_CLASSES}\\CLSID\\{dialog}")).pcwstr());
+                    }
+                }
+            }
+        }
+        delete_tree(HKEY_CURRENT_USER, KEY_PICKER);
+        // A copy some program still has stays until that program closes; it shows Windows'
+        // dialog from now on, since it looks for the switch each time.
+        for copy in copies() {
+            let _ = std::fs::remove_file(copy);
+        }
+        // The folder they were in, and the one that was in, if there's nothing else there.
+        let _ = std::fs::remove_dir(&dir);
+        if let Some(parent) = dir.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        return true;
+    }
+    if !dialogs_possible() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(Ok(bytes)) = exe.parent().map(|d| std::fs::read(d.join(PICKER_LIBRARY))) else { return false };
+    let stamp = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let library = dir.join(format!("viewpick-{stamp:016x}.dll"));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    if std::fs::metadata(&library).map_or(true, |m| m.len() != bytes.len() as u64) && std::fs::write(&library, &bytes).is_err() {
+        return false;
+    }
+    // Apps from the Store run boxed in, and can't read this user's folders. One that asked
+    // for a dialog and couldn't load the library would get no dialog at all, so they're let
+    // read it; having loaded it, it sends them to Windows' dialog.
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+        let _ = std::process::Command::new(root.join("System32").join("icacls.exe")).arg(&dir).args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/grant", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"]).creation_flags(0x0800_0000).status();
+    }
+    let path = library.to_string_lossy().to_string();
+    for (n, dialog) in DIALOGS.iter().enumerate() {
+        let key = dialog_key(dialog);
+        if let Some(before) = read(HKEY_CURRENT_USER, &key, "").filter(|b| !picker_copy(b)) {
+            set(HKEY_CURRENT_USER, KEY_PICKER, &format!("Before{n}"), &before);
+        }
+        set(HKEY_CURRENT_USER, &key, "", &path);
+        set(HKEY_CURRENT_USER, &key, "ThreadingModel", "Apartment");
+    }
+    // What the library reads each time a dialog is asked for: whether to, and with which View.
+    set(HKEY_CURRENT_USER, KEY_PICKER, "Exe", &exe.to_string_lossy());
+    set(HKEY_CURRENT_USER, KEY_PICKER, "On", "1");
+    for old in copies().filter(|p| *p != library) {
+        let _ = std::fs::remove_file(old);
+    }
+    dialogs_ours()
 }
 
 /// The folder Windows asked for, from how it arrived on the command line. A drive arrives as

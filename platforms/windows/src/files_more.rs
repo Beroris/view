@@ -105,6 +105,8 @@ pub enum Opt {
     Preview,
     /// Folders opened anywhere in Windows come to View.
     Folders,
+    /// Other programs' Open and Save dialogs are shown by View.
+    Dialogs,
 }
 
 /// One of the settings with several answers, picked from a list.
@@ -145,7 +147,13 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
         '\u{E713}',
         &[
             ("Opening", &[(Ctl::Switch(Opt::SingleClick), "Open with one click", "Ctrl or Shift and a click still select."), (Ctl::Switch(Opt::NewTabHome), "New tabs open Home", "Rather than the folder that's showing.")]),
-            ("Windows", &[(Ctl::Switch(Opt::Folders), "Open folders in View", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer.")]),
+            (
+                "Windows",
+                &[
+                    (Ctl::Switch(Opt::Folders), "Open folders in View", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer."),
+                    (Ctl::Switch(Opt::Dialogs), "Use View for Open and Save dialogs", "Other apps' Open and Save dialogs come up as View. Apps that are open now need a restart."),
+                ],
+            ),
             ("Tabs", &[(Ctl::Switch(Opt::HideSingleTab), "Hide the tab strip with one tab", "It comes back with a second tab.")]),
             ("Deleting", &[(Ctl::Switch(Opt::ConfirmDelete), "Ask before deleting", "They go to the Recycle Bin either way, and Ctrl+Z undoes it.")]),
         ],
@@ -1172,6 +1180,7 @@ impl Browser {
             Opt::ShowSize => f.show_size,
             Opt::Preview => f.preview,
             Opt::Folders => self.folders_ours,
+            Opt::Dialogs => self.dialogs_ours,
         }
     }
 
@@ -1186,6 +1195,17 @@ impl Browser {
             crate::filetypes::take_folders(on);
             self.folders_ours = crate::filetypes::folders_ours();
             self.shell_sync();
+            return self.invalidate();
+        }
+        // Nor is this one: it's which library Windows gives a program that asks for a dialog.
+        if o == Opt::Dialogs {
+            if on && !crate::filetypes::dialogs_possible() {
+                return self.say("Only an installed View can show other apps' dialogs");
+            }
+            if !crate::filetypes::take_dialogs(on) && on {
+                self.say("Windows wouldn't let View take the dialogs");
+            }
+            self.dialogs_ours = crate::filetypes::dialogs_ours();
             return self.invalidate();
         }
         let f = &mut self.settings.files;
@@ -1224,7 +1244,7 @@ impl Browser {
             Opt::ShowType => f.show_type = on,
             Opt::ShowSize => f.show_size = on,
             Opt::Preview => f.preview = on,
-            Opt::Folders => {}
+            Opt::Folders | Opt::Dialogs => {}
         }
         // What's set in the settings is kept there and then, not only when the window
         // closes: it would be lost if the window never got to.

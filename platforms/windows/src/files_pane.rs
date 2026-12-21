@@ -26,6 +26,9 @@ const TRIES: u8 = 3;
 /// mouse with it, so a slow one costs only that.
 const PEEK_START: Duration = Duration::from_secs(3);
 const PEEK_WAIT: u32 = 120;
+/// The least time between one file and the next being sent to a preview, so that running
+/// through a folder doesn't open every file in it.
+const PACE: Duration = Duration::from_millis(100);
 /// How long a viewer may go without answering before it's taken to have stopped: a little
 /// over what Windows itself allows a window.
 const SILENCE: Duration = Duration::from_secs(6);
@@ -52,6 +55,8 @@ pub struct Pane {
     showing: Option<PathBuf>,
     told: Option<PathBuf>,
     want: Option<PathBuf>,
+    /// When the viewer was last given something new.
+    sent: Option<Instant>,
     /// The viewer is about to be told what's wanted.
     due: bool,
     /// The number of what it was last sent, and whether it has yet to say it got it.
@@ -117,6 +122,14 @@ impl Browser {
         it.special.is_none().then(|| it.path.clone())
     }
 
+    /// The files either side of one that's being previewed, as the list has them: the next one
+    /// and the one before. A preview reads the photos among them ahead. Only from the same
+    /// folder: a search finds files in others, which may be slow to get to.
+    fn beside(&self, path: &Path) -> Vec<PathBuf> {
+        let Some(row) = self.rows.iter().position(|&i| self.items[i].path == path) else { return Vec::new() };
+        [row.checked_add(1), row.checked_sub(1)].into_iter().flatten().filter_map(|r| self.rows.get(r)).map(|&i| &self.items[i]).filter(|it| !it.dir && it.special.is_none() && it.path.parent() == path.parent()).map(|it| it.path.clone()).collect()
+    }
+
     /// Space: the preview window comes up with the selected file, or goes if it's up.
     pub(super) fn peek_toggle(&mut self) {
         match &self.peeked {
@@ -127,7 +140,7 @@ impl Browser {
             Some((_, at)) if at.elapsed() < PEEK_START => {}
             _ => match self.peek_target() {
                 Some(path) => {
-                    crate::spacebar::show(self.hwnd, &path, PEEK_WAIT);
+                    crate::spacebar::show(self.hwnd, &path, &self.beside(&path), PEEK_WAIT);
                     self.peeked = Some((path, Instant::now()));
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER_PEEK, 80, None);
@@ -165,29 +178,13 @@ impl Browser {
             return;
         }
         if let Some(path) = self.peek_target().filter(|path| path != shown) {
-            crate::spacebar::show(self.hwnd, &path, PEEK_WAIT);
+            crate::spacebar::show(self.hwnd, &path, &self.beside(&path), PEEK_WAIT);
             self.peeked = Some((path, Instant::now()));
         }
     }
 
-    /// Keep the pane in step with the window: started when it's wanted, stopped when it
-    /// isn't, put where it belongs, and told what's selected once the selection has rested.
-    pub(super) fn pane_sync(&mut self, g: &Geo) {
-        if g.pane <= 0.0 {
-            if self.pane.child.is_some() || self.pane.window.is_some() || self.pane.fails > 0 || self.pane.broken.is_some() {
-                self.pane_stop();
-            }
-            return;
-        }
-        // A box on its way past one file isn't a file chosen to look at.
-        let target = match self.selected.len() {
-            1 if self.boxed().is_none() && (!self.virtual_dir() || self.home()) => self.selected.iter().next().map(|&i| &self.items[i]).filter(|it| it.special.is_none()).map(|it| it.path.clone()),
-            _ => None,
-        };
-        if target != self.pane.want {
-            self.pane.want = target;
-            self.pane.details.clear();
-        }
+    /// Start the viewer, if the pane is without one.
+    pub(super) fn pane_start(&mut self) {
         // Not started for a file the last one stopped on, nor after too many have stopped.
         let hopeless = self.pane.fails >= TRIES || (self.pane.want.is_some() && self.pane.want == self.pane.broken);
         if self.pane.child.is_none() && !hopeless {
@@ -204,13 +201,54 @@ impl Browser {
                 Err(_) => self.pane.fails = TRIES,
             }
         }
+    }
+
+    /// Keep the pane in step with the window: started when it's wanted, stopped when it
+    /// isn't, put where it belongs, and told what's selected once the selection has rested.
+    pub(super) fn pane_sync(&mut self, g: &Geo) {
+        // The window Space brings up follows the selection straight away too, rather than when
+        // its timer next comes round.
+        if self.peeked.as_ref().is_some_and(|(_, at)| at.elapsed() >= PACE) && self.peek_target().is_some_and(|path| self.peeked.as_ref().is_some_and(|(shown, _)| *shown != path)) {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_TIMER, WPARAM(TIMER_PEEK), LPARAM(0));
+            }
+        }
+        if g.pane <= 0.0 {
+            if self.pane.child.is_some() || self.pane.window.is_some() || self.pane.fails > 0 || self.pane.broken.is_some() {
+                self.pane_stop();
+            }
+            return;
+        }
+        // A box on its way past one file isn't a file chosen to look at.
+        let target = match self.selected.len() {
+            1 if self.boxed().is_none() && (!self.virtual_dir() || self.home()) => self.selected.iter().next().map(|&i| &self.items[i]).filter(|it| it.special.is_none()).map(|it| it.path.clone()),
+            _ => None,
+        };
+        if target != self.pane.want {
+            crate::util::trace("pane: selection moved");
+            self.pane.want = target;
+            self.pane.details.clear();
+        }
+        self.pane_start();
         // Once its window is up, that is: until then there's nobody to tell.
         if self.pane.window.is_some() && self.pane.want != self.pane.told && !self.pane.due {
             self.pane.due = true;
+            // A file chosen on its own is shown at once. Going through many with a key held
+            // down shows one every so often: each has to be opened, and is gone a moment later.
+            let wait = self.pane.sent.map_or(Duration::ZERO, |at| PACE.saturating_sub(at.elapsed()));
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER_PANE, 110, None);
+                if wait.is_zero() {
+                    let _ = PostMessageW(Some(self.hwnd), WM_TIMER, WPARAM(TIMER_PANE), LPARAM(0));
+                } else {
+                    SetTimer(Some(self.hwnd), TIMER_PANE, wait.as_millis() as u32, None);
+                }
             }
         }
+        self.pane_place(g);
+    }
+
+    /// Put the viewer's window where the pane is now.
+    fn pane_place(&mut self, g: &Geo) {
         if let Some(window) = self.pane.window {
             let r = self.pane_rect(g);
             if r != self.pane.placed {
@@ -361,6 +399,9 @@ impl Browser {
         self.pane.window = Some(window);
         (self.pane.showing, self.pane.told) = (None, None);
         self.pane.placed = (0, 0, 0, 1);
+        // Its size first, so the photo is decoded for it.
+        let g = self.geo();
+        self.pane_place(&g);
         self.pane_send();
         self.invalidate();
     }
@@ -377,6 +418,7 @@ impl Browser {
             // Something new to show. It's given a number, so that the viewer can tell it from
             // the same thing sent a second time because the first wasn't answered.
             self.pane.seq = self.pane.seq.wrapping_add(1);
+            self.pane.sent = Some(Instant::now());
             self.pane.told = self.pane.want.clone();
             self.pane.unheard = true;
             // Something else is to show now, so the file a viewer stopped on can be tried again.
@@ -402,7 +444,7 @@ impl Browser {
         }
         match self.pane.told.clone() {
             Some(path) => {
-                let text: Vec<u16> = format!("{}\n{}\n{}", self.hwnd.0 as isize, path.to_string_lossy(), self.pane.seq).encode_utf16().collect();
+                let text = crate::spacebar::request(self.hwnd, &path, Some(self.pane.seq), &self.beside(&path));
                 let data = COPYDATASTRUCT { dwData: crate::spacebar::COPY_SHOW, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
                 let mut taken = 0usize;
                 // The viewer only notes it and answers, so this is quick. If it's busy with

@@ -97,7 +97,9 @@ pub fn trace(what: &str) {
     let Some(start) = START.get_or_init(|| std::env::var_os("VIEW_TRACE").map(|_| process_start().unwrap_or_else(Instant::now))) else {
         return;
     };
-    let line = format!("{:>8.2} ms  {}\n", start.elapsed().as_secs_f64() * 1000.0, what);
+    // The clock and the process too, so that windows that work together can be read side by side.
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64() * 1000.0);
+    let line = format!("{:>8.2} ms  {}  @{} {clock:.2}\n", start.elapsed().as_secs_f64() * 1000.0, what, std::process::id());
     let path = std::env::temp_dir().join("view-trace.txt");
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

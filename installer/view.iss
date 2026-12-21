@@ -1,13 +1,17 @@
 ; View's installer: a normal Windows setup wizard, for the current user, with no admin rights.
 ;
 ; Build it with scripts/package-windows.ps1, which passes the version and the built exe:
-;   ISCC.exe /DAppVersion=1.0.0 /DSourceExe=..\target\release\view.exe installer\view.iss
+;   ISCC.exe /DAppVersion=1.0.0 /DSourceExe=..\target\release\view.exe /DSourcePicker=..\target\release\viewpick.dll installer\view.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\view.exe"
+#endif
+; The library other apps load when View shows their Open and Save dialogs.
+#ifndef SourcePicker
+  #define SourcePicker "..\target\release\viewpick.dll"
 #endif
 
 #define AppName "View"
@@ -58,10 +62,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; View itself runs only while a picture is open. Space preview is the one thing that starts
 ; when you sign in, and only if it's ticked here or turned on in View's menu.
 Name: "spacepreview"; Description: "Preview files with Space in File Explorer (starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked
+; Off unless it's ticked: it changes what every other app shows when it asks for a file. The
+; same switch is in View's settings (General, Windows), to turn on or off later.
+; Over a View that's already installed it starts unticked every time, so an update only
+; changes it if it's ticked again there and then.
+Name: "dialogs"; Description: "Use View for other apps' Open and Save dialogs"; GroupDescription: "Options:"; Flags: unchecked checkedonce
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Options:"; Flags: unchecked
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
+; No app loads this copy: View hands them one of their own (see `take_dialogs`), so this one
+; can always be replaced.
+Source: "{#SourcePicker}"; DestDir: "{app}"; DestName: "viewpick.dll"; Flags: ignoreversion
 
 [Icons]
 ; View's shortcuts open its file browser; the viewer opens when a file is opened. They have the
@@ -87,6 +99,10 @@ Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}"; Flags: uninsdelet
 [Run]
 ; The file types View opens, with its icons for them, in the style picked in View's menu.
 Filename: "{app}\{#AppExe}"; Parameters: "--register"; Flags: runhidden waituntilterminated
+; Open and Save dialogs, if that was ticked by someone (see DialogsAsked). Otherwise the
+; switch stays as it was set in View, and --register, above, has brought the library up to
+; date where it's on.
+Filename: "{app}\{#AppExe}"; Parameters: "--picker on"; Flags: runhidden waituntilterminated; Tasks: dialogs; Check: DialogsAsked
 ; Space preview, if it's on (from this install or from View's menu): start it again now, since
 ; installing closed it.
 Filename: "{app}\{#AppExe}"; Parameters: "--space-preview"; Flags: nowait runasoriginaluser; Check: SpacePreviewOn
@@ -97,6 +113,10 @@ Filename: "ms-settings:defaultapps?registeredAppUser={#AppName}"; Description: "
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
+; The copies of the dialog library that other apps loaded: --unregister removes them, and
+; this takes the folders they were in.
+Type: dirifempty; Name: "{localappdata}\{#AppName}\picker"
+Type: dirifempty; Name: "{localappdata}\{#AppName}"
 
 [Code]
 { Asks every open View window to close, so the exe can be replaced or removed, then waits until
@@ -122,6 +142,14 @@ end;
 function SpacePreviewOn(): Boolean;
 begin
   Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'View Space preview');
+end;
+
+{ The tick for Open and Save dialogs only counts when someone ticked it: in the wizard, or by
+  naming it on the command line (/MERGETASKS=dialogs). An update installed silently carries
+  the last install's ticks along, and mustn't turn back on what's since been turned off in View. }
+function DialogsAsked(): Boolean;
+begin
+  Result := (not WizardSilent()) or (Pos('dialogs', Lowercase(ExpandConstant('{param:TASKS|}') + ExpandConstant('{param:MERGETASKS|}'))) > 0);
 end;
 
 { View's own updater passes /REOPEN=1, and /REOPENFILE= with the file that was open. }
@@ -153,10 +181,13 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     QuitView();
-    { Gives back the file types View took, before the registry entries below go. }
+    { Gives back the file types View took, and folders and Open and Save dialogs if View had
+      those, before the registry entries below go. }
     Exec(ExpandConstant('{app}\{#AppExe}'), '--unregister', '', SW_HIDE, ewWaitUntilTerminated, Code);
     { Space preview may have been turned on from View's menu rather than here. }
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'View Space preview');
+    { The helper behind "Open folders in View": --unregister takes it out, and this makes sure. }
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'View folders');
   end;
   if (CurUninstallStep = usPostUninstall) and DirExists(ExpandConstant('{userappdata}\{#AppName}')) and not UninstallSilent() then
   begin

@@ -1,8 +1,10 @@
-//! Thumbnails for the filmstrip and the grid, made off the window's thread. Windows' own
-//! thumbnail cache comes first, since it's usually there already and quick; where Windows has
-//! none (a format without a thumbnail handler), View decodes a small copy itself; failing both,
-//! the file type's icon. Only what's asked for is made, nearest first, and the least recently
-//! drawn are let go past a memory budget.
+//! Thumbnails for the filmstrip and the grid, made off the window's thread. View decodes a
+//! small copy of an ordinary photo itself, which takes a few milliseconds where Windows takes
+//! fifty or more to make one, and no longer than Windows does to look up one it has. For
+//! everything else, and on a slow disk, Windows' own thumbnails come first; where it has none (a
+//! format without a thumbnail handler), View decodes the file all the same; failing both, the
+//! file type's icon. Only what's asked for is made, nearest first, and the least recently drawn
+//! are let go past a memory budget.
 
 use crate::gfx::{Gpu, Texture};
 use std::collections::{HashMap, HashSet};
@@ -193,7 +195,11 @@ fn work(shared: Arc<Shared>) {
         if !shared.busy.lock().unwrap().insert(path.clone()) {
             continue;
         }
+        let started = std::time::Instant::now();
         let bitmap = make(wic.as_ref(), &path);
+        if crate::util::tracing() {
+            crate::util::trace(&format!("thumbnail: {} in {:.1} ms", path.display(), started.elapsed().as_secs_f64() * 1000.0));
+        }
         shared.busy.lock().unwrap().remove(&path);
         shared.done.lock().unwrap().push((path, bitmap));
         let hwnd = shared.hwnd.load(Ordering::Relaxed);
@@ -203,21 +209,43 @@ fn work(shared: Arc<Shared>) {
     }
 }
 
-/// One thumbnail: Windows' own, else a small decode, else the type's icon.
+/// Whether View makes this one's thumbnail quicker than Windows: the common still formats, up
+/// to a size that decodes in a moment, and on this PC. A JPEG is decoded small from the start,
+/// so a much bigger one is still quick. Not from a hard disk, a card or a stick, where reading
+/// the whole photo is the slow part: Windows keeps the thumbnails it makes, and reads it once.
+fn quicker_here(path: &Path) -> bool {
+    let most = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
+        Some("jpg" | "jpeg" | "jfif") => 16 << 20,
+        Some("png" | "bmp") => 4 << 20,
+        _ => return false,
+    };
+    crate::fileops::at_hand(path).is_some_and(|size| size <= most) && crate::fileops::quick_disk(path)
+}
+
+/// One thumbnail: a small decode or Windows' own, whichever is quicker, else the other, else
+/// the type's icon.
 fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
     let shrink = |b: Bitmap| {
         let (w, h) = view_core::picture::fit_within(b.width, b.height, SIZE, SIZE, u64::MAX);
         if (w, h) == (b.width, b.height) { Some(b) } else { view_core::picture::downscale(&b, w, h) }
     };
+    let own = || {
+        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0, background: false, still: true, ahead: false };
+        let p = crate::worker::decode(wic, path, req, &AtomicBool::new(false)).ok()?;
+        let f = &p.frames[0].bitmap;
+        let (w, h, data) = view_core::orient::apply(p.orient, f.width, f.height, &f.data);
+        shrink(Bitmap { width: w, height: h, data })
+    };
+    let here = quicker_here(path);
+    if let Some(b) = here.then(own).flatten() {
+        return Some(b);
+    }
     if let Some(b) = crate::shell::art(path, SIZE as i32) {
         return shrink(b);
     }
-    if !crate::app::is_media(path) {
-        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0, background: false };
-        if let Ok(p) = crate::worker::decode(wic, path, req, &AtomicBool::new(false)) {
-            let f = &p.frames[0].bitmap;
-            let (w, h, data) = view_core::orient::apply(p.orient, f.width, f.height, &f.data);
-            return shrink(Bitmap { width: w, height: h, data });
+    if !here && !crate::app::is_media(path) {
+        if let Some(b) = own() {
+            return Some(b);
         }
     }
     crate::shell::thumbnail(path, SIZE as i32).and_then(shrink)
