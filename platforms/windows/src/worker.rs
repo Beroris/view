@@ -18,6 +18,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+/// The most memory an animation decoded ahead may take: a longer one keeps its first frame, and
+/// is read as it plays.
+const AHEAD_ANIMATION: usize = 32 << 20;
+
 /// Posted to the window when a job finishes.
 pub const WM_JOB_DONE: u32 = WM_APP + 1;
 
@@ -40,6 +44,8 @@ pub struct Job {
     pub screen: (u32, u32),
     /// The most pixels a full decode may keep.
     pub max_pixels: u64,
+    /// Decoded for the preview before it's asked for: see `Request::ahead`.
+    pub ahead: bool,
 }
 
 pub enum Output {
@@ -220,8 +226,8 @@ fn run(wic: Option<&Wic>, job: &Job, cancel: &AtomicBool) -> Option<Done> {
         Task::Metadata => finish(Quality::Full, Output::Camera(view_core::metadata::read(&job.path))),
         Task::Decode(quality) => {
             let req = match quality {
-                Quality::Screen => Request { max_width: job.screen.0, max_height: job.screen.1, max_pixels: job.max_pixels, slack: 2.25, background: job.priority > 12 },
-                Quality::Full => Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false },
+                Quality::Screen => Request { max_width: job.screen.0, max_height: job.screen.1, max_pixels: job.max_pixels, slack: 2.25, background: job.priority > 12, still: false, ahead: job.ahead },
+                Quality::Full => Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false, still: false, ahead: false },
             };
             match decode(wic, &job.path, req, cancel) {
                 Ok(p) => {
@@ -236,7 +242,7 @@ fn run(wic: Option<&Wic>, job: &Job, cancel: &AtomicBool) -> Option<Done> {
             }
         }
         Task::Copy => {
-            let req = Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false };
+            let req = Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false, still: false, ahead: false };
             match decode(wic, &job.path, req, cancel) {
                 Ok(p) => {
                     let f = &p.frames[0].bitmap;
@@ -300,6 +306,7 @@ fn decode_own(wic: Option<&Wic>, path: &Path, format: Format, req: Request, canc
         max_pixels: req.max_pixels,
         slack: req.slack,
         background: req.background,
+        animation_bytes: if req.still { 0 } else if req.ahead { AHEAD_ANIMATION } else { view_core::decode::Limits::default().animation_bytes },
         ..Default::default()
     };
     let mut p = view_core::decode::decode(&data, format, limits, cancel).map_err(|e| if e == "cancelled" { Failure::Cancelled } else { Failure::Broken(e) })?;

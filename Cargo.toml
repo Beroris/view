@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/view-core", "platforms/windows", "platforms/desktop"]
+members = ["crates/view-core", "platforms/windows", "platforms/windows-picker", "platforms/desktop"]
 
 [workspace.package]
-version = "1.5.5"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-only"

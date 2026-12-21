@@ -618,6 +618,51 @@ pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     })
 }
 
+/// How big a file is, if its contents are on this PC to be read: not on another computer, and
+/// not only in the cloud, where reading it would download it, nor a link to somewhere else.
+pub fn at_hand(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+    let away = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    if remote(path) {
+        return None;
+    }
+    // A link isn't followed: what it stands for could be anywhere.
+    std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() && m.file_attributes() & away == 0).map(|m| m.len())
+}
+
+/// Whether a file is on a solid-state disk inside this PC, where reading it takes no time to
+/// speak of. Asked once for each drive; anything Windows won't say is taken as slow.
+pub fn quick_disk(path: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty};
+    static KNOWN: std::sync::Mutex<Vec<(u8, bool)>> = std::sync::Mutex::new(Vec::new());
+    let text = path.to_string_lossy();
+    let &[letter, b':', b'\\', ..] = text.as_bytes() else { return false };
+    let letter = letter.to_ascii_uppercase();
+    if let Some(&(_, quick)) = KNOWN.lock().unwrap().iter().find(|(l, _)| *l == letter) {
+        return quick;
+    }
+    let ask = || {
+        let root = Wide::new(&format!("{}:\\", letter as char));
+        // 3 is a disk that stays in the PC, as Windows sees it: not a card or a stick.
+        if unsafe { GetDriveTypeW(root.pcwstr()) } != 3 {
+            return None;
+        }
+        // Opened for no access at all, which is enough to ask and needs no administrator.
+        let volume = std::fs::OpenOptions::new().access_mode(0).open(format!("\\\\.\\{}:", letter as char)).ok()?;
+        let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, ..Default::default() };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut got = 0u32;
+        unsafe { DeviceIoControl(windows::Win32::Foundation::HANDLE(volume.as_raw_handle()), IOCTL_STORAGE_QUERY_PROPERTY, Some(&query as *const _ as *const _), size_of_val(&query) as u32, Some(&mut answer as *mut _ as *mut _), size_of_val(&answer) as u32, Some(&mut got), None) }.ok()?;
+        (got as usize >= size_of_val(&answer)).then_some(!answer.IncursSeekPenalty)
+    };
+    let quick = ask().unwrap_or(false);
+    KNOWN.lock().unwrap().push((letter, quick));
+    quick
+}
+
 /// Whether a folder is on another computer, where reading the whole of it is slow.
 pub fn remote(path: &Path) -> bool {
     let text = path.to_string_lossy();

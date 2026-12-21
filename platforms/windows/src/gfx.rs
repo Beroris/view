@@ -91,15 +91,36 @@ pub struct Gpu {
     blur: Option<(ID2D1Effect, ID2D1Effect, f32)>,
 }
 
+/// Direct2D itself, loaded the first time it's asked for and kept.
+fn factory() -> windows::core::Result<ID2D1Factory1> {
+    thread_local! {
+        static FACTORY: std::cell::OnceCell<ID2D1Factory1> = const { std::cell::OnceCell::new() };
+    }
+    FACTORY.with(|kept| {
+        if let Some(factory) = kept.get() {
+            return Ok(factory.clone());
+        }
+        let options = D2D1_FACTORY_OPTIONS { debugLevel: D2D1_DEBUG_LEVEL_NONE };
+        // Multithreaded, because video decodes into this device from Media Foundation's threads.
+        let factory: ID2D1Factory1 = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&options)) }?;
+        Ok(kept.get_or_init(|| factory).clone())
+    })
+}
+
+/// Load what `Gpu::new` needs besides the device, while the device is still being made. On the
+/// thread that will make the `Gpu`.
+pub fn warm() {
+    let _ = factory();
+}
+
 impl Gpu {
     pub fn new(hwnd: HWND, d3d: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<Gpu> {
         unsafe {
             let dxgi: IDXGIDevice = d3d.cast()?;
-            let options = D2D1_FACTORY_OPTIONS { debugLevel: D2D1_DEBUG_LEVEL_NONE };
-            // Multithreaded, because video decodes into this device from Media Foundation's threads.
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&options))?;
+            let factory = factory()?;
             let device = factory.CreateDevice(&dxgi)?;
             let dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            crate::util::trace("gpu: 2D device made");
             // Work in physical pixels: View scales its own interface for the display.
             dc.SetDpi(96.0, 96.0);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -124,6 +145,7 @@ impl Gpu {
                 desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
                 dxgi_factory.CreateSwapChainForHwnd(d3d, hwnd, &desc, None, None)
             })?;
+            crate::util::trace("gpu: swap chain made");
             // Alt+Enter is View's own business, not DXGI's.
             let _ = dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
             let brush = dc.CreateSolidColorBrush(&color(255, 255, 255, 1.0), None)?;

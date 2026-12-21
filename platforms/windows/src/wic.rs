@@ -38,6 +38,11 @@ pub struct Request {
     /// Nobody is likely to wait for it soon (a photo three or more away, decoded ahead): View's own decoders leave
     /// most cores to the photo on screen.
     pub background: bool,
+    /// One picture is enough, such as for a thumbnail: of something that moves, the first frame.
+    pub still: bool,
+    /// Only a guess at what the preview is asked for next: an animation is kept whole only if
+    /// it's a small one.
+    pub ahead: bool,
 }
 
 #[derive(Debug)]
@@ -702,7 +707,7 @@ mod tests {
             frame.Commit().unwrap();
             enc.Commit().unwrap();
         }
-        let req = Request { max_width: 0, max_height: 0, max_pixels: u64::MAX, slack: 1.0, background: false };
+        let req = Request { max_width: 0, max_height: 0, max_pixels: u64::MAX, slack: 1.0, background: false, still: false, ahead: false };
         let before = wic.decode(&path, None, req, &AtomicBool::new(false)).ok().unwrap();
         crate::shell::save_orientation(&path, 6).unwrap();
         let after = wic.decode(&path, None, req, &AtomicBool::new(false)).ok().unwrap();

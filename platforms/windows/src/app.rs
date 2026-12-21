@@ -80,6 +80,10 @@ const KEEP_OLD: Duration = Duration::from_millis(250);
 /// How many images either side of the current one stay decoded. Further ones are dropped even
 /// when the cache has room, so a long browse doesn't leave memory high.
 const CACHE_REACH: usize = 8;
+/// The longest side a photo is decoded to for the file browser's pane.
+const PANE_SIDE: u32 = 1280;
+/// The biggest file the preview decodes before it's asked for.
+const AHEAD_MOST: u64 = 32 << 20;
 /// How long the toolbar stays after the mouse stops.
 const IDLE: Duration = Duration::from_millis(1800);
 const ZOOM_TIME: Duration = Duration::from_millis(150);
@@ -223,6 +227,8 @@ pub struct App {
     tween: Option<Tween>,
     forward: bool,
     screen: (u32, u32),
+    /// The pixels the whole screen has, which a decoder may hold a few times over on the way.
+    screen_pixels: u64,
     drag: Option<Drag>,
     pub mouse: (i32, i32),
     pub ui: ui::State,
@@ -238,7 +244,12 @@ pub struct App {
     /// Set when this is the Space preview from File Explorer rather than a View window.
     pub peek: Option<Peek>,
     /// In the file browser's pane: the file it's been told to show and hasn't opened yet.
-    pane_next: Option<(isize, PathBuf)>,
+    pane_next: Option<(isize, PathBuf, Vec<PathBuf>)>,
+    /// The files either side of the one in the preview, likeliest next first, when the window
+    /// that asked says: the photos among them are decoded ahead.
+    ahead: Vec<PathBuf>,
+    /// The photo showing has been decoded a second time, for having changed during the first.
+    redone: bool,
     /// The number of the last thing it was told to show: the same one sent again is ignored.
     pane_seq: Option<u32>,
     /// The cover and tags of the song playing.
@@ -978,7 +989,13 @@ impl App {
         }
         self.folder = Folder::single(&path);
         self.folder_dir = path.parent().map(Path::to_path_buf);
-        self.cache.clear();
+        // The preview's next file is often one it has read ahead.
+        if self.peek.is_none() {
+            self.cache.clear();
+        } else if self.shown.as_ref().is_some_and(|s| s.path == path) {
+            // Asked for again while it's showing: it has changed, though its size and date may not say so.
+            self.cache.remove(&path);
+        }
         self.go(0, true);
         if self.peek.is_none() {
             self.rescan();
@@ -1059,6 +1076,7 @@ impl App {
         }
         self.leave_video();
         self.folder.index = index;
+        self.redone = false;
         let path = self.folder.entries[index].path.clone();
         let media = is_media(&path);
         self.keep_zoom(media);
@@ -1109,13 +1127,20 @@ impl App {
         self.invalidate();
     }
 
+    /// Take note of the files either side of the one the preview is about to show: two at most,
+    /// or one on a small processor, which leaves a worker free for whatever is asked for next.
+    fn read_ahead(&mut self, beside: Vec<PathBuf>) {
+        let most = if std::thread::available_parallelism().is_ok_and(|n| n.get() > 3) { 2 } else { 1 };
+        self.ahead = beside.into_iter().filter(|p| worth_reading_ahead(p)).take(most).collect();
+    }
+
     /// Ask for what the current image and its neighbours need, and drop work that's stale.
     fn request(&mut self) {
         let Some(current) = self.folder.current().map(|e| e.path.clone()) else { return };
         let max_full = full_pixel_limit();
         let screen = self.screen;
-        let screen_pixels = screen.0 as u64 * screen.1 as u64;
-        let job = |path: &Path, task, priority| Job { path: path.to_path_buf(), task, priority, screen, max_pixels: if task == Task::Decode(Quality::Screen) { screen_pixels.max(1) } else { max_full } };
+        let screen_pixels = self.screen_pixels;
+        let job = |path: &Path, task, priority| Job { path: path.to_path_buf(), task, priority, screen, max_pixels: if task == Task::Decode(Quality::Screen) { screen_pixels.max(1) } else { max_full }, ahead: false };
 
         let have_current = self.shown.as_ref().is_some_and(|s| s.picture.is_some() || s.error.is_some() || s.player.is_some());
         let media = is_media(&current);
@@ -1131,11 +1156,18 @@ impl App {
         if self.settings.info_panel && media && self.art.as_ref().is_none_or(|a| a.path != current) {
             self.start_art(current.clone());
         }
-        let near = self.folder.neighbours(self.forward, 4, self.settings.wrap);
-        let near_paths: Vec<PathBuf> = near.iter().map(|&i| self.folder.entries[i].path.clone()).filter(|p| !is_media(p)).collect();
-        for (n, path) in near_paths.iter().enumerate() {
+        let near_paths: Vec<PathBuf> = if self.peek.is_some() {
+            self.ahead.clone()
+        } else {
+            let near = self.folder.neighbours(self.forward, 4, self.settings.wrap);
+            near.iter().map(|&i| self.folder.entries[i].path.clone()).filter(|p| !is_media(p)).collect()
+        };
+        // The preview's are only a guess: they wait until the photo that was asked for is up, and
+        // past 12, a decode leaves cores free.
+        let (first, wait) = if self.peek.is_some() { (12, !have_current) } else { (10, false) };
+        for (n, path) in near_paths.iter().enumerate().filter(|_| !wait) {
             if !self.cache.has(path, Quality::Screen) {
-                self.pool.submit(job(path, Task::Decode(Quality::Screen), 10 + n as u32));
+                self.pool.submit(Job { ahead: self.peek.is_some(), ..job(path, Task::Decode(Quality::Screen), first + n as u32) });
             }
         }
         let wants_full = self.wants_full();
@@ -1150,6 +1182,14 @@ impl App {
     }
 
     fn trim_cache(&mut self) {
+        let current = self.shown.as_ref().map(|s| s.path.clone());
+        let pinned: Vec<&Path> = current.iter().map(|p| p.as_path()).collect();
+        // The preview knows of one file and the few either side of it.
+        if self.peek.is_some() {
+            let ahead = &self.ahead;
+            self.cache.trim(|p| ahead.iter().position(|a| a == p).map(|i| i + 1), &pinned, CACHE_REACH);
+            return;
+        }
         let index = self.folder.index;
         let n = self.folder.len();
         let wrap = self.settings.wrap;
@@ -1166,8 +1206,6 @@ impl App {
                 [ahead, behind].into_iter().flatten().any(|i| entries[i].path == p)
             })
         };
-        let current = self.shown.as_ref().map(|s| s.path.clone());
-        let pinned: Vec<&Path> = current.iter().map(|p| p.as_path()).collect();
         self.cache.trim(distance, &pinned, CACHE_REACH);
     }
 
@@ -1325,6 +1363,13 @@ impl App {
     fn finished(&mut self, done: Done) {
         let current = self.shown.as_ref().map(|s| s.path.clone());
         let is_current = current.as_deref() == Some(done.path.as_path());
+        // Decoded from what the file held before it was last saved: once more, then. Once only,
+        // or a file that's always being written to would never be shown.
+        if is_current && matches!(done.task, Task::Decode(_)) && !self.redone && self.shown.as_ref().is_some_and(|s| s.picture.is_none()) && view_core::cache::Stamp::of(&done.path) != done.stamp {
+            self.redone = true;
+            self.request();
+            return;
+        }
         match done.output {
             Output::Picture(p) => {
                 self.cache.put(done.path.clone(), done.quality, done.stamp, p.clone());
@@ -1638,7 +1683,7 @@ impl App {
                     };
                     self.say(if ok { "Frame copied" } else { "Couldn't copy the frame" });
                 } else if let (Some(p), true) = (&path, has_image) {
-                    self.pool.submit(Job { path: p.clone(), task: Task::Copy, priority: 0, screen: self.screen, max_pixels: full_pixel_limit() });
+                    self.pool.submit(Job { path: p.clone(), task: Task::Copy, priority: 0, screen: self.screen, max_pixels: full_pixel_limit(), ahead: false });
                     self.say("Copying…");
                 }
             }
@@ -3549,13 +3594,15 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_EXIT);
         }
+        trace(&format!("preview: open {}", path.display()));
         self.leave_video();
         self.leave_doc();
-        let mode = Settings::load(&util::settings_file()).peek_mode;
+        // Whatever was being decoded for the last file, and isn't for this one, stops.
+        self.pool.retain(|p, _| p == path || self.ahead.iter().any(|a| a == p));
         if let Some(peek) = &mut self.peek {
             peek.anchor = anchor;
             if !peek.standalone && !peek.pane {
-                peek.mode = mode;
+                peek.mode = Settings::load(&util::settings_file()).peek_mode;
             }
             peek.card = None;
             peek.doc = None;
@@ -3908,6 +3955,10 @@ impl App {
         if self.peek.is_none() {
             return;
         }
+        // A file still waiting to be opened isn't to bring it back, and nothing being decoded
+        // is wanted now.
+        self.pane_next = None;
+        self.pool.retain(|_, _| false);
         if self.is_standalone() {
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -3925,7 +3976,10 @@ impl App {
                 SetTimer(Some(self.hwnd), TIMER_PEEK_EXIT, 90_000, None);
             }
         }
-        // Let go of the picture, so the next one doesn't open with this one in it.
+        // Let go of the picture, so the next one doesn't open with this one in it, and of
+        // what was read ahead.
+        self.cache.clear();
+        self.ahead.clear();
         self.animation = None;
         self.shown = None;
         self.folder = Folder::default();
@@ -4265,11 +4319,12 @@ impl App {
                 let text = String::from_utf16_lossy(&units);
                 let Some((anchor, path)) = text.split_once('\n').filter(|(_, path)| !path.is_empty() && !path.contains('\0')) else { return Some(LRESULT(0)) };
                 let Ok(anchor) = anchor.parse::<isize>().map(|a| HWND(a as *mut _)) else { return Some(LRESULT(0)) };
-                // The file browser numbers what it sends, on a line after the path.
-                let (path, seq) = match path.split_once('\n') {
-                    Some((path, seq)) => (path, seq.trim().parse::<u32>().ok()),
-                    None => (path, None),
-                };
+                // The file browser numbers what it sends, on a line after the path, and says
+                // on the lines after that what's either side of it.
+                let mut lines = path.split('\n');
+                let path = lines.next().unwrap_or_default();
+                let seq = lines.next().and_then(|seq| seq.trim().parse::<u32>().ok());
+                let ahead: Vec<PathBuf> = lines.filter(|p| !p.is_empty()).take(4).map(PathBuf::from).collect();
                 if path.is_empty() {
                     return Some(LRESULT(0));
                 }
@@ -4287,20 +4342,22 @@ impl App {
                         }
                     }
                     self.pane_seq = seq;
-                    // The browser is waiting on this answer, and opening a file can take a
-                    // while: it's noted and opened straight after. If another comes before
-                    // it's been opened, only the last is.
-                    self.pane_next = Some((anchor.0 as isize, PathBuf::from(path)));
-                    unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), crate::spacebar::WM_PEEK_NEXT, WPARAM(0), LPARAM(0));
-                    }
-                } else {
-                    self.peek_open(anchor, PathBuf::from(path));
+                }
+                // Whoever sent it is waiting on this answer, and opening a file can take a
+                // while: it's noted and opened straight after. If another comes before it's
+                // been opened, only the last is.
+                self.pane_next = Some((anchor.0 as isize, PathBuf::from(path), ahead));
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), crate::spacebar::WM_PEEK_NEXT, WPARAM(0), LPARAM(0));
                 }
                 Some(LRESULT(1))
             }
             crate::spacebar::WM_PEEK_NEXT => {
-                if let Some((anchor, path)) = self.pane_next.take() {
+                if let Some((anchor, path, ahead)) = self.pane_next.take() {
+                    // What's been decoded since goes by when its file was last changed, like
+                    // the rest of the cache, before a file is looked for in it.
+                    self.take_done();
+                    self.read_ahead(ahead);
                     self.peek_open(HWND(anchor as *mut _), path);
                 }
                 Some(LRESULT(0))
@@ -4308,6 +4365,9 @@ impl App {
             crate::spacebar::WM_PEEK_PLACE if self.peek.as_ref().is_some_and(|p| p.pane) => {
                 let part = |v: isize, shift: u32| ((v >> shift) & 0xffff) as u16 as i16 as i32;
                 let (at, size) = (wp.0 as isize, lp.0);
+                // A pane pulled out wide is given photos to fill it.
+                let side = (part(size, 0).max(part(size, 16)).max(0) as u32).max(PANE_SIDE);
+                self.screen = (side, side);
                 unsafe {
                     let _ = SetWindowPos(self.hwnd, None, part(at, 0), part(at, 16), part(size, 0).max(1), part(size, 16).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
                 }
@@ -4529,6 +4589,17 @@ extern "system" fn foreground_changed(_: windows::Win32::UI::Accessibility::HWIN
     }
 }
 
+/// Whether a file next to the one in the preview is a photo to decode before it's asked for.
+/// Not one that's only in the cloud, which reading would download, or on another computer; nor
+/// one that would take long or a lot of memory: a very big file, or a format that can move,
+/// which is decoded a frame at a time and kept whole.
+fn worth_reading_ahead(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let photo = view_core::formats::Format::from_extension(&ext).is_some();
+    let moves = matches!(ext.as_str(), "gif" | "webp" | "apng");
+    photo && !moves && !is_media(path) && crate::fileops::at_hand(path).is_some_and(|size| size <= AHEAD_MOST)
+}
+
 /// The most pixels a full-resolution decode may keep: about a quarter of the memory free now,
 /// between 16 and 268 megapixels (that's 1 GB of pixels, 16384 × 16384).
 fn full_pixel_limit() -> u64 {
@@ -4614,6 +4685,8 @@ pub struct Start {
     pub fullscreen: bool,
     /// Open as the Space preview for this Explorer window.
     pub peek: Option<HWND>,
+    /// The files either side of `path`, for the preview to read ahead.
+    pub beside: Vec<PathBuf>,
     /// Where a video starts, in seconds.
     pub at: Option<f64>,
     /// Started by an update, as its new version.
@@ -4749,7 +4822,10 @@ pub fn create(start: Start) -> Option<HWND> {
         user: Orient::IDENTITY,
         tween: None,
         forward: true,
-        screen: start.screen,
+        screen_pixels: start.screen.0 as u64 * start.screen.1 as u64,
+        // The browser's pane is a strip of its window: a photo decoded for the whole screen would
+        // take longer and be shown no sharper. Zooming in still brings the whole of it.
+        screen: if start.pane { (PANE_SIDE, PANE_SIDE) } else { start.screen },
         drag: None,
         mouse: (-1, -1),
         ui: ui::State::new(),
@@ -4762,6 +4838,8 @@ pub fn create(start: Start) -> Option<HWND> {
         nc_tracking: false,
         cursor_hidden: false,
         pane_next: None,
+        ahead: Vec::new(),
+        redone: false,
         pane_seq: None,
         peek: start.peek.map(|anchor| Peek {
             anchor,
@@ -4811,7 +4889,15 @@ pub fn create(start: Start) -> Option<HWND> {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
-    // The device has been loading meanwhile.
+    // The device is loading meanwhile, and takes the longest: the fonts can be got ready.
+    app.text.warm(dpi as f32 / 96.0);
+    gfx::warm();
+    if app.peek.is_some() {
+        // Asked for by the first file shown, and slow the first time: it goes round every codec.
+        *app.extensions.lock().unwrap() = supported_extensions();
+        trace("formats listed");
+    }
+    trace("fonts ready");
     app.d3d = start.d3d.join().ok().flatten();
     trace("device ready");
     let (w, h) = app.client_size();
@@ -4852,6 +4938,7 @@ pub fn create(start: Start) -> Option<HWND> {
                 }
                 crate::filetypes::refresh_soon(app.settings.file_icons);
             }
+            app.read_ahead(start.beside);
             app.peek_open(anchor, path);
             // A picture decodes on the pool, so it's worth a moment here for the window to
             // appear with it. A PDF tells the window through a message instead, which only the

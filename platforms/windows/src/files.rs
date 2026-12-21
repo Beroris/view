@@ -50,6 +50,8 @@ mod group;
 mod more;
 #[path = "files_pane.rs"]
 mod pane;
+#[path = "files_pick.rs"]
+mod picking;
 
 use more::{Choice, Opt, Push, Sheet, Stamp, Undo};
 
@@ -196,6 +198,8 @@ pub enum Act {
     Everywhere,
     /// The preview pane.
     Pane,
+    /// While picking a file for another program: show this one of the kinds it offers.
+    PickKind(usize),
     /// The settings, in a tab of their own.
     Options,
     /// One of a setting's answers, by its place in the list.
@@ -410,6 +414,8 @@ enum Press {
     Thumb { grab: f32 },
     /// The text box, to select by dragging.
     Field,
+    /// A picker's name box, likewise.
+    Name,
 }
 
 /// Icons of the apps in "Open with": where each is kept, how big it was wanted, and the icon.
@@ -475,6 +481,13 @@ enum Hit {
     List,
     /// The text box being typed in.
     Field,
+    /// A picker's bar along the foot of the window: its name box, the kinds of file to show,
+    /// its two buttons, and the bar itself.
+    Name,
+    Kind,
+    Accept,
+    Cancel,
+    Foot,
 }
 
 /// The browser's colours: pure greys, with the accent for what's selected.
@@ -537,6 +550,8 @@ struct Geo {
     head: f32,
     /// The rows in runs, each under a heading. Unsplit, the whole list is the one run.
     bands: Vec<Band>,
+    /// How tall a picker's bar is, under everything else: `h` stops where it starts.
+    foot: f32,
 }
 
 /// A run of rows that share a heading, and how they're laid out: a list's rows one to a line,
@@ -824,6 +839,8 @@ pub struct Browser {
     search_lit: bool,
     /// Whether folders opened anywhere in Windows come to this View.
     folders_ours: bool,
+    /// Whether other programs' Open and Save dialogs do.
+    dialogs_ours: bool,
     /// The window's place among Windows' folder windows, while it shows a folder and folders
     /// are View's: how "Show in folder" in other programs finds it.
     shell: Option<crate::shellwin::Registration>,
@@ -924,6 +941,8 @@ pub struct Browser {
     dragging: bool,
     watcher: Option<Watcher>,
     toast: Option<String>,
+    /// The window is another program's Open or Save dialog (see `files_pick.rs`).
+    pick: Option<Box<picking::Pick>>,
 }
 
 // ---- Reading folders ----
@@ -1093,6 +1112,9 @@ impl Browser {
         let s = self.scale();
         let (w, h) = self.client_size();
         let px = |d: f32| (d * s).round();
+        // A picker's bar is under everything: the rest is laid out in what's above it.
+        let foot = if self.pick.is_some() { px(picking::FOOT) } else { 0.0 };
+        let h = (h - foot).max(1.0);
         let f = &self.settings.files;
         let side = if w > px(600.0) { px(SIDEBAR) } else { 0.0 };
         let strip = if f.hide_single_tab && self.tabs.len() == 1 { 0.0 } else { px(TABS) };
@@ -1123,7 +1145,7 @@ impl Browser {
         let across = (((lw - px(20.0)) / px(216.0)).floor().max(1.0)) as usize;
         let card = |len: usize| Run { len, cols: across, cell_w: ((lw - px(20.0)) / across as f32).floor().max(1.0), row_h: px(68.0), cards: true };
         let bands = if self.groups.is_empty() { banded(&[run(count)], head) } else { banded(&self.groups.iter().map(|g| if g.cards { card(g.len) } else { run(g.len) }).collect::<Vec<_>>(), head) };
-        Geo { s, w, h, side, strip, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count, pane, thumb, show: (f.show_date, f.show_type, f.show_size), head, bands }
+        Geo { s, w, h, side, strip, top, header, list, status, grid, cols, cell_w, row_h, pad_x, pad_top, count, pane, thumb, show: (f.show_date, f.show_type, f.show_size), head, bands, foot }
     }
 
     /// A file's name as it's shown: without its extension, where those are hidden.
@@ -1170,6 +1192,10 @@ impl Browser {
 
     /// Open a folder in a tab next to this one, and go to it or leave it for later.
     fn new_tab(&mut self, dir: PathBuf, front: bool) {
+        // A picker is one folder at a time.
+        if self.pick.is_some() {
+            return;
+        }
         if self.tabs.len() >= self.tabs_fit() {
             return self.say("There's no room for another tab");
         }
@@ -1449,9 +1475,13 @@ impl Browser {
         self.dir = dir;
         self.shell_sync();
         self.apply_look();
-        let name = place_name(&self.dir);
+        // A picker is called what the program that asked calls it, wherever it's looking.
+        let name = match &self.pick {
+            Some(pick) => pick.req.title(),
+            None => format!("{} - View", place_name(&self.dir)),
+        };
         unsafe {
-            let _ = SetWindowTextW(self.hwnd, Wide::new(&format!("{name} - View")).pcwstr());
+            let _ = SetWindowTextW(self.hwnd, Wide::new(&name).pcwstr());
             // Only a slow folder (a network share, a sleeping disk) gets to say it's loading.
             SetTimer(Some(self.hwnd), TIMER_LOADING, 150, None);
         }
@@ -1746,7 +1776,7 @@ impl Browser {
         // lately they were opened. Each has its heading.
         if self.home() {
             let part = |it: &Item| if it.special == Some(fileops::KIND_DRIVE) { 1 } else if it.dir { 0 } else { 2 };
-            let rows: Vec<usize> = (0..self.items.len()).filter(|&i| needle.is_empty() || needle.matches(&self.items[i].name)).collect();
+            let rows: Vec<usize> = (0..self.items.len()).filter(|&i| (needle.is_empty() || needle.matches(&self.items[i].name)) && self.pick.as_ref().is_none_or(|p| p.shows(&self.items[i]))).collect();
             let mut groups: Vec<Group> = Vec::new();
             let mut last = None;
             for &i in &rows {
@@ -1777,7 +1807,9 @@ impl Browser {
         // stay together in the order of their names.
         let counted = f.folder_sizes.then_some(&self.sizes.known);
         let size = |it: &Item| if it.dir { counted.and_then(|known| known.get(&it.path).copied()) } else { Some(it.size) };
-        let mut rows: Vec<usize> = (0..items.len()).filter(|&i| (hidden || !items[i].hidden) && (i >= here || needle.is_empty() || needle.matches(&items[i].name))).collect();
+        // A picker shows the kind of file the program wants, and folders to find them in.
+        let pick = self.pick.as_deref();
+        let mut rows: Vec<usize> = (0..items.len()).filter(|&i| (hidden || !items[i].hidden) && (i >= here || needle.is_empty() || needle.matches(&items[i].name)) && pick.is_none_or(|p| p.shows(&items[i]))).collect();
         rows.sort_by(|&a, &b| {
             if (a < here) != (b < here) {
                 return b.cmp(&a).reverse();
@@ -1911,6 +1943,9 @@ impl Browser {
         if self.prefs.up && !matches!(a, Act::NewTab | Act::ReopenTab | Act::CloseTab(_) | Act::CloseOthers(_) | Act::NextTab(_) | Act::GoTab(_) | Act::NewWindow | Act::Options | Act::Choose(..) | Act::Keys) {
             return;
         }
+        if self.pick.is_some() && picking::no_use(a) {
+            return;
+        }
         // A list of computers or shares has nothing in it to copy, rename or delete.
         let files_only = matches!(
             a,
@@ -1952,6 +1987,7 @@ impl Browser {
         }
         match a {
             Act::Open => self.open_selected(),
+            Act::PickKind(kind) => self.pick_kind(kind),
             Act::Preview => {
                 if let Some(it) = self.focus.or_else(|| self.selected.iter().next().copied()).map(|i| &self.items[i]) {
                     if !it.dir {
@@ -2280,6 +2316,10 @@ impl Browser {
 
     /// Enter or a double click: into a folder, or the files with whatever Windows opens them with.
     fn open_selected(&mut self) {
+        // In a picker that's picking them, not opening them.
+        if self.pick.is_some() {
+            return self.pick_accept(true);
+        }
         let picked: Vec<usize> = self.rows.iter().copied().filter(|i| self.selected.contains(i)).collect();
         if let [one] = picked[..] {
             if self.items[one].dir {
@@ -2561,7 +2601,8 @@ impl Browser {
     /// "Show in folder" elsewhere comes here. Home, the network and the settings aren't
     /// folders Windows could ask for.
     pub(super) fn shell_sync(&mut self) {
-        let dir = (self.folders_ours && !self.virtual_dir()).then(|| self.dir.clone());
+        // A picker isn't a folder window: nothing is shown in it from elsewhere.
+        let dir = (self.folders_ours && self.pick.is_none() && !self.virtual_dir()).then(|| self.dir.clone());
         match (dir, &mut self.shell) {
             (None, _) => self.shell = None,
             (Some(dir), Some(there)) => there.navigate(&dir),
@@ -2640,8 +2681,16 @@ impl Browser {
         if hit != Some(Hit::FilterBox) {
             self.search_lit = false;
         }
+        if let Some(pick) = self.pick.as_mut().filter(|_| hit != Some(Hit::Name)) {
+            pick.typing = false;
+        }
         self.prefs.keys = false;
         match hit {
+            Some(Hit::Name) => self.pick_name_click(x, shift, double),
+            Some(Hit::Kind) => self.pick_kind_menu(),
+            Some(Hit::Accept) => self.pick_accept(false),
+            Some(Hit::Cancel) => self.pick_cancel(),
+            Some(Hit::Foot) => {}
             Some(Hit::SheetOut | Hit::SheetClose) => self.show_sheet(None),
             Some(Hit::SheetIn | Hit::Pane) => {}
             Some(Hit::Opt(opt)) => self.flip(opt),
@@ -2873,6 +2922,7 @@ impl Browser {
                 return;
             }
             Some(Press::Field) => return self.field_click(x, true),
+            Some(Press::Name) => return self.pick_name_drag(x, true),
             Some(Press::Divider) => {
                 // The pane's edge follows the mouse, between a sliver and most of the window.
                 let g = self.geo();
@@ -3231,6 +3281,7 @@ impl Browser {
             entries.push(item("More options…", "", Act::ShellMenu, true));
             entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
         }
+        self.pick_prune(&mut entries);
         self.popup(&entries, x, y, false, true);
     }
 
@@ -3249,6 +3300,7 @@ impl Browser {
         entries.push(Entry::Separator);
         entries.push(item("Settings", "Ctrl+,", Act::Options, true));
         entries.push(item("Keyboard shortcuts", "F1", Act::Keys, true));
+        self.pick_prune(&mut entries);
         // Under the button, its right edge in line with the button's.
         let Some(&(r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::More) else { return };
         let mut pt = POINT { x: r.right as i32, y: r.bottom as i32 + (4.0 * self.scale()) as i32 };
@@ -3317,6 +3369,10 @@ impl Browser {
         }
         if self.prefs.up {
             return !alt && self.prefs_key(key, ctrl, shift);
+        }
+        // A picker's name box takes the keys while it's being typed in.
+        if let Some(taken) = self.pick_key(key, ctrl, shift, alt) {
+            return taken;
         }
         if self.edit.is_some() {
             if alt {
@@ -3410,6 +3466,9 @@ impl Browser {
                     self.clear_filter();
                 } else if self.search_lit {
                     self.search_lit = false;
+                } else if self.pick.is_some() {
+                    // With nothing else for it to put away, Esc is Cancel.
+                    self.pick_cancel();
                 } else {
                     self.selected.clear();
                 }
@@ -3510,6 +3569,9 @@ impl Browser {
         if text.chars().any(|c| c.is_control()) || self.sheet.is_some() || self.prefs.up {
             return;
         }
+        if self.pick_char(&text) {
+            return;
+        }
         match &mut self.edit {
             Some(Edit::Path(f) | Edit::Rename { field: f, .. }) => {
                 f.insert(&text);
@@ -3580,6 +3642,11 @@ impl Browser {
     /// Keep the browser's own choices, without disturbing what a View window may have saved
     /// since this one started.
     fn save(&mut self) {
+        // A picker is the browser on loan: where it was put and what was changed in it for
+        // one pick aren't the browser's to keep.
+        if self.pick.is_some() {
+            return;
+        }
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
             let r = wp.rcNormalPosition;
@@ -3643,7 +3710,9 @@ impl Browser {
             WM_GETMINMAXINFO => {
                 let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
                 let s = self.scale();
-                info.ptMinTrackSize = POINT { x: (420.0 * s) as i32, y: (300.0 * s) as i32 };
+                // A picker needs room for its bar: the name, the kinds and the buttons.
+                let (w, h) = if self.pick.is_some() { (560.0, 380.0) } else { (420.0, 300.0) };
+                info.ptMinTrackSize = POINT { x: (w * s) as i32, y: (h * s) as i32 };
             }
             WM_MOUSEMOVE => {
                 let (x, y) = point();
@@ -3797,12 +3866,13 @@ impl Browser {
             }
             WM_CLOSE => {
                 self.save();
+                self.pick_closing();
                 self.peek_close();
                 if !self.pane_end() {
                     // A viewer is still there, and taking this window away would wait on its
                     // window inside this one. Everything is saved: the process just ends, and
                     // the viewer follows it when it can.
-                    std::process::exit(0);
+                    std::process::exit(self.pick.as_ref().map_or(0, |p| p.code()));
                 }
                 self.pane_stop();
                 self.watcher = None;
@@ -3811,7 +3881,9 @@ impl Browser {
                 }
             }
             WM_DESTROY => unsafe {
-                util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
+                if self.pick.is_none() {
+                    util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
+                }
                 self.shell = None;
                 PostQuitMessage(0)
             },
@@ -3856,6 +3928,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+/// Whether any browser window is open, in this process or another.
+pub fn any_open() -> bool {
+    unsafe { FindWindowW(Wide::new(CLASS).pcwstr(), None) }.is_ok()
+}
+
 /// Whether a window is a file browser's.
 pub fn is_browser(hwnd: HWND) -> bool {
     let mut name = [0u16; 32];
@@ -3863,17 +3940,50 @@ pub fn is_browser(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&name[..n]) == CLASS
 }
 
+/// The Direct3D device, on its way.
+pub type Device = std::thread::JoinHandle<Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>>;
+
+/// The slow part of starting, for `run`: begun before anything else and done alongside it.
+pub fn begin_device() -> Device {
+    std::thread::Builder::new().name("gpu".into()).spawn(crate::gfx::create_d3d).expect("thread")
+}
+
 /// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
 /// closed. Returns the process's exit code.
-pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
+pub fn run(start: Option<PathBuf>, settings: Settings, device: Device) -> i32 {
+    open(start, settings, None, device)
+}
+
+/// Stand in for another program's Open or Save dialog: what it wants is in `request`, and so
+/// is where to put the answer. Returns 0 if something was picked, 1 if nothing was, and 2 if
+/// the request can't be made sense of, which sends the program to Windows' own dialog.
+pub fn pick(request: &Path, mut settings: Settings) -> i32 {
+    let Some(req) = picking::Request::read(request) else { return 2 };
+    let device = begin_device();
+    // One folder at a time, and a click selects: it's the button that picks.
+    settings.files.single_click = false;
+    settings.files.hide_single_tab = true;
+    let (dir, name) = req.start();
+    // A file named to begin with (the one a program turned down, asking again) is picked out.
+    let named = Some(dir.join(&name)).filter(|file| req.mode == picking::Mode::Open && !name.is_empty() && file.is_file());
+    let pick = picking::Pick::new(req, if named.is_some() { "" } else { &name });
+    open(Some(named.unwrap_or(dir)), settings, Some(Box::new(pick)), device)
+}
+
+fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pick>>, device: Device) -> i32 {
     util::taskbar_process(util::Taskbar::Files);
-    // The slow part of starting, begun first and done alongside the rest.
-    let d3d = std::thread::Builder::new().name("gpu".into()).spawn(crate::gfx::create_d3d).expect("thread");
     unsafe {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
+    // The helper that catches folders File Explorer opened anyway should be running whenever
+    // View opens folders. If it isn't (it ended, or the switch is older than the helper), it
+    // starts here.
+    if pick.is_none() && crate::filetypes::folders_ours() && !crate::folderwatch::running() {
+        crate::filetypes::watch_folders(true);
+    }
+    util::trace("files: com ready");
     let palette = theme::palette(&settings);
     let colors = Colors::new(&palette);
     crate::menu::set_dark(palette.dark);
@@ -3894,15 +4004,26 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         ..Default::default()
     };
     unsafe { RegisterClassExW(&wc) };
+    util::trace("files: class ready");
     // Where the browser was last time, not where a photo was.
-    let (r, maximized) = crate::app::initial_rect(&Settings { placement: settings.files.placement, ..settings.clone() });
-    let Ok(hwnd) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class.pcwstr(), Wide::new("View").pcwstr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(instance.into()), None) }) else { return 1 };
-    util::taskbar_identity(hwnd, util::Taskbar::Files, true);
+    let (r, maximized) = match &pick {
+        // A picker belongs to the window of the program that asked, as its own dialog would:
+        // over it, and with no button of its own on the taskbar.
+        Some(pick) => (pick.req.place(), false),
+        None => crate::app::initial_rect(&Settings { placement: settings.files.placement, ..settings.clone() }),
+    };
+    let owner = pick.as_ref().map(|p| HWND(p.req.owner as *mut _)).filter(|&o| !o.is_invalid() && unsafe { IsWindow(Some(o)) }.as_bool());
+    let style = if pick.is_some() { WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME } else { WS_OVERLAPPEDWINDOW };
+    let Ok(hwnd) = (unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class.pcwstr(), Wide::new("View").pcwstr(), style | WS_CLIPCHILDREN, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, None, Some(instance.into()), None) }) else { return if pick.is_some() { 2 } else { 1 } };
+    if pick.is_none() {
+        util::taskbar_identity(hwnd, util::Taskbar::Files, true);
+    }
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
     unsafe { DragAcceptFiles(hwnd, true) };
     let Some(text) = Text::new() else { return 1 };
 
+    util::trace("files: text ready");
     // Icons that have to be read from their files come from a thread of their own.
     let (icon_tx, icon_rx) = mpsc::channel::<Ask>();
     let icon_done: Arc<Mutex<Vec<Got>>> = Arc::default();
@@ -3958,6 +4079,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         side_menu: None,
         search_lit: false,
         folders_ours: crate::filetypes::folders_ours(),
+        dialogs_ours: crate::filetypes::dialogs_ours(),
         shell: None,
         pane: pane::Pane::default(),
         peeked: None,
@@ -4029,6 +4151,7 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
         dragging: false,
         watcher: None,
         toast: None,
+        pick,
     });
     BROWSER.store(Box::into_raw(b), Ordering::Release);
     let b = unsafe { &mut *BROWSER.load(Ordering::Acquire) };
@@ -4047,7 +4170,15 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     b.enter(dir, select, 0.0);
     b.refresh_drives();
 
-    b.d3d = d3d.join().ok().flatten();
+    // What can be done while the device is still loading, rather than in the first frame: the
+    // preview's viewer started, and the fonts loaded.
+    if b.geo().pane > 0.0 {
+        b.pane_start();
+    }
+    b.text.warm(b.scale());
+    crate::gfx::warm();
+    util::trace("files: waiting for the device");
+    b.d3d = device.join().ok().flatten();
     let (w, h) = b.client_size();
     if let Some(d3d) = &b.d3d {
         b.gpu = Gpu::new(hwnd, d3d, w as u32, h as u32).ok();
@@ -4059,6 +4190,10 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
     unsafe {
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);
+        // The program that asked has let this one come to the front.
+        if b.pick.is_some() {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     util::trace("files: window shown");
 
@@ -4069,7 +4204,8 @@ pub fn run(start: Option<PathBuf>, settings: Settings) -> i32 {
             DispatchMessageW(&msg);
         }
     }
-    0
+    // A picker says how it went: the program that asked is waiting to hear.
+    b.pick.as_ref().map_or(0, |p| p.code())
 }
 
 #[cfg(test)]
@@ -4080,7 +4216,7 @@ mod tests {
     fn laid_out(lens: &[usize], cols: usize, head: f32) -> Geo {
         let list = D2D_RECT_F { left: 0.0, top: 100.0, right: 400.0, bottom: 400.0 };
         let none = D2D_RECT_F::default();
-        Geo { s: 1.0, w: 400.0, h: 400.0, side: 0.0, strip: 0.0, top: 0.0, header: none, list, status: none, grid: cols > 1, cols, cell_w: 100.0, row_h: 50.0, pad_x: 10.0, pad_top: 10.0, count: lens.iter().sum(), pane: 0.0, thumb: 0.0, show: (true, true, true), head, bands: banded(&lens.iter().map(|&len| Run { len, cols, cell_w: 100.0, row_h: 50.0, cards: false }).collect::<Vec<_>>(), head) }
+        Geo { s: 1.0, w: 400.0, h: 400.0, side: 0.0, strip: 0.0, top: 0.0, header: none, list, status: none, grid: cols > 1, cols, cell_w: 100.0, row_h: 50.0, pad_x: 10.0, pad_top: 10.0, count: lens.iter().sum(), pane: 0.0, thumb: 0.0, show: (true, true, true), head, bands: banded(&lens.iter().map(|&len| Run { len, cols, cell_w: 100.0, row_h: 50.0, cards: false }).collect::<Vec<_>>(), head), foot: 0.0 }
     }
 
     #[test]

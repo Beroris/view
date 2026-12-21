@@ -10,7 +10,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
-    cargo build --release -p view-windows
+    # view.exe, and viewpick.dll: the library other apps load when View shows their dialogs.
+    cargo build --release -p view-windows -p view-picker
     if ($LASTEXITCODE -ne 0) { throw "build failed" }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     $dist = Join-Path $root "dist"
@@ -24,7 +25,7 @@ try {
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw "Inno Setup 6 isn't installed: winget install JRSoftware.InnoSetup" }
-    & $iscc /Q "/DAppVersion=$version" "/DSourceExe=$root\target\release\view.exe" installer\view.iss
+    & $iscc /Q "/DAppVersion=$version" "/DSourceExe=$root\target\release\view.exe" "/DSourcePicker=$root\target\release\viewpick.dll" installer\view.iss
     if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
 
     Write-Host "wrote $(Join-Path $dist "View-$version-Setup.exe")"

@@ -22,7 +22,7 @@ fn main() {
     // looking for a new version. Loading them when
     // they're first called takes that time off every start.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for dll in ["d3d11.dll", "d2d1.dll", "dwrite.dll", "d3dcompiler_47.dll", "mfplat.dll", "propsys.dll", "winhttp.dll"] {
+        for dll in ["d3d11.dll", "d2d1.dll", "dwrite.dll", "d3dcompiler_47.dll", "mfplat.dll", "mfreadwrite.dll", "propsys.dll", "winhttp.dll"] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
