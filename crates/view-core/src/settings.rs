@@ -180,6 +180,18 @@ pub struct Opened {
     pub at: u64,
 }
 
+/// A folder that's been gone to in the file browser: how many times, and when last, in seconds
+/// since 1970. Going to a folder by typing part of its name puts these first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Visited {
+    pub path: String,
+    pub times: u32,
+    pub at: u64,
+}
+
+/// The most visited folders that are remembered.
+pub const VISITED: usize = 300;
+
 /// The most opened files that are remembered.
 pub const RECENT_FILES: usize = 40;
 
@@ -225,6 +237,8 @@ pub struct Files {
     pub hide_single_tab: bool,
     /// Let Everything answer searches when it's running.
     pub everything: bool,
+    /// Keep the names of files on disk, so that the first search next time is quick too.
+    pub keep_names: bool,
     /// Work out how big folders are, and show it.
     pub folder_sizes: bool,
     /// When folders are listed ahead of files.
@@ -233,6 +247,10 @@ pub struct Files {
     pub group_dates: DateGroups,
     /// The files opened from the browser, newest first: Home lists them.
     pub recent: Vec<Opened>,
+    /// The folders gone to, and how often.
+    pub visited: Vec<Visited>,
+    /// A folder opened from another program gets a window of its own, not a tab in this one.
+    pub new_windows: bool,
     /// Home lists nothing opened before this, in seconds since 1970: when its list was last
     /// cleared.
     pub recent_since: u64,
@@ -263,10 +281,13 @@ impl Default for Files {
             confirm_delete: false,
             hide_single_tab: false,
             everything: true,
+            keep_names: true,
             folder_sizes: false,
             folders_first: FoldersFirst::ByName,
             group_dates: DateGroups::Off,
             recent: Vec::new(),
+            visited: Vec::new(),
+            new_windows: false,
             recent_since: 0,
         }
     }
@@ -295,9 +316,29 @@ impl Files {
         self.recent.truncate(RECENT_FILES);
     }
 
-    /// Forget what was opened, and have Home show nothing from before now.
+    /// A folder was gone to. When there are too many, the ones worth least go.
+    pub fn went(&mut self, path: &str, at: u64) {
+        let key = path.to_lowercase();
+        match self.visited.iter_mut().find(|v| v.path.to_lowercase() == key) {
+            Some(v) => (v.times, v.at) = (v.times.saturating_add(1), at),
+            None => self.visited.push(Visited { path: path.to_string(), times: 1, at }),
+        }
+        self.trim_visited(at);
+    }
+
+    fn trim_visited(&mut self, now: u64) {
+        if self.visited.len() > VISITED {
+            let worth = |v: &Visited| crate::jump::worth(v.times, now.saturating_sub(v.at));
+            self.visited.sort_by(|a, b| worth(b).total_cmp(&worth(a)));
+            self.visited.truncate(VISITED);
+        }
+    }
+
+    /// Forget what was opened and where the user has been, and have Home show nothing from
+    /// before now.
     pub fn clear_recent(&mut self, at: u64) {
         self.recent.clear();
+        self.visited.clear();
         self.recent_since = at;
     }
 
@@ -316,6 +357,16 @@ impl Files {
         self.recent.retain(|o| o.at >= since);
         self.recent.sort_by(|a, b| b.at.cmp(&a.at));
         self.recent.truncate(RECENT_FILES);
+        for v in &theirs.visited {
+            let key = v.path.to_lowercase();
+            match self.visited.iter_mut().find(|m| m.path.to_lowercase() == key) {
+                Some(mine) => (mine.times, mine.at) = (mine.times.max(v.times), mine.at.max(v.at)),
+                None => self.visited.push(v.clone()),
+            }
+        }
+        self.visited.retain(|v| v.at >= since);
+        let latest = self.visited.iter().map(|v| v.at).max().unwrap_or(0);
+        self.trim_visited(latest);
     }
 }
 
@@ -543,5 +594,26 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn folders_gone_to_are_counted_once_each_and_cleared_with_the_rest() {
+        let mut f = Files::default();
+        f.went("C:\\Work", 100);
+        f.went("c:\\work", 200);
+        assert_eq!((f.visited.len(), f.visited[0].times, f.visited[0].at), (1, 2, 200));
+        let mut other = Files::default();
+        other.went("C:\\Play", 150);
+        f.merge_recent(&other);
+        assert_eq!(f.visited.len(), 2);
+        // Another window that still has them doesn't bring them back.
+        let old = f.clone();
+        f.clear_recent(300);
+        f.merge_recent(&old);
+        assert!(f.visited.is_empty());
+        for i in 0..VISITED as u64 + 20 {
+            f.went(&format!("C:\\{i}"), 1000 + i);
+        }
+        assert_eq!(f.visited.len(), VISITED);
     }
 }

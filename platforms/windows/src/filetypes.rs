@@ -127,7 +127,7 @@ pub fn register(style: FileIcons) {
     let exe = exe.to_string_lossy().to_string();
     let open = format!("\"{exe}\" \"%1\"");
     set(HKEY_CURRENT_USER, KEY_APP, "FriendlyAppName", "View");
-    set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\DefaultIcon"), "", &format!("\"{exe}\",0"));
+    set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\DefaultIcon"), "", &format!("\"{exe}\",-3"));
     set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\shell\\open\\command"), "", &open);
     for t in types() {
         let key = format!("{KEY_CLASSES}\\{}", t.progid);

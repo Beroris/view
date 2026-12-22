@@ -1,7 +1,11 @@
 #include <winver.h>
-1 ICON "app.ico"
+// The first is what the exe itself, Setup and Windows' list of apps show: the file browser's
+// folder. The second is the same one, for shortcuts made when the browser's was the second.
+1 ICON "files.ico"
 // The file browser's window and taskbar button: a folder rather than the eye.
 2 ICON "files.ico"
+// The viewer's eye.
+3 ICON "app.ico"
 // The icons File Explorer shows for files View opens, drawn by scripts/gen_file_icons.mjs:
 // light pages from 10, dark from 30, in the order of FileIcon in src/filetypes.rs.
 10 ICON "files/light-picture.ico"

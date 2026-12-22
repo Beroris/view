@@ -12,6 +12,8 @@
 //! - [`metadata`]: EXIF and ICC details for the information panel.
 //! - [`settings`]: the user's choices, as JSON.
 //! - [`resume`]: where videos were left off.
+//! - [`jump`]: finding a folder from part of its name.
+//! - [`rename`]: new names for several files at once.
 //! - [`kind`]: whether a file is a picture, a video, a song, a PDF or text.
 //! - [`textfile`] and [`markdown`]: text files read for the preview, coloured and laid out.
 //! - [`mesh`]: 3D models (STL, 3MF, OBJ, glTF, FBX, PLY, OFF, 3DS, COLLADA, AMF, VRML and X3D)
@@ -33,6 +35,7 @@ pub mod find;
 pub mod formats;
 pub mod html;
 pub mod icc;
+pub mod jump;
 pub mod kind;
 pub mod markdown;
 pub mod mesh;
@@ -42,6 +45,7 @@ pub mod orient;
 pub mod pdftext;
 mod pdfcrypt;
 pub mod picture;
+pub mod rename;
 pub mod resume;
 pub mod settings;
 pub mod textfile;

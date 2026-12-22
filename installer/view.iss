@@ -26,7 +26,7 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=Beroris
 AppPublisherURL=https://github.com/Beroris/view
 AppSupportURL=https://github.com/Beroris/view/issues
-AppComments=A fast image viewer.
+AppComments=A light, fast file explorer.
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription={#AppName} Setup
 ; Per user: no admin prompt.
@@ -38,10 +38,10 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=no
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
-SetupIconFile=..\platforms\windows\res\app.ico
+SetupIconFile=..\platforms\windows\res\files.ico
 WizardStyle=modern
 WizardSizePercent=100
-WizardSmallImageFile=..\assets\icon.png
+WizardSmallImageFile=..\assets\files-icon.png
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
@@ -59,14 +59,13 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-; View itself runs only while a picture is open. Space preview is the one thing that starts
-; when you sign in, and only if it's ticked here or turned on in View's menu.
-Name: "spacepreview"; Description: "Preview files with Space in File Explorer (starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked
-; Off unless it's ticked: it changes what every other app shows when it asks for a file. The
-; same switch is in View's settings (General, Windows), to turn on or off later.
-; Over a View that's already installed it starts unticked every time, so an update only
-; changes it if it's ticked again there and then.
+; What View can take over from Windows comes first, each off unless it's ticked. The same
+; switches are in View's settings (General, Use View for), to turn on or off later. Over a View
+; that's already installed the first two start unticked every time, so an update only changes
+; them if they're ticked again there and then.
+Name: "folders"; Description: "Open folders in View instead of File Explorer (a small helper starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked checkedonce
 Name: "dialogs"; Description: "Use View for other apps' Open and Save dialogs"; GroupDescription: "Options:"; Flags: unchecked checkedonce
+Name: "spacepreview"; Description: "Preview files with Space in File Explorer too (starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Options:"; Flags: unchecked
 
 [Files]
@@ -77,7 +76,7 @@ Source: "{#SourcePicker}"; DestDir: "{app}"; DestName: "viewpick.dll"; Flags: ig
 
 [Icons]
 ; View's shortcuts open its file browser; the viewer opens when a file is opened. They have the
-; browser's icon (the second in the exe) and its taskbar ID: Windows matches them to the browser's
+; browser's icon (the first in the exe, and the second) and its taskbar ID: Windows matches them to the browser's
 ; windows either way, and the taskbar button takes the shortcut's icon over the window's own.
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"; IconFilename: "{app}\{#AppExe}"; IconIndex: 1; AppUserModelID: "Beroris.View.Files"
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--files"; Comment: "Browse and view your files"; IconFilename: "{app}\{#AppExe}"; IconIndex: 1; AppUserModelID: "Beroris.View.Files"; Tasks: desktopicon
@@ -93,29 +92,32 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 Root: HKCU; Subkey: "Software\{#AppName}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\{#AppName}\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#AppName}"
 Root: HKCU; Subkey: "Software\{#AppName}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A fast viewer for pictures, videos, music, documents and 3D models."
-Root: HKCU; Subkey: "Software\{#AppName}\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\{#AppExe}"",0"
+Root: HKCU; Subkey: "Software\{#AppName}\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\{#AppExe}"",-3"
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}"; Flags: uninsdeletekey
 
 [Run]
 ; The file types View opens, with its icons for them, in the style picked in View's menu.
 Filename: "{app}\{#AppExe}"; Parameters: "--register"; Flags: runhidden waituntilterminated
-; Open and Save dialogs, if that was ticked by someone (see DialogsAsked). Otherwise the
-; switch stays as it was set in View, and --register, above, has brought the library up to
-; date where it's on.
-Filename: "{app}\{#AppExe}"; Parameters: "--picker on"; Flags: runhidden waituntilterminated; Tasks: dialogs; Check: DialogsAsked
+; Folders, if that was ticked by someone (see TickedByHand).
+Filename: "{app}\{#AppExe}"; Parameters: "--folders on"; Flags: runhidden waituntilterminated; Tasks: folders; Check: TickedByHand('folders')
+; Open and Save dialogs, the same way. When it wasn't ticked, the switch stays as it was set in
+; View, and --register, above, has brought the library up to date where it's on.
+Filename: "{app}\{#AppExe}"; Parameters: "--picker on"; Flags: runhidden waituntilterminated; Tasks: dialogs; Check: TickedByHand('dialogs')
 ; Space preview, if it's on (from this install or from View's menu): start it again now, since
 ; installing closed it.
 Filename: "{app}\{#AppExe}"; Parameters: "--space-preview"; Flags: nowait runasoriginaluser; Check: SpacePreviewOn
 ; An update asked for from View's menu: open View again, on the file it was showing.
 Filename: "{app}\{#AppExe}"; Parameters: "{code:ReopenArgs}"; Flags: nowait; Check: Reopening
-Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: postinstall nowait skipifsilent unchecked
-Filename: "ms-settings:defaultapps?registeredAppUser={#AppName}"; Description: "Choose {#AppName} as the default for your files"; Flags: postinstall shellexec nowait skipifsilent unchecked
+Filename: "{app}\{#AppExe}"; Parameters: "--files"; Description: "Start {#AppName} now"; Flags: postinstall nowait skipifsilent
+Filename: "ms-settings:defaultapps?registeredAppUser={#AppName}"; Description: "Choose which photos and other files open in {#AppName}"; Flags: postinstall shellexec nowait skipifsilent unchecked
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
 ; The copies of the dialog library that other apps loaded: --unregister removes them, and
 ; this takes the folders they were in.
 Type: dirifempty; Name: "{localappdata}\{#AppName}\picker"
+; The names of files kept for quick searching.
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\search"
 Type: dirifempty; Name: "{localappdata}\{#AppName}"
 
 [Code]
@@ -144,12 +146,12 @@ begin
   Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'View Space preview');
 end;
 
-{ The tick for Open and Save dialogs only counts when someone ticked it: in the wizard, or by
-  naming it on the command line (/MERGETASKS=dialogs). An update installed silently carries
+{ The ticks for folders and for Open and Save dialogs only count when someone ticked them: in
+  the wizard, or by naming them on the command line (/MERGETASKS=dialogs). An update installed silently carries
   the last install's ticks along, and mustn't turn back on what's since been turned off in View. }
-function DialogsAsked(): Boolean;
+function TickedByHand(Task: String): Boolean;
 begin
-  Result := (not WizardSilent()) or (Pos('dialogs', Lowercase(ExpandConstant('{param:TASKS|}') + ExpandConstant('{param:MERGETASKS|}'))) > 0);
+  Result := (not WizardSilent()) or (Pos(Task, Lowercase(ExpandConstant('{param:TASKS|}') + ExpandConstant('{param:MERGETASKS|}'))) > 0);
 end;
 
 { View's own updater passes /REOPEN=1, and /REOPENFILE= with the file that was open; from the

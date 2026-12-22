@@ -1,6 +1,7 @@
 //! View for Windows.
 //!
-//! `view.exe [file] [--fullscreen]` opens an image. `view.exe --quit` closes every View window,
+//! `view.exe` opens the file browser, `view.exe <file> [--fullscreen]` shows a file, and
+//! `view.exe --viewer` opens the viewer with nothing in it. `view.exe --quit` closes every View window,
 //! for the installer. Each window is its own process, and nothing stays behind once it's closed.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]

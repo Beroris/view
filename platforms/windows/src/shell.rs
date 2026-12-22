@@ -216,6 +216,48 @@ pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
     })
 }
 
+/// What on the clipboard could be pasted as a file, for the menu: words before a picture, as
+/// a program that offers both (a spreadsheet) means the words.
+pub fn clip_kind() -> Option<&'static str> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let there = |f: u32| f != 0 && unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+    if there(CF_UNICODETEXT.0 as u32) {
+        Some("text")
+    } else if there(registered("PNG")) || there(CF_DIB.0 as u32) {
+        Some("image")
+    } else {
+        None
+    }
+}
+
+/// The words or the picture on the clipboard, to make a file of.
+pub fn paste_clip(hwnd: HWND) -> Option<crate::pasted::Clip> {
+    use crate::pasted::Clip;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::GlobalSize;
+    if clip_kind()? == "text" {
+        return paste_text(hwnd).filter(|t| !t.is_empty()).map(Clip::Text);
+    }
+    if !open(hwnd) {
+        return None;
+    }
+    let bytes = |format: u32| unsafe {
+        let h = HGLOBAL(GetClipboardData(format).ok()?.0);
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(p, GlobalSize(h)).to_vec();
+        let _ = GlobalUnlock(h);
+        Some(bytes)
+    };
+    let clip = bytes(registered("PNG")).map(Clip::Png).or_else(|| bytes(CF_DIB.0 as u32).map(Clip::Dib));
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    clip
+}
+
 /// Whether there are files on the clipboard to paste.
 pub fn has_files() -> bool {
     unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
@@ -262,8 +304,19 @@ pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
 
 // ---- Files ----
 
-/// Show the file selected in an Explorer window.
+/// Show the file selected in its folder, in View's own browser. Windows is only asked to when
+/// that comes to View anyway, and can find a window that's already there.
 pub fn reveal(path: &Path) {
+    if path.is_file() && !crate::filetypes::folders_ours() {
+        if let Ok(exe) = std::env::current_exe() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+            }
+            if std::process::Command::new(exe).arg("--files").arg(path).spawn().is_ok() {
+                return;
+            }
+        }
+    }
     let p = Wide::path(path);
     unsafe {
         let pidl = ILCreateFromPathW(p.pcwstr());

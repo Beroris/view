@@ -3,6 +3,7 @@
 //! and the sheet of keys that comes up over the window.
 
 use super::*;
+use crate::copying::Progress;
 use std::sync::atomic::AtomicU64;
 use view_core::settings::{DateGroups, FolderView, FoldersFirst};
 
@@ -83,6 +84,10 @@ impl Undo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sheet {
     Keys,
+    /// Going to a folder by typing part of its name.
+    Go,
+    /// Renaming several files at once.
+    Rename,
 }
 
 /// One of the settings that's on or off.
@@ -99,6 +104,8 @@ pub enum Opt {
     HideSingleTab,
     ConfirmDelete,
     Everything,
+    /// Keep the names of files on disk, for the first search next time.
+    KeepNames,
     ShowDate,
     ShowType,
     ShowSize,
@@ -107,8 +114,12 @@ pub enum Opt {
     Folders,
     /// Other programs' Open and Save dialogs are shown by View.
     Dialogs,
+    /// Space shows a file in File Explorer too.
+    SpacePreview,
     /// New versions download and go in by themselves.
     AutoUpdate,
+    /// Folders opened from other apps get a window each, not a tab in the one that's open.
+    NewWindows,
 }
 
 /// One of the settings with several answers, picked from a list.
@@ -150,15 +161,16 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
         "General",
         '\u{E713}',
         &[
-            ("Opening", &[(Ctl::Switch(Opt::SingleClick), "Open with one click", "Ctrl or Shift and a click still select."), (Ctl::Switch(Opt::NewTabHome), "New tabs open Home", "Rather than the folder that's showing.")]),
             (
-                "Windows",
+                "Use View for",
                 &[
-                    (Ctl::Switch(Opt::Folders), "Open folders in View", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer."),
-                    (Ctl::Switch(Opt::Dialogs), "Use View for Open and Save dialogs", "Other apps' Open and Save dialogs come up as View. Apps that are open now need a restart."),
+                    (Ctl::Switch(Opt::Folders), "Folders", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer."),
+                    (Ctl::Switch(Opt::Dialogs), "Open and Save dialogs", "Other apps' Open and Save dialogs come up as View. Apps that are open now need a restart."),
+                    (Ctl::Switch(Opt::SpacePreview), "Space in File Explorer", "Select a file there or on the desktop and press Space to see it. Starts when you sign in."),
                 ],
             ),
-            ("Tabs", &[(Ctl::Switch(Opt::HideSingleTab), "Hide the tab strip with one tab", "It comes back with a second tab.")]),
+            ("Opening", &[(Ctl::Switch(Opt::SingleClick), "Open with one click", "Ctrl or Shift and a click still select."), (Ctl::Switch(Opt::NewTabHome), "New tabs open Home", "Rather than the folder that's showing.")]),
+            ("Tabs", &[(Ctl::Switch(Opt::NewWindows), "Open folders in new windows", "Otherwise a folder opened from another app is a tab in the window that's open."), (Ctl::Switch(Opt::HideSingleTab), "Hide the tab strip with one tab", "It comes back with a second tab.")]),
             ("Deleting", &[(Ctl::Switch(Opt::ConfirmDelete), "Ask before deleting", "They go to the Recycle Bin either way, and Ctrl+Z undoes it.")]),
         ],
     ),
@@ -209,7 +221,7 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
             ],
         )],
     ),
-    ("Search", '\u{E721}', &[("Searching", &[(Ctl::Switch(Opt::Everything), "Search with Everything when it's running", "View's own search covers what Everything doesn't.")])]),
+    ("Search", '\u{E721}', &[("Searching", &[(Ctl::Switch(Opt::KeepNames), "Remember file names", "Makes the first search quick too. They're kept on this PC only."), (Ctl::Switch(Opt::Everything), "Search with Everything when it's running", "View's own search covers what Everything doesn't.")])]),
     (
         "Updates",
         '\u{E895}',
@@ -255,6 +267,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     (
         "Getting around",
         &[
+            ("Ctrl+K", "Go to a folder by name"),
             ("Enter", "Open"),
             ("Space", "Preview, as in File Explorer"),
             ("Backspace", "Back"),
@@ -287,7 +300,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+C  Ctrl+X  Ctrl+V", "Copy, cut, paste"),
             ("Ctrl+D", "Duplicate"),
             ("Ctrl+Z", "Undo"),
-            ("F2", "Rename (several at once too)"),
+            ("F2", "Rename, one or several"),
             ("Del", "Delete"),
             ("Shift+Del", "Delete for good"),
             ("Ctrl+Shift+N", "New folder"),
@@ -322,7 +335,32 @@ pub struct Sizes {
     wanted: Arc<AtomicU64>,
 }
 
-fn now() -> u64 {
+/// A number with its thousands marked off: 12,345.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// How long is left, no more exactly than can be told.
+fn time_left(seconds: f64) -> String {
+    match seconds.ceil() as u64 {
+        0..=5 => "a few seconds left".to_string(),
+        s @ 6..=55 => format!("{} seconds left", s.div_ceil(5) * 5),
+        56..=90 => "a minute left".to_string(),
+        s if s < 3600 => format!("{} minutes left", (s + 30) / 60),
+        s if s < 5400 => "an hour left".to_string(),
+        s => format!("{} hours left", (s + 1800) / 3600),
+    }
+}
+
+pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -410,20 +448,6 @@ pub fn copy_of(name: &str, of: &str, folder: bool) -> bool {
     rest.is_empty() || numbered(rest) || rest.strip_prefix(" - copy").is_some_and(|r| r.is_empty() || numbered(r))
 }
 
-/// The name several files being renamed at once get: what was typed with their number, each
-/// keeping its own extension. A run of `#` is where the number goes, as wide as the run; with
-/// none, it goes in brackets on the end.
-pub fn numbered(typed: &str, n: usize, ext: &str) -> String {
-    let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
-    match typed.find('#') {
-        Some(at) => {
-            let run = typed[at..].chars().take_while(|&c| c == '#').count();
-            format!("{}{:0run$}{}{dot}", &typed[..at], n, &typed[at + run..])
-        }
-        None => format!("{typed} ({n}){dot}"),
-    }
-}
-
 impl Browser {
     // ---- Each folder's own layout ----
 
@@ -498,14 +522,15 @@ impl Browser {
 
     /// Copy or move files into a folder. What it did is worked out on the thread that does
     /// it, from what was in the folder before and after, and kept for Ctrl+Z when it's over.
-    pub(super) fn transfer(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool) {
+    pub(super) fn transfer(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool) -> Option<usize> {
         if sources.is_empty() {
-            return;
+            return None;
         }
         self.typed = false;
         let token = self.next_token();
         // Two at once into one folder can't be told apart afterwards by what turned up in
         // it, so neither is kept for Ctrl+Z.
+        // (What View copied itself is known exactly, whatever else is going on.)
         let mut alone = true;
         for (dir, single) in self.inflight.values_mut() {
             if *dir == into {
@@ -517,15 +542,55 @@ impl Browser {
             // If the folder can't be read, there'll be no telling what arrived: nothing's kept.
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
             let marked: Vec<(PathBuf, Stamp)> = from.iter().filter_map(|s| Some((s.clone(), Stamp::of(s)?))).collect();
-            Box::new(move || {
-                let Some(before) = before else { return };
+            Box::new(move |made| {
+                let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
+                if !sure.is_empty() {
+                    slot.lock().unwrap().push((token, true, Undo::Copied(sure)));
+                }
+                let Some(mut before) = before else { return };
+                before.extend(made.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase()));
                 if let Some(undo) = if moving { moved(&dir, &before, marked) } else { copied(&dir, &before, &marked) } {
-                    slot.lock().unwrap().push((token, undo));
+                    slot.lock().unwrap().push((token, false, undo));
                 }
             })
         });
-        if fileops::transfer(self.hwnd, sources, into.clone(), moving, WM_OPDONE, token, Some(around)) {
+        let progress = Arc::new(Progress::new());
+        if fileops::transfer(self.hwnd, sources, into.clone(), moving, progress.clone(), WM_OPDONE, token, Some(around)) {
             self.inflight.insert(token, (into, alone));
+            if !moving {
+                self.copying(token, progress);
+            }
+            return Some(token);
+        }
+        None
+    }
+
+    /// Make a file of the picture or the words on the clipboard, here.
+    pub(super) fn paste_as_file(&mut self) {
+        let Some(clip) = shell::paste_clip(self.hwnd) else { return self.say("There's nothing to paste") };
+        self.typed = false;
+        let token = self.next_token();
+        let (slot, pasted, dir, hwnd) = (self.outcomes.clone(), self.pasted.clone(), self.dir.clone(), self.hwnd.0 as isize);
+        let started = std::thread::Builder::new().name("paste".into()).spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            match crate::pasted::save(&dir, clip) {
+                Ok(path) => {
+                    if let Some(stamp) = Stamp::of(&path) {
+                        slot.lock().unwrap().push((token, true, Undo::Copied(vec![(path.clone(), stamp)])));
+                    }
+                    pasted.lock().unwrap().push((token, path));
+                }
+                Err(e) => *fileops::NOTE.lock().unwrap() = Some((e, true)),
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_OPDONE, WPARAM(token), LPARAM(0));
+            }
+        });
+        if started.is_ok() {
+            // Not into the folder for `transfer`'s purposes: what this makes is known exactly.
+            self.inflight.insert(token, (PathBuf::new(), true));
         }
     }
 
@@ -543,18 +608,178 @@ impl Browser {
         let around: Option<fileops::Around> = (!forever).then(|| -> fileops::Around {
             Box::new(move || -> fileops::After {
                 let since = filetime_now().saturating_sub(500_000);
-                Box::new(move || {
+                Box::new(move |_| {
                     let until = filetime_now();
                     let gone: Vec<PathBuf> = sent.into_iter().filter(|p| !p.exists()).collect();
                     if !gone.is_empty() {
-                        slot.lock().unwrap().push((token, Undo::Deleted(gone, since, until)));
+                        slot.lock().unwrap().push((token, true, Undo::Deleted(gone, since, until)));
                     }
                 })
             })
         });
-        if fileops::delete(self.hwnd, paths, forever, self.settings.files.confirm_delete, WM_OPDONE, token, around) {
+        // Windows goes through a folder file by file, which takes it a while over thousands of
+        // them. Unless it's going to ask first, they're off the list at once all the same; if
+        // it turns out any couldn't go, they're back on it when it's done.
+        let ask = self.settings.files.confirm_delete;
+        let going: HashSet<PathBuf> = if forever || ask { HashSet::new() } else { paths.iter().filter(|p| !fileops::remote(p)).cloned().collect() };
+        if fileops::delete(self.hwnd, paths, forever, ask, WM_OPDONE, token, around) {
             self.inflight.insert(token, (PathBuf::new(), true));
+            if !going.is_empty() {
+                self.going.insert(token, going);
+                self.binned = Some((token, self.undo_serial));
+                self.without_going();
+            }
         }
+    }
+
+    /// Whether a file is on its way to the Recycle Bin.
+    pub(super) fn is_going(&self, path: &Path) -> bool {
+        self.going.values().any(|g| g.contains(path))
+    }
+
+    /// The files Ctrl+Z would put back, if the last thing done was to delete them and Windows
+    /// is still at it. They've gone from the list, so to whoever is looking that's over.
+    fn still_binning(&self) -> Option<usize> {
+        let (token, serial) = self.binned?;
+        let last = self.going.contains_key(&token) && serial == self.undo_serial && self.inflight.keys().all(|t| *t <= token);
+        last.then_some(token)
+    }
+
+    /// What Ctrl+Z would take back, for the menus.
+    pub(super) fn undo_name(&self) -> Option<&'static str> {
+        if self.still_binning().is_some() {
+            return Some("Undo delete");
+        }
+        self.undo.last().map(|u| u.name())
+    }
+
+    /// Take what's on its way to the Recycle Bin off the list.
+    fn without_going(&mut self) {
+        let held = self.held();
+        if matches!(self.edit, Some(Edit::Rename { .. })) {
+            self.edit = None;
+        }
+        let items = std::mem::take(&mut self.items);
+        let here = self.here;
+        for (i, it) in items.into_iter().enumerate() {
+            if self.is_going(&it.path) {
+                self.here -= (i < here) as usize;
+            } else {
+                self.items.push(it);
+            }
+        }
+        self.hold(held);
+        self.rebuild_rows();
+        self.invalidate();
+    }
+
+    /// A copy has begun: its progress is shown in the status bar until it's over.
+    fn copying(&mut self, token: usize, progress: Arc<Progress>) {
+        self.copies.insert(token, progress);
+        self.clock();
+    }
+
+    fn clock(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_COPY, 100, None);
+        }
+    }
+
+    /// Something is being made: a zip, or what comes out of one.
+    fn making(&mut self, token: usize) {
+        self.busy.insert(token, true);
+        self.making_since.get_or_insert_with(Instant::now);
+        self.clock();
+    }
+
+    /// Whether there's work whose progress is worth watching.
+    pub(super) fn ticking(&self) -> bool {
+        !self.copies.is_empty() || self.making_since.is_some()
+    }
+
+    /// Show how it's going on the window's button in the taskbar. How far along a zip is
+    /// can't be told, only that it's being made, and that only once it's taking a while.
+    pub(super) fn show_going(&mut self) {
+        let going = match self.copy_news() {
+            Some((along, _)) if along > 0.0 => taskbar::Going::Along((along * 100.0) as u8),
+            Some(_) => taskbar::Going::Some,
+            None if self.making_since.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) => taskbar::Going::Some,
+            None => taskbar::Going::Nothing,
+        };
+        if self.pick.is_none() {
+            self.button.show(self.hwnd, going);
+        }
+    }
+
+    /// How the copies are going, all together, once they've been at it long enough to mention:
+    /// how far along from 0 to 1, and in words.
+    pub(super) fn copy_news(&self) -> Option<(f32, String)> {
+        let going: Vec<&Arc<Progress>> = self.copies.values().filter(|p| !p.handed_over.load(Ordering::Relaxed) && p.since.elapsed() > Duration::from_millis(400)).collect();
+        let since = going.iter().map(|p| p.since).min()?;
+        if going.iter().any(|p| p.stopped()) {
+            return Some((0.0, "Stopping…".to_string()));
+        }
+        if !going.iter().all(|p| p.counted.load(Ordering::Relaxed)) {
+            return Some((0.0, "Getting ready to copy…".to_string()));
+        }
+        let sum = |n: fn(&Progress) -> &AtomicU64| going.iter().map(|p| n(p).load(Ordering::Relaxed)).sum::<u64>();
+        let (files, all, bytes, all_bytes) = (sum(|p| &p.files), sum(|p| &p.all_files), sum(|p| &p.bytes), sum(|p| &p.all_bytes));
+        let (done, whole) = going.iter().map(|p| p.work()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let along = (done as f64 / whole.max(1) as f64).clamp(0.0, 1.0);
+        let mut says = if all == 1 { "Copying".to_string() } else { format!("Copying {} of {}", thousands((files + 1).min(all)), thousands(all)) };
+        // For files that amount to little, how many there are says it all.
+        if all_bytes >= 10 << 20 {
+            says.push_str(&format!("  ·  {} of {}", fileops::size_text(bytes.min(all_bytes)), fileops::size_text(all_bytes)));
+        }
+        let taken = since.elapsed().as_secs_f64();
+        if taken > 3.0 && along > 0.02 {
+            says.push_str(&format!("  ·  {}", time_left(taken * (1.0 - along) / along)));
+        }
+        Some((along as f32, says))
+    }
+
+    pub(super) fn stop_copies(&mut self) {
+        for p in self.copies.values() {
+            p.stop();
+        }
+        self.invalidate();
+    }
+
+    /// Whether anything is being done with files: copied, moved, deleted, zipped, extracted or
+    /// put back.
+    fn working(&self) -> bool {
+        !self.inflight.is_empty() || !self.busy.is_empty()
+    }
+
+    /// The window has been closed: true if there's work to finish first. The window goes at
+    /// once all the same, with everything it had going for show, and the process ends when the
+    /// last of the work is done. Ending it in Task Manager stops the work.
+    pub(super) fn finishing(&mut self) -> bool {
+        if self.telling {
+            return true;
+        }
+        if !self.working() {
+            return false;
+        }
+        if !self.closing {
+            self.closing = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            // The viewers in the pane are stopped here. One that won't go is asked again at
+            // the very end.
+            self.pane_end();
+            self.pane_stop();
+            self.watcher = None;
+            // No longer one of the windows Windows knows to be showing this folder.
+            self.shell = None;
+            self.search.forget();
+            // A program that opened this as its dialog has its answer: it needn't wait.
+            if let Some(pick) = &self.pick {
+                pick.release();
+            }
+        }
+        true
     }
 
     fn next_token(&mut self) -> usize {
@@ -566,20 +791,82 @@ impl Browser {
     /// this window's (`token` says which), what it did is kept for Ctrl+Z.
     pub(super) fn op_done(&mut self, token: usize) {
         let alone = self.inflight.remove(&token).is_some_and(|(_, alone)| alone);
-        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *self.outcomes.lock().unwrap()).into_iter().partition(|(of, _)| *of == token);
+        let making = self.busy.remove(&token).unwrap_or(false);
+        self.copies.remove(&token);
+        self.going.remove(&token);
+        if !self.busy.values().any(|&making| making) {
+            self.making_since = None;
+        }
+        self.show_going();
+        let sent = self.sent.remove(&token);
+        let pasted = {
+            let mut pasted = self.pasted.lock().unwrap();
+            pasted.iter().position(|(t, _)| *t == token).map(|i| pasted.remove(i).1)
+        };
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *self.outcomes.lock().unwrap()).into_iter().partition(|(of, ..)| *of == token);
         self.outcomes.lock().unwrap().extend(others);
-        if alone {
-            // Not `did`: a search typed while this was going on is still the last thing done.
-            for (_, undo) in mine {
-                self.record(undo);
+        // What View copied and what Windows did of the same copy are taken back together.
+        let mut done: Option<Undo> = None;
+        for (_, sure, undo) in mine {
+            if sure || alone {
+                done = Some(match (done, undo) {
+                    (Some(Undo::Copied(mut all)), Undo::Copied(more)) => {
+                        all.extend(more);
+                        Undo::Copied(all)
+                    }
+                    (_, undo) => undo,
+                });
             }
         }
-        if let Some(note) = fileops::NOTE.lock().unwrap().take() {
-            self.say(&note);
+        let back = self.back_after.take_if(|t| *t == token).is_some();
+        // Files sent to a folder that isn't showing: that they've got there is worth a word.
+        if let (Some(place), Some(undo), false) = (sent, &done, self.closing) {
+            let (n, how) = match undo {
+                Undo::Copied(all) => (all.len(), "Copied"),
+                Undo::Moved(all) => (all.len(), "Moved"),
+                _ => (0, ""),
+            };
+            if n > 0 {
+                self.say(&format!("{how} {} to {place}", if n == 1 { "1 item".to_string() } else { format!("{n} items") }));
+            }
+        }
+        // What was pasted is picked out, ready for a better name than it was given.
+        if let Some(path) = pasted.filter(|p| !self.closing && self.edit.is_none() && self.sheet.is_none() && p.parent() == Some(self.dir.as_path())) {
+            self.clear_filter();
+            self.select_after = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.rename_after = true;
+        }
+        if let Some(undo) = done {
+            // Not `did`: a search typed while this was going on is still the last thing done.
+            self.record(undo);
+            // One that was deleted after this, and is still on its way, is still the last.
+            if let Some((_, serial)) = self.binned.as_mut().filter(|(t, _)| *t > token) {
+                *serial = self.undo_serial;
+            }
+            if back {
+                self.undo();
+            }
+        }
+        let note = fileops::NOTE.lock().unwrap().take();
+        if let Some((note, wrong)) = note {
+            if !self.closing {
+                self.say(&note);
+            } else if wrong {
+                // There's no window to say it in any more, and it shouldn't go unsaid.
+                let (text, title) = (Wide::new(&note), Wide::new("View"));
+                let nested = std::mem::replace(&mut self.telling, true);
+                unsafe { MessageBoxW(None, text.pcwstr(), title.pcwstr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+                self.telling = nested;
+            }
+        }
+        if self.closing && !self.working() {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
         // What a zip or an extraction made is selected once it's there: not when something
         // else happens to finish first.
-        if token == fileops::MADE {
+        if making {
             if let Some(name) = self.select_next.take() {
                 self.select_after = Some(name);
             }
@@ -587,6 +874,12 @@ impl Browser {
     }
 
     pub(super) fn undo(&mut self) {
+        // Files that are still on their way to the bin can't be taken out of it yet. What was
+        // done before them isn't undone in their place.
+        if self.back_after.is_some() || self.still_binning().is_some() {
+            self.back_after = self.back_after.or(self.still_binning());
+            return self.say("Putting them back…");
+        }
         let Some(u) = self.undo.pop() else { return self.say("Nothing to undo") };
         self.undo_serial += 1;
         match u {
@@ -595,7 +888,7 @@ impl Browser {
                 // taken the old name since.
                 let back = pairs.iter().rev().filter(|(was, is, stamp)| stamp.is(is) && fileops::rename_new(is, was).is_ok()).count();
                 self.select_after = pairs.first().and_then(|(was, ..)| was.file_name()).map(|n| n.to_string_lossy().into_owned());
-                self.say(if back == pairs.len() { "Undone: the old name is back" } else { "Not every name could be put back" });
+                self.say(if back == pairs.len() { if pairs.len() == 1 { "Undone: the old name is back" } else { "Undone: the old names are back" } } else { "Not every name could be put back" });
                 self.list();
                 self.seek_afresh();
             }
@@ -638,7 +931,10 @@ impl Browser {
                 }
                 let far = !homes.is_empty();
                 for (home, files) in homes {
-                    fileops::transfer(self.hwnd, files, home, true, WM_OPDONE, 0, None);
+                    let token = self.next_token();
+                    if fileops::transfer(self.hwnd, files, home, true, Arc::new(Progress::new()), WM_OPDONE, token, None) {
+                        self.busy.insert(token, false);
+                    }
                 }
                 self.say(match (back, far, left) {
                     (0, false, _) => "They've changed, or their old names are taken, so they've been left",
@@ -659,49 +955,21 @@ impl Browser {
                     return self.say("The copies have changed or gone since, so they've been left");
                 }
                 let ask = there.iter().any(|(_, stamp)| stamp.folder);
-                fileops::delete(self.hwnd, there.into_iter().map(|(p, _)| p).collect(), false, ask, WM_OPDONE, 0, None);
+                let token = self.next_token();
+                if fileops::delete(self.hwnd, there.into_iter().map(|(p, _)| p).collect(), false, ask, WM_OPDONE, token, None) {
+                    self.busy.insert(token, false);
+                }
                 if !ask {
                     self.say("Undone: the copies are in the Recycle Bin");
                 }
             }
-            Undo::Deleted(paths, since, until) => fileops::restore(self.hwnd, paths, since, until, WM_OPDONE),
-        }
-    }
-
-    // ---- Renaming several at once ----
-
-    /// Give every file being renamed the name typed, numbered. `ext` is the extension of the
-    /// file the name was typed on, which the others don't take.
-    pub(super) fn rename_many(&mut self, typed: &str, ext: &str) {
-        let paths = std::mem::take(&mut self.rename_all);
-        let typed = match typed.rsplit_once('.') {
-            Some((stem, e)) if !ext.is_empty() && e.eq_ignore_ascii_case(ext) => stem,
-            _ => typed,
-        };
-        let mut done = Vec::new();
-        let (mut renamed, mut left) = (0, 0);
-        for (n, was) in paths.iter().enumerate() {
-            let own = if was.is_dir() { String::new() } else { was.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default() };
-            let to = was.with_file_name(numbered(typed, n + 1, &own));
-            if to == *was {
-                continue;
-            }
-            if fileops::rename_new(was, &to).is_ok() {
-                renamed += 1;
-                if let Some(stamp) = Stamp::of(&to) {
-                    done.push((was.clone(), to, stamp));
+            Undo::Deleted(paths, since, until) => {
+                let token = self.next_token();
+                if fileops::restore(self.hwnd, paths, since, until, WM_OPDONE, token) {
+                    self.busy.insert(token, false);
                 }
-            } else {
-                left += 1;
             }
         }
-        let n = renamed;
-        if !done.is_empty() {
-            self.did(Undo::Renamed(done));
-        }
-        self.say(&if left == 0 { format!("Renamed {n} items") } else { format!("Renamed {n} items; {left} were left, their new names being taken") });
-        self.list();
-        self.seek_afresh();
     }
 
     // ---- Zips, shortcuts and the like ----
@@ -720,8 +988,10 @@ impl Browser {
         }
         .unwrap_or_else(|| "Archive".to_string());
         let out = fileops::unique(&dir, &stem, "zip");
-        match fileops::zip(self.hwnd, dir, names, out.clone(), WM_OPDONE) {
+        let token = self.next_token();
+        match fileops::zip(self.hwnd, dir, names, out.clone(), WM_OPDONE, token) {
             Ok(()) => {
+                self.making(token);
                 self.select_next = out.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.say("Compressing…");
             }
@@ -746,8 +1016,10 @@ impl Browser {
             Ok(folder) => folder,
             Err(e) => return self.say(&format!("Windows wouldn't make a folder here: {e}")),
         };
-        match fileops::unzip(self.hwnd, archive, folder.clone(), !own_folder, WM_OPDONE) {
+        let token = self.next_token();
+        match fileops::unzip(self.hwnd, archive, folder.clone(), !own_folder, WM_OPDONE, token) {
             Ok(()) => {
+                self.making(token);
                 if own_folder {
                     self.select_next = folder.file_name().map(|n| n.to_string_lossy().into_owned());
                 }
@@ -843,6 +1115,8 @@ impl Browser {
         if files.is_empty() {
             return;
         }
+        // A viewer that comes up on one of these will ask what else is listed with it.
+        self.just_opened.extend(files.iter().map(|f| (f.clone(), Instant::now())));
         // The first of several is the one listed first.
         for path in files.iter().rev() {
             self.settings.files.opened(&path.to_string_lossy(), now());
@@ -980,7 +1254,6 @@ impl Browser {
         self.arrive = None;
         self.side_focus = None;
         self.search_lit = false;
-        self.rename_all.clear();
         self.forget_sizes();
         self.watcher = None;
         self.dir = PathBuf::new();
@@ -1106,9 +1379,9 @@ impl Browser {
     /// Put the new version in now, and have it open the browser again on the folder beside the
     /// settings.
     fn install_update(&mut self) {
-        // Closing would stop a copy half way.
-        if !self.inflight.is_empty() {
-            return self.say("Files are still being copied or moved. Try again when that's done.");
+        // Setup would have to wait for it.
+        if self.working() {
+            return self.say("There's still work going on with files. Try again when that's done.");
         }
         self.save();
         let folder = |t: &Tab| (!t.settings && !fileops::is_home(&t.dir) && !t.dir.as_os_str().is_empty()).then(|| t.dir.clone());
@@ -1174,6 +1447,7 @@ impl Browser {
             VIRTUAL_KEY(n @ 0x31..=0x39) if ctrl && !shift => self.act(Act::GoTab(if n == 0x39 { usize::MAX } else { (n - 0x31) as usize })),
             VK_OEM_COMMA if ctrl => {}
             VK_F1 => self.act(Act::Keys),
+            VK_K if ctrl => self.act(Act::Jump),
             // Esc puts the settings away, unless they're all the window has.
             VK_ESCAPE if self.tabs.len() > 1 => self.act(Act::CloseTab(self.tab)),
             VK_NEXT => self.prefs.scroll = (self.prefs.scroll + page_h).min(self.prefs.max),
@@ -1241,13 +1515,16 @@ impl Browser {
             Opt::HideSingleTab => f.hide_single_tab,
             Opt::ConfirmDelete => f.confirm_delete,
             Opt::Everything => f.everything,
+            Opt::KeepNames => f.keep_names,
             Opt::ShowDate => f.show_date,
             Opt::ShowType => f.show_type,
             Opt::ShowSize => f.show_size,
             Opt::Preview => f.preview,
             Opt::Folders => self.folders_ours,
             Opt::Dialogs => self.dialogs_ours,
+            Opt::SpacePreview => self.space_on,
             Opt::AutoUpdate => self.settings.check_updates,
+            Opt::NewWindows => f.new_windows,
         }
     }
 
@@ -1273,6 +1550,14 @@ impl Browser {
                 self.say("Windows wouldn't let View take the dialogs");
             }
             self.dialogs_ours = crate::filetypes::dialogs_ours();
+            return self.invalidate();
+        }
+        // Kept by Windows as well, among what starts at sign-in.
+        if o == Opt::SpacePreview {
+            if !crate::spacebar::set_enabled(on) {
+                self.say("Couldn't change that. Try again.");
+            }
+            self.space_on = crate::spacebar::enabled();
             return self.invalidate();
         }
         // This one is the viewer's as well as the browser's.
@@ -1315,11 +1600,19 @@ impl Browser {
                 self.own_engine = false;
                 self.seek_afresh();
             }
+            Opt::KeepNames => {
+                f.keep_names = on;
+                self.search.remember(on);
+                if !on {
+                    crate::search::Search::forget_kept();
+                }
+            }
             Opt::ShowDate => f.show_date = on,
             Opt::ShowType => f.show_type = on,
             Opt::ShowSize => f.show_size = on,
             Opt::Preview => f.preview = on,
-            Opt::Folders | Opt::Dialogs | Opt::AutoUpdate => {}
+            Opt::NewWindows => f.new_windows = on,
+            Opt::Folders | Opt::Dialogs | Opt::SpacePreview | Opt::AutoUpdate => {}
         }
         // What's set in the settings is kept there and then, not only when the window
         // closes: it would be lost if the window never got to.
@@ -1332,6 +1625,9 @@ impl Browser {
     pub(super) fn show_sheet(&mut self, sheet: Option<Sheet>) {
         self.sheet = sheet;
         self.sheet_scroll = 0.0;
+        if sheet != Some(Sheet::Rename) {
+            self.batch = None;
+        }
         self.edit = None;
         self.hover = None;
         self.invalidate();
@@ -1340,7 +1636,7 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ctl, PAGES, Stamp, Undo, copied, copy_of, drop_moves, moved, numbered, page_rows};
+    use super::{Ctl, PAGES, Stamp, Undo, copied, copy_of, drop_moves, moved, page_rows, thousands, time_left};
     use std::collections::HashSet;
 
     #[test]
@@ -1485,10 +1781,8 @@ mod tests {
     }
 
     #[test]
-    fn files_renamed_together_are_numbered() {
-        assert_eq!(numbered("Holiday", 1, "jpg"), "Holiday (1).jpg");
-        assert_eq!(numbered("IMG_###", 7, "png"), "IMG_007.png");
-        assert_eq!(numbered("a # b", 12, ""), "a 12 b");
-        assert_eq!(numbered("##-x", 123, "txt"), "123-x.txt");
+    fn progress_is_put_in_plain_words() {
+        assert_eq!([0, 999, 1000, 1234567].map(thousands), ["0", "999", "1,000", "1,234,567"]);
+        assert_eq!([0.2, 11.0, 54.0, 60.0, 100.0, 3599.0, 4000.0, 8000.0].map(time_left), ["a few seconds left", "15 seconds left", "55 seconds left", "a minute left", "2 minutes left", "60 minutes left", "an hour left", "2 hours left"]);
     }
 }

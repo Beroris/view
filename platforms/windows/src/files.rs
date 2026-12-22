@@ -52,6 +52,12 @@ mod more;
 mod pane;
 #[path = "files_pick.rs"]
 mod picking;
+#[path = "files_go.rs"]
+mod going;
+#[path = "files_rename.rs"]
+mod renaming;
+#[path = "files_taskbar.rs"]
+mod taskbar;
 
 use more::{Choice, Opt, Push, Sheet, Stamp, Undo};
 
@@ -67,6 +73,10 @@ const WM_SIZES: u32 = WM_APP + 29;
 /// Another program wants a file picked out in the folder showing ("Show in folder"): the
 /// flags it asked with, and a boxed `PathBuf` to take.
 const WM_SHELLSELECT: u32 = WM_APP + 33;
+/// Another View window has handed this one a folder to show: `link_waiting` says which.
+const WM_LINKED: u32 = WM_APP + 34;
+/// Something the Ctrl+K box was waiting to know has come.
+const WM_JUMP: u32 = WM_APP + 35;
 
 /// The colour behind the files, which the preview pane takes too.
 pub fn content_colour(p: &Palette) -> Rgb {
@@ -104,6 +114,8 @@ const TIMER_PEEK: usize = 7;
 const TIMER_THUMBS: usize = 8;
 /// Once, a little after the window opens: look for a new version of View.
 const TIMER_UPDATE: usize = 9;
+/// While files are being copied: show how it's going.
+const TIMER_COPY: usize = 10;
 
 // Sizes in DIPs.
 const TABS: f32 = 38.0;
@@ -210,6 +222,13 @@ pub enum Act {
     Choose(Choice, u8),
     Keys,
     FocusSearch,
+    /// Go to a folder by typing part of its name.
+    Jump,
+    /// Copy what's selected to one of the menu's folders, by its place in the list, or with
+    /// `true` move it.
+    SendTo(bool, usize),
+    /// The same, to a folder that's asked for.
+    SendElsewhere(bool),
 }
 
 /// One file or folder.
@@ -420,6 +439,8 @@ enum Press {
     Field,
     /// A picker's name box, likewise.
     Name,
+    /// One of the text boxes in a sheet.
+    SheetField(usize),
 }
 
 /// Icons of the apps in "Open with": where each is kept, how big it was wanted, and the icon.
@@ -473,6 +494,14 @@ enum Hit {
     SheetOut,
     SheetIn,
     SheetClose,
+    /// In a sheet: a text box, one of the folders listed, a way of renaming, "Match case",
+    /// and the two buttons.
+    SheetField(usize),
+    GoRow(usize),
+    Way(usize),
+    Case,
+    SheetOk,
+    SheetCancel,
     Opt(Opt),
     /// In the settings tab: a page in its list, a row's list of answers, and a row's button.
     Nav(usize),
@@ -492,6 +521,8 @@ enum Hit {
     Accept,
     Cancel,
     Foot,
+    /// In the status bar: stop copying.
+    StopCopy,
 }
 
 /// The browser's colours: pure greys, with the accent for what's selected.
@@ -814,14 +845,54 @@ pub struct Browser {
     /// folder each goes into, and whether it's the only one going into it.
     inflight: HashMap<usize, (PathBuf, bool)>,
     /// What each did, left here by its thread for Ctrl+Z.
-    outcomes: Arc<Mutex<Vec<(usize, Undo)>>>,
+    /// With whether that's known for sure, or worked out from what turned up in the folder.
+    outcomes: Arc<Mutex<Vec<(usize, bool, Undo)>>>,
+    /// How the copies View is making itself are going.
+    copies: HashMap<usize, Arc<crate::copying::Progress>>,
+    /// Files on their way to the Recycle Bin, already off the list.
+    going: HashMap<usize, HashSet<PathBuf>>,
+    /// The last of those to have been asked for, and `undo_serial` as it was then: until
+    /// something else has been done, that's what Ctrl+Z means.
+    binned: Option<(usize, u64)>,
+    /// Ctrl+Z was pressed before these had all got there: they're put back once they have.
+    back_after: Option<usize>,
+    /// The window has been closed as far as anyone can see, and goes when the work is done.
+    closing: bool,
+    /// Something that went wrong after that is being said.
+    telling: bool,
+    /// Work Ctrl+Z has nothing to do with: zips, extractions and what Ctrl+Z itself started.
+    /// With whether it makes something to be selected once it's there.
+    busy: HashMap<usize, bool>,
     next_op: usize,
     /// The last thing done was typing in the search box: that's what Ctrl+Z takes back.
     typed: bool,
     /// A file to select when the work being done is over.
     select_next: Option<String>,
-    /// The files being renamed together, when it's more than the one.
-    rename_all: Vec<PathBuf>,
+    /// Files to select when the folder's next read: the ones just renamed together.
+    select_many: HashSet<PathBuf>,
+    /// The Ctrl+K box, and several files being renamed, while their sheets are up.
+    jump: going::Jump,
+    batch: Option<renaming::Batch>,
+    /// The text boxes in the sheet, as last drawn: which each is, its text, where that starts
+    /// and the box itself.
+    sheet_fields: Vec<(usize, IDWriteTextLayout, f32, D2D_RECT_F)>,
+    /// The folder being entered was asked for, and counts as visited once it's been read.
+    visiting: bool,
+    /// The folders the menu's "Copy to" and "Move to" listed.
+    destinations: Vec<PathBuf>,
+    /// What the folder's called that each of these pieces of work is putting files in.
+    sent: HashMap<usize, String>,
+    /// Files made from what was on the clipboard, by the work that made each.
+    pasted: Arc<Mutex<Vec<(usize, PathBuf)>>>,
+    /// Since when a zip has been being made, or taken apart.
+    making_since: Option<Instant>,
+    button: taskbar::Button,
+    /// Folders other View windows have handed over, to show.
+    link_waiting: Vec<String>,
+    /// Files opened from here a moment ago, which a viewer may be about to ask about.
+    just_opened: Vec<(PathBuf, Instant)>,
+    /// The viewers going through a folder of this window's, and the file each is on.
+    followers: Vec<(isize, PathBuf)>,
     /// The apps in the "Open with" list last shown.
     handlers: Vec<shell::Handler>,
     /// Their icons, by where each is kept and how big it was wanted.
@@ -844,6 +915,8 @@ pub struct Browser {
     search_lit: bool,
     /// Whether folders opened anywhere in Windows come to this View.
     folders_ours: bool,
+    /// Whether Space preview is on in File Explorer: as it was when the window opened.
+    space_on: bool,
     /// Whether other programs' Open and Save dialogs do.
     dialogs_ours: bool,
     /// The window's place among Windows' folder windows, while it shows a folder and folders
@@ -1132,8 +1205,9 @@ impl Browser {
         // Home is laid out its own way: cards over a list, with no columns to head.
         let home = self.home();
         let grid = f.view == FilesView::Grid && !home;
-        // The preview pane, where there's room to keep a list beside it.
-        let pane = if f.preview && !self.prefs.up && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
+        // The preview pane, where there's room to keep a list beside it. Home has folders and
+        // drives on it, and is left whole.
+        let pane = if f.preview && !home && !self.prefs.up && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
         let right = w - pane;
         let status = rect(side, h - px(STATUS), right - side, px(STATUS));
         let header = rect(side, top, right - side, if grid || home { 0.0 } else { px(HEADER) });
@@ -1374,7 +1448,138 @@ impl Browser {
         }
         self.forward.clear();
         self.heading = 1.0;
+        self.visiting = true;
         self.enter(to, None, 0.0);
+    }
+
+    /// Select a file in the folder that's just been gone to, now or when it's been read.
+    fn pick_out(&mut self, name: &str) {
+        let lower = name.to_lowercase();
+        match self.items.iter().position(|it| it.name.to_lowercase() == lower).and_then(|i| self.row_of(i)) {
+            Some(row) => {
+                self.select_only(row);
+                self.reveal(row);
+            }
+            None => self.select_after = Some(name.to_string()),
+        }
+        self.invalidate();
+    }
+
+    // ---- Other View windows ----
+
+    /// Something from another View window. What there is to do waits for a message of its own:
+    /// the other is held up until this returns.
+    fn linked(&mut self, what: usize, text: String) -> isize {
+        use crate::link;
+        match what {
+            link::SHOW => {
+                // Not in the middle of something, and not with nowhere to put it: the folder
+                // gets a window of its own then.
+                let full = self.tabs.len() >= self.tabs_fit() && !text.is_empty();
+                if self.closing || self.pick.is_some() || full || self.sheet == Some(Sheet::Rename) || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
+                    return 0;
+                }
+                self.link_waiting.push(text);
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_LINKED, WPARAM(0), LPARAM(0));
+                }
+                1
+            }
+            link::ASK => link::from_window(&text).is_some_and(|(viewer, file)| self.lead(viewer, PathBuf::from(file))) as isize,
+            link::LEFT => {
+                if let Some((viewer, file)) = link::from_window(&text) {
+                    self.viewer_left(viewer, PathBuf::from(file));
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    /// Show the folders that have been handed over, each in a tab.
+    fn take_linked(&mut self) {
+        for text in std::mem::take(&mut self.link_waiting) {
+            let Some(path) = text.get(1..).filter(|p| !p.is_empty()).map(PathBuf::from) else { continue };
+            let (dir, name) = match (text.starts_with('F'), path.parent()) {
+                (true, Some(parent)) => (parent.to_path_buf(), path.file_name().map(|n| n.to_string_lossy().into_owned())),
+                _ => (path, None),
+            };
+            self.leave_fields();
+            if self.sheet.is_some() {
+                self.show_sheet(None);
+            }
+            let same = |a: &Path| a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'));
+            if !self.prefs.up && same(&self.dir) {
+                if name.is_some() {
+                    self.clear_filter();
+                }
+            } else {
+                // A program that asked Windows for this folder is waiting for a window on it
+                // to turn up, and only sees one join the list, not one that was on it go
+                // somewhere else.
+                self.shell = None;
+                self.visiting = true;
+                match (0..self.tabs.len()).find(|&i| i != self.tab && !self.tabs[i].settings && same(&self.tabs[i].dir)) {
+                    Some(at) => self.switch_tab(at),
+                    None => self.new_tab(dir, true),
+                }
+            }
+            if let Some(name) = name {
+                self.pick_out(&name);
+            }
+        }
+        self.invalidate();
+    }
+
+    /// A viewer has a file open, and asks whether it came from here. If it did, it's sent this
+    /// folder's files in the order they're listed, to go through them the same way.
+    fn lead(&mut self, viewer: isize, file: PathBuf) -> bool {
+        self.just_opened.retain(|(_, at)| at.elapsed() < Duration::from_secs(20));
+        let same = |p: &Path| p.to_string_lossy().eq_ignore_ascii_case(&file.to_string_lossy());
+        let opened = self.just_opened.iter().any(|(p, _)| same(p));
+        let following = self.followers.iter().any(|(v, _)| *v == viewer);
+        if self.closing || self.virtual_dir() || !(opened || following) || !self.rows.iter().any(|&i| same(&self.items[i].path)) {
+            return false;
+        }
+        // The one selected here is the one it was opened on, however far through it has got.
+        let first = self.followers.iter().find(|(v, _)| *v == viewer).map(|(_, f)| f.clone()).filter(|_| !opened);
+        self.followers.retain(|(v, _)| *v != viewer && unsafe { IsWindow(Some(HWND(*v as *mut _))) }.as_bool());
+        self.followers.push((viewer, first.unwrap_or(file)));
+        let mut text = format!("{}\n{}", self.hwnd.0 as isize, if self.filter.is_empty() { "all" } else { "some" });
+        for &i in self.rows.iter().filter(|&&i| !self.items[i].dir) {
+            text.push('\n');
+            text.push_str(&self.items[i].path.to_string_lossy());
+        }
+        let _ = std::thread::Builder::new().name("lead".into()).spawn(move || crate::link::send(HWND(viewer as *mut _), crate::link::LIST, &text, 3000));
+        true
+    }
+
+    /// A viewer that was going through this window's files has closed, on this one: it's
+    /// selected here, unless something else has been since.
+    fn viewer_left(&mut self, viewer: isize, file: PathBuf) {
+        let Some(at) = self.followers.iter().position(|(v, _)| *v == viewer) else { return };
+        let (_, from) = self.followers.remove(at);
+        let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+        if self.prefs.up || !from.parent().is_some_and(|d| same(d, &self.dir)) {
+            // Its folder is in another tab: it'll be the one selected there.
+            let here = self.tab;
+            if let (Some(dir), Some(started)) = (file.parent(), from.file_name()) {
+                let started = started.to_string_lossy();
+                if let Some((_, tab)) = self.tabs.iter_mut().enumerate().find(|(i, t)| *i != here && same(&t.dir, dir) && t.focus.as_deref() == Some(&*started)) {
+                    tab.focus = Some(name);
+                }
+            }
+            return;
+        }
+        let still = self.selected.len() == 1 && self.selected.iter().all(|&i| same(&self.items[i].path, &from));
+        if still && self.edit.is_none() && self.press.is_none() {
+            if let Some(row) = self.rows.iter().position(|&i| same(&self.items[i].path, &file)) {
+                self.select_only(row);
+                self.reveal(row);
+                self.invalidate();
+            }
+        }
     }
 
     /// Whether this is one of the network's lists, which aren't folders: nothing can be made,
@@ -1476,7 +1681,6 @@ impl Browser {
         self.arriving = true;
         self.side_focus = None;
         self.search_lit = false;
-        self.rename_all.clear();
         if dir != self.dir {
             self.forget_sizes();
         }
@@ -1506,6 +1710,10 @@ impl Browser {
 
     /// Read the folder, off this thread. `on_listed` takes it from there.
     fn list(&mut self) {
+        // Closed: nobody's looking.
+        if self.closing {
+            return;
+        }
         // The settings are showing: there's no folder to read.
         if self.prefs.up {
             return;
@@ -1573,7 +1781,10 @@ impl Browser {
         // What the search found below stays on the end.
         let below = self.items.split_off(self.here.min(self.items.len()));
         match l.result {
-            Ok(items) => {
+            Ok(mut items) => {
+                if !self.going.is_empty() {
+                    items.retain(|it| !self.is_going(&it.path));
+                }
                 self.items = items;
                 self.here = self.items.len();
                 self.items.extend(below);
@@ -1605,6 +1816,19 @@ impl Browser {
                     self.reveal(row);
                 }
             }
+        }
+        if !self.select_many.is_empty() && self.error.is_none() {
+            let many = std::mem::take(&mut self.select_many);
+            let rows: Vec<usize> = (0..self.rows.len()).filter(|&r| many.contains(&self.items[self.rows[r]].path)).collect();
+            if let Some(&first) = rows.first() {
+                self.select_only(first);
+                self.selected = rows.iter().map(|&r| self.rows[r]).collect();
+                self.reveal(first);
+            }
+        }
+        // Been to, and there: the Ctrl+K box will know it.
+        if !l.more && std::mem::take(&mut self.visiting) && self.error.is_none() && self.pick.is_none() && !self.virtual_dir() {
+            self.settings.files.went(&self.dir.to_string_lossy(), more::now());
         }
         if std::mem::take(&mut self.rename_after) {
             self.start_rename();
@@ -1680,7 +1904,7 @@ impl Browser {
     /// again on the folders as they are now.
     fn seek_afresh(&mut self) {
         if !self.sought.is_empty() {
-            self.search.forget();
+            self.search.outdate();
             self.seek(true);
             self.rebuild_rows();
         }
@@ -1724,7 +1948,7 @@ impl Browser {
             self.by_everything = batch.everything;
             self.found_total = batch.total;
             let have: HashSet<&PathBuf> = self.items[self.here..].iter().map(|it| &it.path).collect();
-            let new: Vec<_> = batch.found.into_iter().filter(|f| !have.contains(&f.path)).collect();
+            let new: Vec<_> = batch.found.into_iter().filter(|f| !have.contains(&f.path) && !self.is_going(&f.path)).collect();
             if batch.fresh {
                 self.found_fresh.extend(new.iter().map(|f| f.path.clone()));
                 self.found_fresh.extend(have.into_iter().cloned());
@@ -1950,7 +2174,7 @@ impl Browser {
 
     pub fn act(&mut self, a: Act) {
         // With the settings showing there's no folder for any of the rest to be done to.
-        if self.prefs.up && !matches!(a, Act::NewTab | Act::ReopenTab | Act::CloseTab(_) | Act::CloseOthers(_) | Act::NextTab(_) | Act::GoTab(_) | Act::NewWindow | Act::Options | Act::Choose(..) | Act::Keys) {
+        if self.prefs.up && !matches!(a, Act::Jump | Act::NewTab | Act::ReopenTab | Act::CloseTab(_) | Act::CloseOthers(_) | Act::NextTab(_) | Act::GoTab(_) | Act::NewWindow | Act::Options | Act::Choose(..) | Act::Keys) {
             return;
         }
         if self.pick.is_some() && picking::no_use(a) {
@@ -1978,6 +2202,8 @@ impl Browser {
                 | Act::Rotate(_)
                 | Act::ShellMenu
                 | Act::Duplicate
+                | Act::SendTo(..)
+                | Act::SendElsewhere(_)
         );
         // Home's files are real ones, to look at and open; its folders and drives stay put.
         let chosen = !self.selected.is_empty();
@@ -2024,6 +2250,20 @@ impl Browser {
             Act::Paste => {
                 if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
                     self.transfer(paths, self.dir.clone(), cut);
+                } else {
+                    self.paste_as_file();
+                }
+            }
+            Act::Jump => self.jump_open(going::Purpose::Go, Vec::new()),
+            Act::SendTo(moving, to) => {
+                if let Some(to) = self.destinations.get(to).cloned() {
+                    self.send(self.selection(), to, moving);
+                }
+            }
+            Act::SendElsewhere(moving) => {
+                let files = self.selection();
+                if !files.is_empty() {
+                    self.jump_open(if moving { going::Purpose::Move } else { going::Purpose::Copy }, files);
                 }
             }
             Act::CopyPath => {
@@ -2033,6 +2273,7 @@ impl Browser {
                     self.say("Copied the path");
                 }
             }
+            Act::Rename if self.selected.len() > 1 => self.batch_open(),
             Act::Rename => self.start_rename(),
             Act::Delete(forever) => self.bin(forever),
             Act::Properties => {
@@ -2104,7 +2345,7 @@ impl Browser {
             Act::Explorer => in_explorer(&self.dir),
             Act::NewWindow => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("--files").arg(if self.prefs.up { PathBuf::from(fileops::HOME) } else { self.dir.clone() }).spawn();
+                    let _ = std::process::Command::new(exe).args(["--new-window", "--files"]).arg(if self.prefs.up { PathBuf::from(fileops::HOME) } else { self.dir.clone() }).spawn();
                 }
             }
             Act::SelectAll => self.selected = self.rows.iter().copied().collect(),
@@ -2192,7 +2433,7 @@ impl Browser {
                     Side::Tab => self.new_tab(dir, true),
                     Side::Window => {
                         if let Ok(exe) = std::env::current_exe() {
-                            let _ = std::process::Command::new(exe).arg("--files").arg(dir).spawn();
+                            let _ = std::process::Command::new(exe).args(["--new-window", "--files"]).arg(dir).spawn();
                         }
                     }
                     Side::CopyPath => {
@@ -2266,7 +2507,9 @@ impl Browser {
             Act::Pane => {
                 self.settings.files.preview = !self.settings.files.preview;
                 // Asked for where it can't go, it says why nothing came.
-                if self.settings.files.preview && self.geo().pane <= 0.0 {
+                if self.settings.files.preview && self.home() {
+                    self.say("The preview shows once you open a folder");
+                } else if self.settings.files.preview && self.geo().pane <= 0.0 {
                     self.say("The window's too narrow for the preview");
                 }
             }
@@ -2355,13 +2598,7 @@ impl Browser {
                 field.caret = it.name[..dot].chars().count();
             }
         }
-        // With several selected, they all take the name typed, numbered.
-        self.rename_all = if self.selected.len() > 1 { self.selection() } else { Vec::new() };
-        if self.rename_all.is_empty() {
-            self.selected = HashSet::from([item]);
-        } else {
-            self.say(&format!("Renaming {} items: they'll be numbered, where # is if the name has one", self.rename_all.len()));
-        }
+        self.selected = HashSet::from([item]);
         self.focus = Some(item);
         if let Some(row) = self.row_of(item) {
             self.reveal(row);
@@ -2403,21 +2640,14 @@ impl Browser {
             Some(Edit::Rename { item, field }) => {
                 let Some(it) = self.items.get(item) else { return };
                 let name = field.text().trim().trim_end_matches('.').to_string();
-                let many = self.rename_all.len() > 1;
-                // Left as it was, nothing is renamed: not one file, and not a whole selection
-                // numbered after it because the box was clicked away from.
+                // Left as it was, nothing is renamed.
                 if name.is_empty() || name == it.name || field.text() == it.name {
-                    self.rename_all.clear();
                     return self.invalidate();
                 }
                 if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
                     self.say("A name can't have any of these in it: \\ / : * ? \" < > |");
                     self.edit = Some(Edit::Rename { item, field });
                     return;
-                }
-                if many {
-                    let ext = if it.dir { String::new() } else { it.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default() };
-                    return self.rename_many(&name, &ext);
                 }
                 let to = it.path.with_file_name(&name);
                 // Windows won't put it in place of something else, even something that turned
@@ -2437,7 +2667,12 @@ impl Browser {
                         self.list();
                         self.seek_afresh();
                     }
-                    Err(e) => self.say(&format!("Windows wouldn't rename it: {e}")),
+                    Err(e) => {
+                        let path = it.path.clone();
+                        if !self.rename_failed(path, &e) {
+                            self.say(&format!("Windows wouldn't rename it: {e}"));
+                        }
+                    }
                 }
             }
             None => {}
@@ -2594,13 +2829,8 @@ impl Browser {
 
     /// Put the caret where the text box was clicked; with `extend`, select up to there.
     fn field_click(&mut self, x: f32, extend: bool) {
-        let Some((layout, ox, area)) = &self.field_hit else { return };
-        let (mut trailing, mut within) = (windows::core::BOOL(0), windows::core::BOOL(0));
-        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = layout.HitTestPoint(x - ox, (area.bottom - area.top) / 2.0, &mut trailing, &mut within, &mut m);
-        }
-        let units = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+        let Some((layout, ox, _)) = &self.field_hit else { return };
+        let units = units_at(layout, x - ox);
         if let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit {
             f.place(f.from_units(units), extend);
         }
@@ -2695,7 +2925,29 @@ impl Browser {
             pick.typing = false;
         }
         self.prefs.keys = false;
+        // With a sheet up, a picker's bar under it is as much outside it as the rest.
+        if self.sheet.is_some() && matches!(hit, Some(Hit::Name | Hit::Kind | Hit::Accept | Hit::Cancel | Hit::Foot)) {
+            return self.show_sheet(None);
+        }
         match hit {
+            Some(Hit::SheetField(which)) => {
+                match self.sheet {
+                    Some(Sheet::Rename) => self.batch_mouse(which, x, shift, double),
+                    _ => self.jump_mouse(x, shift, double),
+                }
+                if !double {
+                    self.press = Some(Press::SheetField(which));
+                    unsafe { SetCapture(self.hwnd) };
+                }
+            }
+            Some(Hit::GoRow(row)) => {
+                self.jump.at = row;
+                self.jump_enter(ctrl);
+            }
+            Some(Hit::Way(way)) => self.batch_way(way),
+            Some(Hit::Case) => self.batch_case(),
+            Some(Hit::SheetOk) => self.batch_apply(),
+            Some(Hit::SheetCancel) => self.show_sheet(None),
             Some(Hit::Name) => self.pick_name_click(x, shift, double),
             Some(Hit::Kind) => self.pick_kind_menu(),
             Some(Hit::Accept) => self.pick_accept(false),
@@ -2743,6 +2995,7 @@ impl Browser {
             }
             Some(Hit::PathBox) => self.act(Act::EditPath),
             Some(Hit::ClearFilter) => self.act(Act::ClearFilter),
+            Some(Hit::StopCopy) => self.stop_copies(),
             Some(Hit::FilterBox) => self.act(Act::FocusSearch),
             Some(Hit::ViewToggle) => self.act(Act::Layout(if self.settings.files.view == FilesView::Grid { FilesView::Details } else { FilesView::Grid })),
             Some(Hit::More) => self.more_menu(),
@@ -2933,6 +3186,13 @@ impl Browser {
             }
             Some(Press::Field) => return self.field_click(x, true),
             Some(Press::Name) => return self.pick_name_drag(x, true),
+            Some(Press::SheetField(which)) => {
+                return match self.sheet {
+                    Some(Sheet::Rename) => self.batch_mouse(which, x, true, false),
+                    Some(Sheet::Go) => self.jump_mouse(x, true, false),
+                    _ => {}
+                };
+            }
             Some(Press::Divider) => {
                 // The pane's edge follows the mouse, between a sliver and most of the window.
                 let g = self.geo();
@@ -2988,6 +3248,10 @@ impl Browser {
         }
         let hit = self.hit(x, y);
         if hit != self.hover {
+            // The folder under the mouse is the one chosen, once the mouse has been moved to it.
+            if let Some(Hit::GoRow(row)) = hit {
+                self.jump.at = row;
+            }
             self.hover = hit;
             self.invalidate();
         }
@@ -3165,7 +3429,7 @@ impl Browser {
         let picked: Vec<usize> = self.rows.iter().copied().filter(|i| self.selected.contains(i)).collect();
         let n = picked.len();
         let can_paste = shell::has_files();
-        let undo = self.undo.last().map(|u| u.name());
+        let undo = self.undo_name();
         let mut entries = Vec::new();
         let folders = n > 0 && picked.iter().all(|&i| self.items[i].dir);
         let tabs = if n == 1 { "Open in new tab" } else { "Open in new tabs" };
@@ -3179,7 +3443,7 @@ impl Browser {
                 }
                 // One of Home's files: it can be looked at here, or gone to where it is.
                 if home && n == 1 && !folders {
-                    entries.push(item("Show in View", "", Act::Preview, true));
+                    entries.push(item("Open in viewer", "", Act::Preview, true));
                     entries.push(item("Go to its folder", "", Act::Reveal, true));
                 }
                 entries.push(item(if n == 1 { "Copy path" } else { "Copy paths" }, "Ctrl+Shift+C", Act::CopyPath, true));
@@ -3214,7 +3478,7 @@ impl Browser {
                 entries.push(item("Go to its folder", "", Act::Reveal, true));
             }
             if let Some((path, _)) = &one_file {
-                entries.push(item("Show in View", "", Act::Preview, true));
+                entries.push(item("Open in viewer", "", Act::Preview, true));
                 // The apps Windows suggests for it, listed here rather than behind a dialog.
                 self.handlers = shell::handlers(path);
                 let size = (crate::popup::PICTURE * self.scale()).round() as u32;
@@ -3243,10 +3507,12 @@ impl Browser {
                 entries.push(item("Paste", "Ctrl+V", Act::Paste, true));
             }
             entries.push(item("Duplicate", "Ctrl+D", Act::Duplicate, true));
+            entries.push(self.send_entry(false));
+            entries.push(self.send_entry(true));
             entries.push(item(if n == 1 { "Copy path" } else { "Copy paths" }, "Ctrl+Shift+C", Act::CopyPath, true));
             entries.push(item(if n == 1 { "Copy name" } else { "Copy names" }, "", Act::CopyName, true));
             entries.push(Entry::Separator);
-            entries.push(item(if n == 1 { "Rename" } else { "Rename all" }, "F2", Act::Rename, true));
+            entries.push(item(if n == 1 { "Rename" } else { "Rename all…" }, "F2", Act::Rename, true));
             entries.push(item("Delete", "Del", Act::Delete(false), true));
             entries.push(Entry::Separator);
             entries.push(item("Compress to zip", "", Act::Zip, true));
@@ -3273,7 +3539,10 @@ impl Browser {
             entries.push(item("Properties", "Alt+Enter", Act::Properties, true));
         } else {
             entries.push(Entry::Sub { label: "New".into(), entries: vec![item("Folder", "Ctrl+Shift+N", Act::NewFolder, true), item("Text document", "", Act::NewText, true)] });
-            entries.push(item("Paste", "Ctrl+V", Act::Paste, can_paste));
+            entries.push(match shell::clip_kind().filter(|_| !can_paste) {
+                Some(kind) => item(&format!("Paste {kind} as a file"), "Ctrl+V", Act::Paste, true),
+                None => item("Paste", "Ctrl+V", Act::Paste, can_paste),
+            });
             if let Some(undo) = undo {
                 entries.push(item(undo, "Ctrl+Z", Act::Undo, true));
             }
@@ -3298,12 +3567,12 @@ impl Browser {
     /// The menu under the toolbar's last button.
     fn more_menu(&mut self) {
         let item = |label: &str, key: &'static str, act: Act, enabled: bool| Entry::Item { label: label.into(), key, cmd: Cmd::Files(act), mark: Mark::None, enabled };
-        let mut entries = vec![item("New tab", "Ctrl+T", Act::NewTab, true), item("New window", "Ctrl+N", Act::NewWindow, true), item("New folder", "Ctrl+Shift+N", Act::NewFolder, !self.virtual_dir()), Entry::Separator];
+        let mut entries = vec![item("New tab", "Ctrl+T", Act::NewTab, true), item("New window", "Ctrl+N", Act::NewWindow, true), item("New folder", "Ctrl+Shift+N", Act::NewFolder, !self.virtual_dir()), item("Go to folder…", "Ctrl+K", Act::Jump, true), Entry::Separator];
         entries.extend(self.view_entries());
         entries.push(Entry::Separator);
         entries.push(item("Select all", "Ctrl+A", Act::SelectAll, true));
         entries.push(item("Invert selection", "Ctrl+I", Act::Invert, true));
-        entries.push(item(self.undo.last().map_or("Undo", |u| u.name()), "Ctrl+Z", Act::Undo, !self.undo.is_empty()));
+        entries.push(item(self.undo_name().unwrap_or("Undo"), "Ctrl+Z", Act::Undo, self.undo_name().is_some()));
         entries.push(Entry::Separator);
         entries.push(item("Open in Terminal", "", Act::Terminal, !self.virtual_dir()));
         entries.push(item("Open in File Explorer", "", Act::Explorer, true));
@@ -3330,25 +3599,7 @@ impl Browser {
             _ => {
                 let hwnd = self.hwnd;
                 let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit else { return };
-                match key {
-                    VK_LEFT | VK_RIGHT => f.step(key == VK_RIGHT, ctrl, shift),
-                    VK_HOME | VK_END => f.to_end(key == VK_END, shift),
-                    VK_BACK => f.delete_back(ctrl),
-                    VK_DELETE => f.delete_forward(ctrl),
-                    VK_A if ctrl => f.select_all(),
-                    VK_C if ctrl => {
-                        if f.has_selection() {
-                            shell::copy_text(hwnd, &f.selected());
-                        }
-                    }
-                    VK_X if ctrl => {
-                        if f.has_selection() && shell::copy_text(hwnd, &f.selected()) {
-                            f.insert("");
-                        }
-                    }
-                    VK_V if ctrl => f.insert(&shell::paste_text(hwnd).unwrap_or_default()),
-                    _ => {}
-                }
+                edit_key(hwnd, f, key, ctrl, shift);
             }
         }
         self.invalidate();
@@ -3359,6 +3610,19 @@ impl Browser {
         let ctrl = self.held_key(VK_CONTROL);
         let shift = self.held_key(VK_SHIFT);
         self.eat_char = false;
+        if let Some(which @ (Sheet::Go | Sheet::Rename)) = self.sheet {
+            if alt {
+                return false;
+            }
+            if which == Sheet::Go {
+                self.jump_key(key, ctrl, shift);
+            } else {
+                self.batch_key(key, ctrl, shift);
+            }
+            // The key that put it away isn't then typed into what's under it.
+            self.eat_char = self.sheet.is_none() || matches!(key, VK_RETURN | VK_TAB | VK_ESCAPE | VK_BACK);
+            return true;
+        }
         if self.sheet.is_some() {
             if alt {
                 return false;
@@ -3509,7 +3773,15 @@ impl Browser {
             VK_C if ctrl && shift => self.act(Act::CopyPath),
             VK_C if ctrl => self.act(Act::Copy),
             VK_X if ctrl => self.act(Act::Cut),
+            // Words copied from somewhere, pasted while searching, are what to search for.
+            VK_V if ctrl && (self.search_lit || !self.filter.is_empty()) && !shell::has_files() => {
+                if let Some(line) = shell::paste_text(self.hwnd).as_deref().and_then(|t| t.trim().lines().next()) {
+                    self.filter.insert(line);
+                    self.filter_changed();
+                }
+            }
             VK_V if ctrl => self.act(Act::Paste),
+            VK_K if ctrl => self.act(Act::Jump),
             VK_N if ctrl && shift => self.act(Act::NewFolder),
             VK_N if ctrl => self.act(Act::NewWindow),
             VK_L if ctrl => self.act(Act::EditPath),
@@ -3576,8 +3848,15 @@ impl Browser {
             (Some(high), 0xDC00..=0xDFFF) => String::from_utf16_lossy(&[high, unit]),
             _ => String::from_utf16_lossy(&[unit]),
         };
-        if text.chars().any(|c| c.is_control()) || self.sheet.is_some() || self.prefs.up {
+        if text.chars().any(|c| c.is_control()) {
             return;
+        }
+        match self.sheet {
+            Some(Sheet::Go) => return self.jump_char(&text),
+            Some(Sheet::Rename) => return self.batch_char(&text),
+            Some(Sheet::Keys) => return,
+            None if self.prefs.up => return,
+            None => {}
         }
         if self.pick_char(&text) {
             return;
@@ -3644,7 +3923,9 @@ impl Browser {
                 let moving = ours && more::drop_moves(&paths, &dir, self.held_key(VK_CONTROL), self.held_key(VK_SHIFT));
                 self.transfer(paths, dir, moving);
             }
-            None if !ours && !self.virtual_dir() => self.transfer(paths, self.dir.clone(), false),
+            None if !ours && !self.virtual_dir() => {
+                self.transfer(paths, self.dir.clone(), false);
+            }
             None => {}
         }
     }
@@ -3784,6 +4065,8 @@ impl Browser {
                     return None;
                 }
             }
+            // Closed, and only finishing its work: nothing there is to show or keep up to date.
+            WM_TIMER if self.closing => {}
             WM_TIMER => match wp.0 {
                 TIMER_PANE => {
                     unsafe {
@@ -3815,6 +4098,15 @@ impl Browser {
                     if !matches!(self.edit, Some(Edit::Rename { .. })) {
                         self.list();
                     }
+                }
+                TIMER_COPY => {
+                    if !self.ticking() {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_COPY);
+                        }
+                    }
+                    self.show_going();
+                    self.invalidate();
                 }
                 TIMER_LOADING => {
                     unsafe {
@@ -3857,6 +4149,12 @@ impl Browser {
             }
             WM_LISTED => self.on_listed(),
             WM_FOUND => self.on_found(),
+            WM_LINKED => self.take_linked(),
+            WM_JUMP => self.jump_learnt(),
+            WM_COPYDATA if self.pick.is_none() && crate::link::read(lp).is_some() => {
+                let (what, text) = crate::link::read(lp).unwrap_or_default();
+                return Some(LRESULT(self.linked(what, text)));
+            }
             WM_COPYDATA => return Some(LRESULT(self.search.copied(lp) as isize)),
             WM_CHANGED => {
                 if wp.0 as u64 == self.generation {
@@ -3867,6 +4165,9 @@ impl Browser {
             }
             WM_OPDONE => {
                 self.op_done(wp.0);
+                if self.closing {
+                    return Some(LRESULT(0));
+                }
                 self.list();
                 self.refresh_drives();
                 self.seek_afresh();
@@ -3890,9 +4191,15 @@ impl Browser {
                 }
             }
             WM_CLOSE => {
-                self.save();
-                self.pick_closing();
-                self.peek_close();
+                if !self.closing {
+                    self.save();
+                    self.pick_closing();
+                    self.peek_close();
+                }
+                crate::link::mark(self.hwnd, false);
+                if self.finishing() {
+                    return Some(LRESULT(0));
+                }
                 // A new version that's downloaded goes in as the last View window closes.
                 if self.pick.is_none() && crate::update::wanted(self.settings.check_updates) {
                     self.update.install_on_close(self.hwnd);
@@ -3932,8 +4239,52 @@ impl Act {
     /// Whether it's done to the files that are selected, rather than to the window.
     fn on_selection(&self) -> bool {
         use Act::*;
-        matches!(self, Open | Preview | OpenWith | OpenWithApp(_) | Cut | Copy | CopyPath | CopyName | Rename | Delete(_) | Properties | Reveal | OpenInTab | Zip | Unzip(_) | Shortcut | Pin | UnpinSelected | Wallpaper | Rotate(_) | ShellMenu | Duplicate)
+        matches!(self, Open | Preview | OpenWith | OpenWithApp(_) | Cut | Copy | CopyPath | CopyName | Rename | Delete(_) | Properties | Reveal | OpenInTab | Zip | Unzip(_) | Shortcut | Pin | UnpinSelected | Wallpaper | Rotate(_) | ShellMenu | Duplicate | SendTo(..) | SendElsewhere(_))
     }
+}
+
+/// Where in a line of text a point this far along it is, as the caret would go.
+fn units_at(layout: &IDWriteTextLayout, x: f32) -> u32 {
+    let (mut trailing, mut within) = (windows::core::BOOL(0), windows::core::BOOL(0));
+    let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        let _ = layout.HitTestPoint(x, 1.0, &mut trailing, &mut within, &mut m);
+    }
+    m.textPosition + if trailing.as_bool() { m.length } else { 0 }
+}
+
+/// A key in a text box, whichever it is. True if what's in it may have changed.
+fn edit_key(hwnd: HWND, f: &mut Field, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    match key {
+        VK_LEFT | VK_RIGHT => f.step(key == VK_RIGHT, ctrl, shift),
+        VK_HOME | VK_END => f.to_end(key == VK_END, shift),
+        VK_A if ctrl => f.select_all(),
+        VK_C if ctrl => {
+            if f.has_selection() {
+                shell::copy_text(hwnd, &f.selected());
+            }
+        }
+        VK_BACK => {
+            f.delete_back(ctrl);
+            return true;
+        }
+        VK_DELETE => {
+            f.delete_forward(ctrl);
+            return true;
+        }
+        VK_X if ctrl => {
+            if f.has_selection() && shell::copy_text(hwnd, &f.selected()) {
+                f.insert("");
+                return true;
+            }
+        }
+        VK_V if ctrl => {
+            f.insert(&shell::paste_text(hwnd).unwrap_or_default());
+            return true;
+        }
+        _ => {}
+    }
+    false
 }
 
 fn motion_wanted() -> bool {
@@ -3960,6 +4311,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 /// Whether any browser window is open, in this process or another.
 pub fn any_open() -> bool {
     unsafe { FindWindowW(Wide::new(CLASS).pcwstr(), None) }.is_ok()
+}
+
+/// Whether a browser that's been closed is still finishing its work: its window is there, and
+/// hidden.
+pub fn any_finishing() -> bool {
+    let class = Wide::new(CLASS);
+    let mut after = None;
+    while let Ok(found) = unsafe { FindWindowExW(None, after, class.pcwstr(), None) } {
+        if !unsafe { IsWindowVisible(found) }.as_bool() {
+            return true;
+        }
+        after = Some(found);
+    }
+    false
 }
 
 /// Whether a window is a file browser's.
@@ -4093,10 +4458,29 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         undo_serial: 0,
         inflight: HashMap::new(),
         outcomes: Arc::default(),
+        copies: HashMap::new(),
+        going: HashMap::new(),
+        binned: None,
+        back_after: None,
+        closing: false,
+        telling: false,
+        busy: HashMap::new(),
         next_op: 0,
         typed: false,
         select_next: None,
-        rename_all: Vec::new(),
+        select_many: HashSet::new(),
+        jump: going::Jump::default(),
+        batch: None,
+        sheet_fields: Vec::new(),
+        visiting: false,
+        destinations: Vec::new(),
+        sent: HashMap::new(),
+        pasted: Arc::default(),
+        making_since: None,
+        button: taskbar::Button::default(),
+        link_waiting: Vec::new(),
+        just_opened: Vec::new(),
+        followers: Vec::new(),
         handlers: Vec::new(),
         app_icons: AppIcons::default(),
         prefs: more::Prefs::default(),
@@ -4109,6 +4493,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         side_menu: None,
         search_lit: false,
         folders_ours: crate::filetypes::folders_ours(),
+        space_on: crate::spacebar::enabled(),
         dialogs_ours: crate::filetypes::dialogs_ours(),
         shell: None,
         pane: pane::Pane::default(),
@@ -4188,6 +4573,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     });
     BROWSER.store(Box::into_raw(b), Ordering::Release);
     let b = unsafe { &mut *BROWSER.load(Ordering::Acquire) };
+    b.search.remember(b.settings.files.keep_names);
 
     // A file means its folder, with the file picked out. The network and a computer on it
     // aren't folders on a disk, and are gone to as they're named.
@@ -4200,6 +4586,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     // Folders are in every folder: their icon can be fetched while the window is being made.
     b.kinds.insert(fileops::KIND_FOLDER.to_string(), Kind { type_name: fileops::kind_name(fileops::KIND_FOLDER), icon: None, born: None });
     let _ = b.icon_tx.send(Ask::Kind(fileops::KIND_FOLDER.to_string()));
+    b.visiting = true;
     b.enter(dir, select, 0.0);
     b.refresh_drives();
 
@@ -4230,6 +4617,8 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     }
     util::trace("files: window shown");
     if b.pick.is_none() {
+        // From here on other View windows can hand it folders.
+        crate::link::mark(hwnd, true);
         if std::env::args().any(|a| a == crate::update::UPDATED_ARG) {
             b.say(&format!("View is updated to {}", crate::update::CURRENT));
         }

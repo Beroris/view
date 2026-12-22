@@ -17,6 +17,9 @@ use view_core::settings::FilesSort;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
+#[path = "files_sheets.rs"]
+mod sheets;
+
 struct Cx<'a> {
     gpu: &'a Gpu,
     text: &'a Text,
@@ -80,8 +83,14 @@ impl Cx<'_> {
     /// A text box's text, selection and caret, scrolled sideways to keep the caret in view.
     /// Returns the layout and where its left edge is, for the mouse.
     fn field(&self, field: &Field, area: D2D_RECT_F, scroll: &mut f32) -> Option<(IDWriteTextLayout, f32)> {
+        self.field_sized(field, area, scroll, 13.0, true)
+    }
+
+    /// The same at another size, or for a box that isn't the one being typed in, which has no
+    /// caret and shows nothing selected.
+    fn field_sized(&self, field: &Field, area: D2D_RECT_F, scroll: &mut f32, size: f32, typing: bool) -> Option<(IDWriteTextLayout, f32)> {
         let (room, h) = (area.right - area.left, area.bottom - area.top);
-        let f = self.text.format(self.px(13.0), 400, Align::Left, false)?;
+        let f = self.text.format(self.px(size), 400, Align::Left, false)?;
         let layout = self.text.layout(&field.text(), &f, 100_000.0, h)?;
         let (full, th) = Text::size(&layout);
         let at = |units: u32| {
@@ -103,13 +112,13 @@ impl Cx<'_> {
         *scroll = scroll.clamp(0.0, (full - room + edge).max(0.0));
         let (ox, oy) = (area.left - *scroll, (area.top + (h - th) / 2.0).round());
         self.gpu.clip(area);
-        if field.has_selection() {
+        if typing && field.has_selection() {
             let (a, b) = field.range();
             let (x0, x1) = (at(field.units(a)), at(field.units(b)));
             self.gpu.fill(rect(ox + x0, oy, x1 - x0, th), self.c.accent.d2d(if self.c.dark { 0.45 } else { 0.30 }));
         }
         self.gpu.text(&layout, ox, oy, self.c.text.d2d(1.0));
-        if !field.has_selection() {
+        if typing && !field.has_selection() {
             let ch = self.px(18.0);
             self.gpu.fill(rect((ox + caret).round().min(area.right - self.px(2.0)), area.top + (h - ch) / 2.0, self.px(1.5).max(1.0), ch), self.c.text.d2d(1.0));
         }
@@ -130,6 +139,8 @@ const HERE_TAB: u64 = 7 << 32;
 const HERE_PIN: u64 = 8 << 32;
 const OPTION: u64 = 9 << 32;
 const HERE_PAGE: u64 = 10 << 32;
+const COPYING: u64 = 11 << 32;
+const WAY: u64 = 12 << 32;
 
 /// What the mouse being on something is filed under.
 fn hover_key(hit: Hit) -> u64 {
@@ -149,6 +160,10 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::Kind => 13,
         Hit::Accept => 14,
         Hit::Cancel => 15,
+        Hit::StopCopy => 16,
+        Hit::SheetOk => 17,
+        Hit::SheetCancel => 18,
+        Hit::Way(i) => 8300 + i as u64,
         Hit::Pin(i) => 6000 + i as u64,
         Hit::Opt(o) => 7000 + o as u64,
         Hit::Nav(i) => 8000 + i as u64,
@@ -179,6 +194,8 @@ const RING_PATH: u64 = 20;
 const RING_SEARCH: u64 = 21;
 const RING_NAME: u64 = 22;
 const RING_PICK: u64 = 23;
+/// And, from here on, the boxes in a sheet.
+const RING_SHEET: u64 = 24;
 
 /// How lit something is by the mouse being on it.
 fn lit(fades: &mut Fades, hover: Option<Hit>, hit: Hit) -> f32 {
@@ -332,9 +349,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     if b.prefs.up {
         let (max, reveal) = settings(&cx, b, &g, fades, hover, &mut hits);
         if let Some(which) = b.sheet {
-            let max = sheet(&cx, b, &g, fades, hover, &mut hits, which);
-            b.sheet_max = max;
-            b.sheet_scroll = b.sheet_scroll.clamp(0.0, max);
+            sheet(b, gpu, &g, fades, &mut hits, which);
         }
         b.prefs.max = max;
         if let (true, Some(to)) = (std::mem::take(&mut b.prefs.reveal), reveal) {
@@ -844,7 +859,28 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             status.push_str(&format!("  ·  {}", crate::fileops::size_text(b.selected.iter().map(|&i| b.items[i].size).sum())));
         }
     }
-    let line = rect(g.status.left + px(18.0), g.status.top + 1.0, g.status.right - g.status.left - px(36.0), g.status.bottom - g.status.top - 1.0);
+    let mut line = rect(g.status.left + px(18.0), g.status.top + 1.0, g.status.right - g.status.left - px(36.0), g.status.bottom - g.status.top - 1.0);
+    // Files being copied: how far along, as a line along the top of the bar, and in words at the
+    // right, with a cross to stop it.
+    let news = b.copy_news();
+    let seen = fades.get(COPYING, news.is_some(), 200.0);
+    if let Some((along, says)) = &news {
+        let bar = rect(g.status.left + 1.0, g.status.top, g.status.right - g.status.left - 1.0, px(2.0));
+        gpu.fill(rect(bar.left, bar.top, ((bar.right - bar.left) * along).round(), px(2.0)), c.accent.d2d(seen));
+        let size = px(22.0);
+        let cross = rect(line.right - size + px(6.0), ((line.top + line.bottom - size) / 2.0).round(), size, size);
+        let v = lit(fades, hover, Hit::StopCopy);
+        if v > 0.0 {
+            gpu.fill_round(cross, px(5.0), c.edge.d2d(c.hover * 1.4 * v));
+        }
+        cx.glyph('\u{E711}', cross, 10.0, c.text, (0.7 + 0.3 * v) * seen);
+        hits.push((cross, Hit::StopCopy));
+        // As wide as it needs to be, but never over what the bar says of the folder.
+        let room = (cross.left - px(6.0) - line.left).max(1.0);
+        let wide = (cx.measure(says, 12.0, 400) + 2.0).min(room);
+        cx.label(says, rect(cross.left - px(6.0) - wide, line.top, wide, line.bottom - line.top), 12.0, 400, Align::Right, c.text, seen);
+        line.right = (cross.left - px(6.0) - wide - px(16.0)).max(line.left);
+    }
     cx.label(&status, line, 12.0, 400, Align::Left, c.dim, 1.0);
     let said = fades.get(TOAST, b.toast.is_some(), 200.0);
     if let Some(toast) = &b.toast {
@@ -856,12 +892,11 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         pane(&cx, b, &g, &mut hits);
     }
     if let Some(which) = b.sheet {
-        let max = sheet(&cx, b, &g, fades, hover, &mut hits, which);
-        b.sheet_max = max;
-        b.sheet_scroll = b.sheet_scroll.clamp(0.0, max);
+        sheet(b, gpu, &g, fades, &mut hits, which);
     }
     if b.pick.is_some() {
         let state = (b.pick_ready(), b.pick_folder(), b.edit.is_some());
+        let cx = Cx { gpu, text: &b.text, s: g.s, c };
         if let Some(pick) = b.pick.as_deref_mut() {
             pick_bar(&cx, pick, &g, fades, hover, &mut hits, state);
         }
@@ -1081,17 +1116,30 @@ fn scroll_mark(cx: &Cx, body: D2D_RECT_F, right: f32, content: f32, scroll: f32,
     cx.gpu.fill_round(rect(right - cx.px(7.0), body.top + cx.px(4.0) + (track - thumb) * (scroll / max), cx.px(3.0), thumb), cx.px(1.5), cx.c.edge.d2d(0.25));
 }
 
+/// Whichever sheet is up over the window.
+fn sheet(b: &mut Browser, gpu: &Gpu, g: &Geo, fades: &mut Fades, hits: &mut Vec<(D2D_RECT_F, Hit)>, which: Sheet) {
+    // What the sheet is about is taken out while it's drawn: it keeps where it had got to.
+    let (mut jump, mut batch) = (std::mem::take(&mut b.jump), b.batch.take());
+    let (mut fields, mut scroll) = (Vec::new(), b.sheet_scroll);
+    let cx = Cx { gpu, text: &b.text, s: g.s, c: b.colors };
+    let max = match (which, &mut batch) {
+        (Sheet::Go, _) => sheets::go(&cx, b, &mut jump, g, &mut scroll, &mut fields, hits),
+        (Sheet::Rename, Some(batch)) => sheets::rename(&cx, batch, g, fades, b.hover, scroll, &mut fields, hits),
+        _ => keys(&cx, b, g, fades, b.hover, hits),
+    };
+    (b.jump, b.batch, b.sheet_fields) = (jump, batch, fields);
+    b.sheet_max = max;
+    b.sheet_scroll = scroll.clamp(0.0, max);
+}
+
 /// The sheet of keys, up over the window with the rest dimmed behind it. Returns how far down
 /// it can be scrolled.
-fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>, which: Sheet) -> f32 {
+fn keys(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hits: &mut Vec<(D2D_RECT_F, Hit)>) -> f32 {
     let (gpu, c) = (cx.gpu, cx.c);
     let px = |d: f32| cx.px(d);
     gpu.fill(rect(0.0, 0.0, g.w, g.h), Rgb(0, 0, 0).d2d(if c.dark { 0.5 } else { 0.28 }));
     hits.push((rect(0.0, 0.0, g.w, g.h), Hit::SheetOut));
-    let (title, wide) = match which {
-        Sheet::Keys => ("Keyboard shortcuts", 920.0),
-    };
-    let cw = px(wide).min(g.w - px(32.0));
+    let cw = px(920.0).min(g.w - px(32.0));
     let head = px(54.0);
     // In as many columns as fit.
     let cols = if cw > px(800.0) { 3 } else if cw > px(540.0) { 2 } else { 1 };
@@ -1102,7 +1150,7 @@ fn sheet(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, h
     gpu.fill_round(card, px(10.0), c.field.d2d(1.0));
     gpu.stroke_round(card, px(10.0), 1.0, c.edge.d2d(c.line * 1.6));
     hits.push((card, Hit::SheetIn));
-    cx.label(title, rect(card.left + px(24.0), card.top, cw - px(90.0), head), 16.0, 600, Align::Left, c.text, 1.0);
+    cx.label("Keyboard shortcuts", rect(card.left + px(24.0), card.top, cw - px(90.0), head), 16.0, 600, Align::Left, c.text, 1.0);
     let close = rect(card.right - px(44.0), card.top + px(12.0), px(30.0), px(30.0));
     let v = lit(fades, hover, Hit::SheetClose);
     if v > 0.0 {
