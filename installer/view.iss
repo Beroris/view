@@ -59,11 +59,12 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-; What View can take over from Windows comes first, each off unless it's ticked. The same
-; switches are in View's settings (General, Use View for), to turn on or off later. Over a View
-; that's already installed the first two start unticked every time, so an update only changes
-; them if they're ticked again there and then.
-Name: "folders"; Description: "Open folders in View instead of File Explorer (a small helper starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked checkedonce
+; What View can take over from Windows comes first. Folders start ticked the first time View is
+; installed; the rest are off unless they're ticked. The same switches are in View's settings
+; (General, Use View for), to turn on or off later. Over a View that's already installed the
+; first two start unticked every time, so an update only changes them if they're ticked again
+; there and then.
+Name: "folders"; Description: "Open folders in View instead of File Explorer (a small helper starts when you sign in)"; GroupDescription: "Options:"; Flags: checkedonce
 Name: "dialogs"; Description: "Use View for other apps' Open and Save dialogs"; GroupDescription: "Options:"; Flags: unchecked checkedonce
 Name: "spacepreview"; Description: "Preview files with Space in File Explorer too (starts when you sign in)"; GroupDescription: "Options:"; Flags: unchecked
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Options:"; Flags: unchecked

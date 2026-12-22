@@ -6,6 +6,9 @@
 //!   arrows go through the files as they're listed there, and tells it as it closes which file
 //!   it ended on.
 //!
+//! - An Open or Save dialog asks every browser which folders it has open, to list them beside
+//!   its own.
+//!
 //! It's all WM_COPYDATA, a line of text at a time. Anything can send a window one of those, so
 //! what arrives is only ever a folder to show, or files to look at: nothing here acts on them.
 
@@ -27,6 +30,11 @@ pub const ASK: usize = 0x4256_0002;
 pub const LIST: usize = 0x4256_0003;
 /// To a browser, from a viewer that's closing: its window, and the file it was on.
 pub const LEFT: usize = 0x4256_0004;
+/// To a browser, from a picker: which folders are open there? The picker's window. Answered 1,
+/// with a `FOLDERS` to follow.
+pub const OPEN: usize = 0x4256_0005;
+/// To a picker: the browser's window, and its folders, a line each, the one showing first.
+pub const FOLDERS: usize = 0x4256_0006;
 
 /// Marks a browser that takes all this, with which copy of View it is: the installed one and a
 /// portable one keep themselves to themselves.
@@ -79,7 +87,7 @@ pub fn send(to: HWND, what: usize, text: &str, wait: u32) -> Option<isize> {
 pub fn read(lp: LPARAM) -> Option<(usize, String)> {
     let data = unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }?;
     let bytes = data.cbData as usize;
-    if !(SHOW..=LEFT).contains(&data.dwData) || bytes % 2 != 0 || bytes > 64 << 20 || (bytes > 0 && data.lpData.is_null()) {
+    if !(SHOW..=FOLDERS).contains(&data.dwData) || bytes % 2 != 0 || bytes > 64 << 20 || (bytes > 0 && data.lpData.is_null()) {
         return None;
     }
     let units: Vec<u16> = (0..bytes / 2).map(|i| unsafe { (data.lpData as *const u16).add(i).read_unaligned() }).collect();
@@ -120,6 +128,17 @@ pub fn hand_over(path: Option<&Path>) -> bool {
 pub fn ask(viewer: HWND, path: &Path) -> Option<HWND> {
     let text = format!("{}\n{}", viewer.0 as isize, path.display());
     browsers().into_iter().find(|&b| send(b, ASK, &text, 200) == Some(1))
+}
+
+/// Ask every browser for the folders it has open. The answers come as they come: nothing waits
+/// for them, so one that's busy holds nobody up.
+pub fn ask_folders(picker: HWND) {
+    let picker = picker.0 as isize;
+    let _ = std::thread::Builder::new().name("open folders".into()).spawn(move || {
+        for browser in browsers() {
+            send(browser, OPEN, &format!("{picker}\n"), 500);
+        }
+    });
 }
 
 /// The two halves of a message that starts with a window.

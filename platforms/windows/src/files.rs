@@ -486,6 +486,8 @@ enum Hit {
     NewTab,
     /// A folder pinned to the sidebar.
     Pin(usize),
+    /// In a picker's sidebar: a folder that's open in a browser window.
+    Open(usize),
     PaneToggle,
     /// The preview pane's edge, and the pane itself.
     Divider,
@@ -909,12 +911,21 @@ pub struct Browser {
     sheet_max: f32,
     /// The keyboard is in the sidebar, on this row of it.
     side_focus: Option<usize>,
+    /// How far down the sidebar is scrolled, when it's taller than the window, how far it can
+    /// be, and whether the keyboard's row has to be brought into view.
+    side_scroll: f32,
+    side_max: f32,
+    side_reveal: bool,
+    /// For a picker: the folders open in each browser window, by window.
+    open_dirs: Vec<(isize, Vec<PathBuf>)>,
     /// The place the sidebar's menu is up for, or was last.
     side_menu: Option<PathBuf>,
     /// Ctrl+F: the search box is lit, and typing starts a new search.
     search_lit: bool,
     /// Whether folders opened anywhere in Windows come to this View.
     folders_ours: bool,
+    /// Whether Win+E does.
+    win_e_ours: bool,
     /// Whether Space preview is on in File Explorer: as it was when the window opened.
     space_on: bool,
     /// Whether other programs' Open and Save dialogs do.
@@ -1381,7 +1392,12 @@ impl Browser {
         // Home and the network aren't folders: there's no path to them, and nowhere for a
         // terminal to start.
         let folder = fileops::net(&dir) != Some(fileops::Net::Root) && !fileops::is_home(&dir);
-        let mut entries = vec![item("Open", "", Act::Side(Side::Open), true), item("Open in new tab", "", Act::Side(Side::Tab), true), item("Open in new window", "", Act::Side(Side::Window), true), Entry::Separator];
+        let mut entries = vec![item("Open", "", Act::Side(Side::Open), true)];
+        // A picker has no tabs.
+        if self.pick.is_none() {
+            entries.push(item("Open in new tab", "", Act::Side(Side::Tab), true));
+        }
+        entries.extend([item("Open in new window", "", Act::Side(Side::Window), true), Entry::Separator]);
         if folder {
             entries.push(item("Copy path", "", Act::Side(Side::CopyPath), true));
             entries.push(item("Open in Terminal", "", Act::Side(Side::Terminal), true));
@@ -1421,6 +1437,7 @@ impl Browser {
             Some(Hit::Row(row)) => self.rows.get(row).map(|&i| &self.items[i]).filter(|it| it.dir).map(|it| it.path.clone()),
             Some(Hit::Place(i)) => self.places.get(i).map(|p| p.path.clone()),
             Some(Hit::Pin(i)) => self.pins().get(i).cloned(),
+            Some(Hit::Open(i)) => self.open_folders().into_iter().nth(i),
             Some(Hit::Drive(i)) => self.drives.get(i).map(|d| d.root.clone()),
             Some(Hit::Network) => Some(PathBuf::from(fileops::NETWORK)),
             Some(Hit::Crumb(i)) => self.crumbs().into_iter().nth(i).map(|(_, path)| path),
@@ -1490,6 +1507,36 @@ impl Browser {
                 if let Some((viewer, file)) = link::from_window(&text) {
                     self.viewer_left(viewer, PathBuf::from(file));
                 }
+                1
+            }
+            link::OPEN => {
+                let Some((picker, _)) = link::from_window(&text).filter(|_| !self.closing) else { return 0 };
+                // The tab that's showing first, then the rest as they stand.
+                let shown = (!self.prefs.up).then_some(&self.dir);
+                let rest = self.tabs.iter().enumerate().filter(|(i, t)| *i != self.tab && !t.settings).map(|(_, t)| &t.dir);
+                let mut answer = (self.hwnd.0 as isize).to_string();
+                answer.push('\n');
+                for dir in shown.into_iter().chain(rest).filter(|d| fileops::net(d).is_none() && !fileops::is_home(d)) {
+                    answer.push_str(&dir.to_string_lossy());
+                    answer.push('\n');
+                }
+                let _ = std::thread::Builder::new().name("folders".into()).spawn(move || link::send(HWND(picker as *mut _), link::FOLDERS, &answer, 3000));
+                1
+            }
+            // Only ever an answer to a picker's question.
+            link::FOLDERS if self.pick.is_some() => {
+                let Some((window, dirs)) = link::from_window(&text) else { return 0 };
+                let order: Vec<isize> = link::browsers().iter().map(|b| b.0 as isize).collect();
+                if !order.contains(&window) {
+                    return 0;
+                }
+                // Told from the row, not its number: the rows are about to change.
+                let keyboard = self.side_focus.and_then(|at| self.side_targets().into_iter().nth(at)).map(|(_, dir)| dir);
+                self.open_dirs.retain(|(b, _)| *b != window && order.contains(b));
+                self.open_dirs.push((window, dirs.split('\n').filter(|d| !d.is_empty() && !d.contains('\0')).map(PathBuf::from).filter(|d| d.is_absolute()).collect()));
+                self.open_dirs.sort_by_key(|(b, _)| order.iter().position(|o| o == b));
+                self.side_focus = keyboard.and_then(|dir| self.side_targets().iter().position(|(_, d)| *d == dir));
+                self.invalidate();
                 1
             }
             _ => 0,
@@ -2973,6 +3020,11 @@ impl Browser {
                     self.go(dir);
                 }
             }
+            Some(Hit::Open(i)) => {
+                if let Some(dir) = self.open_folders().into_iter().nth(i) {
+                    self.go(dir);
+                }
+            }
             Some(Hit::Field) => {
                 if double {
                     if let Some(Edit::Path(f) | Edit::Rename { field: f, .. }) = &mut self.edit {
@@ -3293,7 +3345,7 @@ impl Browser {
             }
             Some(Hit::List) => self.selected.clear(),
             Some(Hit::Tab(i) | Hit::TabClose(i)) => return self.tab_menu(i),
-            Some(hit @ (Hit::Place(_) | Hit::Pin(_) | Hit::Drive(_) | Hit::Network)) => return self.side_menu(hit, false),
+            Some(hit @ (Hit::Place(_) | Hit::Pin(_) | Hit::Open(_) | Hit::Drive(_) | Hit::Network)) => return self.side_menu(hit, false),
             _ => return,
         }
         self.paint();
@@ -3335,6 +3387,12 @@ impl Browser {
             };
         }
         let g = self.geo();
+        // Over the sidebar it's the sidebar that turns, when there's more of it than fits.
+        if self.side_max > 0.0 && (pt.x as f32) < g.side && pt.y as f32 >= g.top && (pt.y as f32) < g.h {
+            self.side_scroll = (self.side_scroll - delta / 120.0 * 68.0 * self.scale()).clamp(0.0, self.side_max);
+            self.hover = None;
+            return self.invalidate();
+        }
         let step = if g.grid { g.row_h * 0.75 } else { g.row_h * 3.0 };
         self.scroll = (self.scroll - delta / 120.0 * step).clamp(0.0, g.max_scroll());
         self.hover = self.hit(pt.x as f32, pt.y as f32);
@@ -3677,6 +3735,7 @@ impl Browser {
         // In the sidebar, the arrows go from place to place and Enter goes there.
         if let Some(at) = self.side_focus {
             let places = self.side_targets();
+            self.side_reveal = true;
             match key {
                 VK_DOWN => self.side_focus = Some((at + 1).min(places.len() - 1)),
                 VK_UP => self.side_focus = Some(at.saturating_sub(1)),
@@ -3752,6 +3811,7 @@ impl Browser {
             // window's too narrow to have one: the keys would go somewhere that can't be seen.
             VK_F6 if self.geo().side > 0.0 => {
                 let places = self.side_targets();
+                self.side_reveal = true;
                 self.side_focus = Some(places.iter().position(|(_, dir)| *dir == self.dir).unwrap_or(0));
             }
             VK_F | VK_E if ctrl => self.act(Act::FocusSearch),
@@ -4151,9 +4211,20 @@ impl Browser {
             WM_FOUND => self.on_found(),
             WM_LINKED => self.take_linked(),
             WM_JUMP => self.jump_learnt(),
-            WM_COPYDATA if self.pick.is_none() && crate::link::read(lp).is_some() => {
+            WM_COPYDATA if crate::link::read(lp).is_some() => {
                 let (what, text) = crate::link::read(lp).unwrap_or_default();
-                return Some(LRESULT(self.linked(what, text)));
+                // A picker is nobody's to open folders in or follow.
+                let mine = (what == crate::link::FOLDERS) == self.pick.is_some();
+                return Some(LRESULT(if mine { self.linked(what, text) } else { 0 }));
+            }
+            // Folders may have been opened or closed while it was behind.
+            WM_ACTIVATE => {
+                if wp.0 & 0xFFFF != 0 && self.pick.is_some() {
+                    let there = crate::link::browsers();
+                    self.open_dirs.retain(|(b, _)| there.iter().any(|w| w.0 as isize == *b));
+                    crate::link::ask_folders(self.hwnd);
+                }
+                return None;
             }
             WM_COPYDATA => return Some(LRESULT(self.search.copied(lp) as isize)),
             WM_CHANGED => {
@@ -4490,9 +4561,14 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         sheet_scroll: 0.0,
         sheet_max: 0.0,
         side_focus: None,
+        side_scroll: 0.0,
+        side_max: 0.0,
+        side_reveal: false,
+        open_dirs: Vec::new(),
         side_menu: None,
         search_lit: false,
         folders_ours: crate::filetypes::folders_ours(),
+        win_e_ours: crate::filetypes::win_e_ours(),
         space_on: crate::spacebar::enabled(),
         dialogs_ours: crate::filetypes::dialogs_ours(),
         shell: None,
@@ -4574,6 +4650,9 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     BROWSER.store(Box::into_raw(b), Ordering::Release);
     let b = unsafe { &mut *BROWSER.load(Ordering::Acquire) };
     b.search.remember(b.settings.files.keep_names);
+    if b.pick.is_some() {
+        crate::link::ask_folders(hwnd);
+    }
 
     // A file means its folder, with the file picked out. The network and a computer on it
     // aren't folders on a disk, and are gone to as they're named.
@@ -4608,6 +4687,9 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     b.await_listing(40);
     b.arrive = None;
     unsafe {
+        // What other windows have sent by now, a picker's open folders above all, is in the
+        // first frame rather than pushing rows aside in the second.
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);
         // The program that asked has let this one come to the front.

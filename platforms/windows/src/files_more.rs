@@ -120,6 +120,7 @@ pub enum Opt {
     AutoUpdate,
     /// Folders opened from other apps get a window each, not a tab in the one that's open.
     NewWindows,
+    WinE,
 }
 
 /// One of the settings with several answers, picked from a list.
@@ -165,6 +166,7 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
                 "Use View for",
                 &[
                     (Ctl::Switch(Opt::Folders), "Folders", "Folders opened from other apps, and their \"Show in folder\", come here instead of File Explorer."),
+                    (Ctl::Switch(Opt::WinE), "Win+E", "The shortcut opens View instead of File Explorer."),
                     (Ctl::Switch(Opt::Dialogs), "Open and Save dialogs", "Other apps' Open and Save dialogs come up as View. Apps that are open now need a restart."),
                     (Ctl::Switch(Opt::SpacePreview), "Space in File Explorer", "Select a file there or on the desktop and press Space to see it. Starts when you sign in."),
                 ],
@@ -1131,9 +1133,21 @@ impl Browser {
         self.save();
     }
 
+    /// For a picker: the folders open in View's windows, the window in front's first. Not those
+    /// the sidebar has already, and no more than a handful.
+    pub(super) fn open_folders(&self) -> Vec<PathBuf> {
+        if self.open_dirs.is_empty() {
+            return Vec::new();
+        }
+        let key = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+        let mut seen: HashSet<String> = self.places.iter().map(|p| key(&p.path)).chain(self.pins().iter().map(|p| key(p))).chain(self.drives.iter().map(|d| key(&d.root))).collect();
+        self.open_dirs.iter().flat_map(|(_, dirs)| dirs).filter(|d| seen.insert(key(d))).take(6).cloned().collect()
+    }
+
     /// The sidebar's rows from the top down, with where each goes: for the keyboard.
     pub(super) fn side_targets(&self) -> Vec<(Hit, PathBuf)> {
         let mut out: Vec<(Hit, PathBuf)> = self.places.iter().enumerate().map(|(i, p)| (Hit::Place(i), p.path.clone())).collect();
+        out.extend(self.open_folders().into_iter().enumerate().map(|(i, p)| (Hit::Open(i), p)));
         out.extend(self.pins().into_iter().enumerate().map(|(i, p)| (Hit::Pin(i), p)));
         out.extend(self.drives.iter().enumerate().map(|(i, d)| (Hit::Drive(i), d.root.clone())));
         out.push((Hit::Network, PathBuf::from(fileops::NETWORK)));
@@ -1521,6 +1535,7 @@ impl Browser {
             Opt::ShowSize => f.show_size,
             Opt::Preview => f.preview,
             Opt::Folders => self.folders_ours,
+            Opt::WinE => self.win_e_ours,
             Opt::Dialogs => self.dialogs_ours,
             Opt::SpacePreview => self.space_on,
             Opt::AutoUpdate => self.settings.check_updates,
@@ -1539,6 +1554,14 @@ impl Browser {
             crate::filetypes::take_folders(on);
             self.folders_ours = crate::filetypes::folders_ours();
             self.shell_sync();
+            return self.invalidate();
+        }
+        if o == Opt::WinE {
+            if on && crate::util::is_portable() {
+                return self.say("Only an installed View can take Win+E");
+            }
+            crate::filetypes::take_win_e(on);
+            self.win_e_ours = crate::filetypes::win_e_ours();
             return self.invalidate();
         }
         // Nor is this one: it's which library Windows gives a program that asks for a dialog.
@@ -1612,7 +1635,7 @@ impl Browser {
             Opt::ShowSize => f.show_size = on,
             Opt::Preview => f.preview = on,
             Opt::NewWindows => f.new_windows = on,
-            Opt::Folders | Opt::Dialogs | Opt::SpacePreview | Opt::AutoUpdate => {}
+            Opt::Folders | Opt::WinE | Opt::Dialogs | Opt::SpacePreview | Opt::AutoUpdate => {}
         }
         // What's set in the settings is kept there and then, not only when the window
         // closes: it would be lost if the window never got to.

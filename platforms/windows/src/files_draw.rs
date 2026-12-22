@@ -141,6 +141,7 @@ const OPTION: u64 = 9 << 32;
 const HERE_PAGE: u64 = 10 << 32;
 const COPYING: u64 = 11 << 32;
 const WAY: u64 = 12 << 32;
+const HERE_OPEN: u64 = 13 << 32;
 
 /// What the mouse being on something is filed under.
 fn hover_key(hit: Hit) -> u64 {
@@ -165,6 +166,7 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::SheetCancel => 18,
         Hit::Way(i) => 8300 + i as u64,
         Hit::Pin(i) => 6000 + i as u64,
+        Hit::Open(i) => 6500 + i as u64,
         Hit::Opt(o) => 7000 + o as u64,
         Hit::Nav(i) => 8000 + i as u64,
         Hit::Choice(c) => 8100 + c as u64,
@@ -470,12 +472,19 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     // ---- The sidebar ----
     if g.side > 0.0 {
         let (left, w) = (px(8.0), g.side - px(16.0));
-        let mut y = g.top + px(2.0);
+        let view = D2D_RECT_F { left: 0.0, top: g.top, right: g.side, bottom: g.h };
+        gpu.clip(view);
+        // Taller than the window, it scrolls.
+        let scroll = b.side_scroll.min(b.side_max).round();
+        let mut y = g.top + px(2.0) - scroll;
+        // Only as much of a row as shows can be clicked.
+        let seen = |r: D2D_RECT_F| D2D_RECT_F { top: r.top.max(view.top), bottom: r.bottom.min(view.bottom), ..r };
+        let mut focused = None;
         // Where the window is, as a row's middle: the marker slides there.
         let mut mark_to = None;
         // A row's backing: lit under the mouse, more so for the place the window is showing.
         let keyboard = b.side_focus.and_then(|at| b.side_targets().into_iter().nth(at)).map(|(hit, _)| hit);
-        let backing = |fades: &mut Fades, r: D2D_RECT_F, here: bool, here_key: u64, hit: Hit| {
+        let mut backing = |fades: &mut Fades, r: D2D_RECT_F, here: bool, here_key: u64, hit: Hit| {
             let (on, over) = (fades.get(here_key, here, 180.0), lit(fades, hover, hit));
             let a = c.hover * (over + (1.5 - over) * on);
             if a > 0.0 {
@@ -483,6 +492,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             }
             // Where the keyboard is, when it's in the sidebar.
             if keyboard == Some(hit) {
+                focused = Some(r);
                 gpu.stroke_round(rect(r.left + 1.0, r.top + 1.0, r.right - r.left - 2.0, r.bottom - r.top - 2.0), px(6.0), px(1.5), c.accent.d2d(1.0));
             }
         };
@@ -495,7 +505,38 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             backing(fades, r, here, HERE_PLACE | i as u64, Hit::Place(i));
             cx.glyph(place.glyph, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
             cx.label(place.name, rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
-            hits.push((r, Hit::Place(i)));
+            hits.push((seen(r), Hit::Place(i)));
+            y += px(34.0);
+        }
+        // In a picker, the folders open in View's own windows: most often one of them is where
+        // the file is wanted.
+        let open = b.open_folders();
+        if !open.is_empty() {
+            y += px(6.0);
+            cx.hairline_h(left + px(8.0), y, w - px(16.0));
+            y += px(8.0);
+            cx.label("Open in View", rect(left + px(12.0), y, w - px(20.0), px(24.0)), 11.5, 500, Align::Left, c.dim, 1.0);
+            y += px(26.0);
+        }
+        for (i, dir) in open.iter().enumerate() {
+            let r = rect(left, y, w, px(32.0));
+            let here = *dir == b.dir;
+            if here {
+                mark_to = Some(y + px(16.0));
+            }
+            backing(fades, r, here, HERE_OPEN | i as u64, Hit::Open(i));
+            if let Some(icon) = b.kinds.get(crate::fileops::KIND_FOLDER).and_then(|k| k.icon.as_ref()) {
+                cx.picture(icon, rect(r.left + px(13.0), y + px(8.0), px(16.0), px(16.0)), 0.0, 1.0);
+            }
+            // Two of the same name are told apart by what they're in.
+            let mut name = super::place_name(dir);
+            if open.iter().filter(|d| super::place_name(d) == name).count() > 1 {
+                if let Some(parent) = dir.parent() {
+                    name = format!("{name} ({})", super::place_name(parent));
+                }
+            }
+            cx.label(&name, rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
+            hits.push((seen(r), Hit::Open(i)));
             y += px(34.0);
         }
         // Folders the user has pinned, under the same heading as Windows gives them.
@@ -509,9 +550,6 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         }
         for (i, pin) in pins.iter().enumerate() {
             let r = rect(left, y, w, px(32.0));
-            if r.bottom + px(100.0) > g.h {
-                break;
-            }
             let here = *pin == b.dir;
             if here {
                 mark_to = Some(y + px(16.0));
@@ -519,7 +557,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             backing(fades, r, here, HERE_PIN | i as u64, Hit::Pin(i));
             cx.glyph(super::PIN_GLYPH, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if here { c.text } else { c.dim }, 1.0);
             cx.label(&super::place_name(pin), rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if here { 500 } else { 400 }, Align::Left, c.text, 1.0);
-            hits.push((r, Hit::Pin(i)));
+            hits.push((seen(r), Hit::Pin(i)));
             y += px(34.0);
         }
         if !b.drives.is_empty() {
@@ -531,10 +569,6 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         }
         for (i, drive) in b.drives.iter().enumerate() {
             let r = rect(left, y, w, px(54.0));
-            // Network keeps its row below, so the drives stop a row short of the bottom.
-            if r.bottom + px(46.0) > g.h {
-                break;
-            }
             let here = drive.root == b.dir;
             if here {
                 mark_to = Some(y + px(27.0));
@@ -552,25 +586,36 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
                 gpu.fill_round(rect(bar.left, bar.top, (tw * used.clamp(0.0, 1.0)).max(px(3.0)), px(3.0)), px(1.5), fill.d2d(1.0));
                 cx.label(&format!("{} free", crate::fileops::size_text(drive.free)), rect(tx, y + px(32.0), tw, px(18.0)), 11.0, 400, Align::Left, c.dim, 1.0);
             }
-            hits.push((r, Hit::Drive(i)));
+            hits.push((seen(r), Hit::Drive(i)));
             y += px(56.0);
         }
         // Other computers, and what they share.
         y += px(6.0);
-        if y + px(42.0) <= g.h {
-            cx.hairline_h(left + px(8.0), y, w - px(16.0));
-            y += px(8.0);
-            let r = rect(left, y, w, px(32.0));
-            if network_here {
-                mark_to = Some(y + px(16.0));
-            }
-            backing(fades, r, network_here, HERE_NETWORK, Hit::Network);
-            cx.glyph(super::NETWORK_GLYPH, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if network_here { c.text } else { c.dim }, 1.0);
-            cx.label("Network", rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if network_here { 500 } else { 400 }, Align::Left, c.text, 1.0);
-            hits.push((r, Hit::Network));
+        cx.hairline_h(left + px(8.0), y, w - px(16.0));
+        y += px(8.0);
+        let r = rect(left, y, w, px(32.0));
+        if network_here {
+            mark_to = Some(y + px(16.0));
+        }
+        backing(fades, r, network_here, HERE_NETWORK, Hit::Network);
+        cx.glyph(super::NETWORK_GLYPH, rect(r.left + px(10.0), y, px(22.0), px(32.0)), 15.0, if network_here { c.text } else { c.dim }, 1.0);
+        cx.label("Network", rect(r.left + px(42.0), y, w - px(50.0), px(32.0)), 13.0, if network_here { 500 } else { 400 }, Align::Left, c.text, 1.0);
+        hits.push((seen(r), Hit::Network));
+        y += px(40.0);
+        let max = (y + scroll - g.h).max(0.0);
+        if (max - b.side_max).abs() > 0.5 {
+            b.side_max = max;
+            moving = true;
+        }
+        b.side_scroll = b.side_scroll.clamp(0.0, max);
+        if let Some(r) = focused.filter(|_| std::mem::take(&mut b.side_reveal)) {
+            let to = if r.top < view.top { b.side_scroll - (view.top - r.top) - px(2.0) } else if r.bottom > view.bottom { b.side_scroll + (r.bottom - view.bottom) + px(6.0) } else { b.side_scroll };
+            let to = to.clamp(0.0, max);
+            moving |= to != b.side_scroll;
+            b.side_scroll = to;
         }
         // The marker: at the place the window is showing, and sliding there from the last one.
-        b.side_mark = match (b.side_mark, mark_to) {
+        b.side_mark = match (b.side_mark, mark_to.map(|at| at + scroll)) {
             (Some(at), Some(to)) if motion => {
                 let (at, more) = ease(at, to, dt, 26.0);
                 moving |= more;
@@ -579,8 +624,15 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
             (_, to) => to,
         };
         if let Some(at) = b.side_mark {
-            gpu.fill_round(rect(left, at.round() - px(7.0), px(3.0), px(14.0)), px(1.5), c.accent.d2d(1.0));
+            gpu.fill_round(rect(left, at.round() - scroll - px(7.0), px(3.0), px(14.0)), px(1.5), c.accent.d2d(1.0));
         }
+        // With more than fits, a thin bar says so.
+        if max > 0.0 {
+            let tall = view.bottom - view.top - px(4.0);
+            let thumb = (tall * tall / (tall + max)).max(px(24.0));
+            gpu.fill_round(rect(g.side - px(5.0), view.top + px(2.0) + (tall - thumb) * b.side_scroll / max, px(2.0), thumb), px(1.0), c.edge.d2d(0.22));
+        }
+        gpu.unclip();
     }
 
     // ---- The files ----

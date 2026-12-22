@@ -62,6 +62,11 @@ fn main() {
         filetypes::take_folders(args.get(i + 1).is_some_and(|a| a == "on"));
         return;
     }
+    // `--win-e on` or `off`: the same for Win+E.
+    if let Some(i) = args.iter().position(|a| a == "--win-e") {
+        filetypes::take_win_e(args.get(i + 1).is_some_and(|a| a == "on"));
+        return;
+    }
     // `--picker on` or `off`: have other programs' Open and Save dialogs shown by this View,
     // or give them back to Windows. What the switch in the file browser's settings does.
     if let Some(i) = args.iter().position(|a| a == "--picker") {
