@@ -978,6 +978,24 @@ pub fn dir_size(dir: &Path, wanted: &dyn Fn() -> bool) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Files that would have to be fetched aren't at hand, and nor is anything that isn't a file.
+    #[test]
+    fn only_files_on_this_pc_are_at_hand() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        let path = std::env::temp_dir().join(format!("view-at-hand-{}.jpg", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(at_hand(&path), Some(5));
+        let name = Wide::new(&path.to_string_lossy());
+        unsafe { SetFileAttributesW(name.pcwstr(), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        assert_eq!(at_hand(&path), None);
+        unsafe { SetFileAttributesW(name.pcwstr(), FILE_ATTRIBUTE_NORMAL) }.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(at_hand(&path), None);
+        assert_eq!(at_hand(&std::env::temp_dir()), None);
+        assert_eq!(at_hand(Path::new("\\\\nowhere\\share\\a.jpg")), None);
+        assert!(!quick_disk(Path::new("\\\\nowhere\\share\\a.jpg")));
+    }
+
     #[test]
     fn sizes_read_like_explorer() {
         assert_eq!(size_text(0), "0 bytes");

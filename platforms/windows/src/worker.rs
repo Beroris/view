@@ -18,8 +18,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// The most memory an animation decoded ahead may take: a longer one keeps its first frame, and
-/// is read as it plays.
+/// The most memory that finding out a file read ahead is an animation may take: decoding stops
+/// there.
 const AHEAD_ANIMATION: usize = 32 << 20;
 
 /// Posted to the window when a job finishes.
@@ -51,6 +51,9 @@ pub struct Job {
 pub enum Output {
     Picture(Arc<Picture>),
     Camera(Option<view_core::metadata::Camera>),
+    /// Read ahead for the preview, and it turned out to be an animation, whatever its name says:
+    /// those are only decoded once they're asked for, when more of one may be kept.
+    Moves,
     Copy { width: u32, height: u32, pbgra: Vec<u8>, png: Option<Vec<u8>> },
     Failed { message: String, missing: bool },
 }
@@ -70,7 +73,12 @@ struct Running {
     cancel: Arc<AtomicBool>,
 }
 
+/// Does one job, or nothing if it was cancelled.
+type Runner = dyn Fn(Option<&Wic>, &Job, &AtomicBool) -> Option<Done> + Send + Sync;
+
+/// Where two of the locks are held at once, they're taken in this order: queue, done, running.
 struct Shared {
+    run: Box<Runner>,
     queue: Mutex<VecDeque<Job>>,
     wake: Condvar,
     running: Mutex<Vec<Running>>,
@@ -86,7 +94,12 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(threads: usize) -> Pool {
+        Pool::with(threads, Box::new(run))
+    }
+
+    fn with(threads: usize, run: Box<Runner>) -> Pool {
         let shared = Arc::new(Shared {
+            run,
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             running: Mutex::new(Vec::new()),
@@ -116,17 +129,19 @@ impl Pool {
             // Already waiting: just move it up if it's more urgent now.
             for j in q.iter_mut().filter(|j| j.path == job.path && j.task == job.task) {
                 j.priority = j.priority.min(job.priority);
+                // Chosen while it waited to be read ahead: it's decoded as what was chosen is.
+                j.ahead &= job.ahead;
             }
             return;
         }
-        if self.shared.running.lock().unwrap().iter().any(|r| r.path == job.path && r.task == job.task && !r.cancel.load(Ordering::Relaxed)) {
+        // Being done now, or finished and waiting to be picked up: the first photo is decoded
+        // while the window is still being made, and asking again then would decode it a second
+        // time.
+        let done = self.shared.done.lock().unwrap();
+        if done.iter().any(|d| d.path == job.path && d.task == job.task) || self.shared.running.lock().unwrap().iter().any(|r| r.path == job.path && r.task == job.task && !r.cancel.load(Ordering::Relaxed)) {
             return;
         }
-        // Finished and waiting to be picked up: the first photo is decoded while the window is
-        // still being made, and asking again then would decode it a second time.
-        if self.shared.done.lock().unwrap().iter().any(|d| d.path == job.path && d.task == job.task) {
-            return;
-        }
+        drop(done);
         q.push_back(job);
         drop(q);
         self.shared.wake.notify_one();
@@ -141,6 +156,17 @@ impl Pool {
                 r.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// A file has changed: nothing read from it before now is to be shown. What's being decoded
+    /// from it is stopped, and what's finished and not picked up yet is dropped, so that asking
+    /// again reads it afresh. Copies are left alone, as in `retain`.
+    pub fn forget(&self, path: &Path) {
+        let mut done = self.shared.done.lock().unwrap();
+        for r in self.shared.running.lock().unwrap().iter().filter(|r| r.path == path && r.task != Task::Copy) {
+            r.cancel.store(true, Ordering::Relaxed);
+        }
+        done.retain(|d| d.path != path || d.task == Task::Copy);
     }
 
     /// Wait up to `timeout` for a result.
@@ -181,6 +207,7 @@ fn work(shared: Arc<Shared>) {
     }
     let wic = Wic::new();
     loop {
+        let cancel = Arc::new(AtomicBool::new(false));
         let job = {
             let mut q = shared.queue.lock().unwrap();
             loop {
@@ -188,32 +215,35 @@ fn work(shared: Arc<Shared>) {
                     return;
                 }
                 if let Some(best) = q.iter().enumerate().min_by_key(|(_, j)| j.priority).map(|(i, _)| i) {
-                    break q.remove(best).unwrap();
+                    let job = q.remove(best).unwrap();
+                    // Before the queue is let go of, so that it's always in one or the other.
+                    shared.running.lock().unwrap().push(Running { path: job.path.clone(), task: job.task, cancel: cancel.clone() });
+                    break job;
                 }
                 q = shared.wake.wait(q).unwrap();
             }
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        shared.running.lock().unwrap().push(Running { path: job.path.clone(), task: job.task, cancel: cancel.clone() });
         let started = std::time::Instant::now();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(wic.as_ref(), &job, &cancel)));
-        shared.running.lock().unwrap().retain(|r| !Arc::ptr_eq(&r.cancel, &cancel));
-        let done = match result {
-            Ok(Some(done)) => done,
-            Ok(None) => continue, // cancelled
-            Err(_) => Done {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.run)(wic.as_ref(), &job, &cancel)));
+        let result = match result {
+            Ok(done) => done, // nothing, if it was cancelled
+            Err(_) => Some(Done {
                 path: job.path.clone(),
                 task: job.task,
                 quality: Quality::Full,
                 stamp: None,
                 output: Output::Failed { message: "View hit a problem decoding this image.".into(), missing: false },
-            },
+            }),
         };
         trace(&format!("{:?} {} in {:.1} ms", job.task, job.path.display(), started.elapsed().as_secs_f64() * 1000.0));
-        if cancel.load(Ordering::Relaxed) && job.task != Task::Copy {
-            continue;
+        {
+            // From running to done in one step: whoever asks finds it in one of them, and one
+            // cancelled up to this moment is never handed over.
+            let mut done = shared.done.lock().unwrap();
+            shared.running.lock().unwrap().retain(|r| !Arc::ptr_eq(&r.cancel, &cancel));
+            let Some(result) = result.filter(|_| job.task == Task::Copy || !cancel.load(Ordering::Relaxed)) else { continue };
+            done.push(result);
         }
-        shared.done.lock().unwrap().push(done);
         shared.finished.notify_all();
         notify(&shared);
     }
@@ -230,6 +260,7 @@ fn run(wic: Option<&Wic>, job: &Job, cancel: &AtomicBool) -> Option<Done> {
                 Quality::Full => Request { max_width: 0, max_height: 0, max_pixels: job.max_pixels, slack: 1.0, background: false, still: false, ahead: false },
             };
             match decode(wic, &job.path, req, cancel) {
+                Ok(p) if job.ahead && (p.is_animated() || p.streams) => finish(quality, Output::Moves),
                 Ok(p) => {
                     let q = if p.is_full() { Quality::Full } else { quality };
                     finish(q, Output::Picture(Arc::new(p)))
@@ -333,4 +364,149 @@ fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     }
     buf.truncate(n);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    fn job(path: &str) -> Job {
+        Job { path: path.into(), task: Task::Decode(Quality::Screen), priority: 0, screen: (100, 100), max_pixels: 10_000, ahead: false }
+    }
+
+    /// A pool of one whose jobs say when they start, and finish when they're told what they
+    /// read. They take no notice of being cancelled, like a decoder on its last rows.
+    fn gated() -> (Pool, Receiver<PathBuf>, Sender<&'static str>) {
+        let (started, starts) = channel();
+        let (gate, answers) = channel::<&'static str>();
+        let (started, answers) = (Mutex::new(started), Mutex::new(answers));
+        let pool = Pool::with(
+            1,
+            Box::new(move |_, job, _| {
+                started.lock().unwrap().send(job.path.clone()).unwrap();
+                let message = answers.lock().unwrap().recv().ok()?.to_string();
+                Some(Done { path: job.path.clone(), task: job.task, quality: Quality::Screen, stamp: None, output: Output::Failed { message, missing: false } })
+            }),
+        );
+        (pool, starts, gate)
+    }
+
+    /// Until something is finished, but not picked up yet.
+    fn finished(pool: &Pool) {
+        let since = std::time::Instant::now();
+        while pool.shared.done.lock().unwrap().is_empty() {
+            assert!(since.elapsed() < LONG, "nothing finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// What the pool hands over next, by what each job was told it read.
+    fn results(pool: &Pool) -> Vec<String> {
+        finished(pool);
+        pool.take_done().into_iter().map(|d| if let Output::Failed { message, .. } = d.output { message } else { unreachable!() }).collect()
+    }
+
+    #[test]
+    fn asking_twice_decodes_once() {
+        let (pool, starts, gate) = gated();
+        pool.submit(job("a"));
+        starts.recv_timeout(LONG).unwrap();
+        pool.submit(job("a")); // while it's being decoded
+        gate.send("a").unwrap();
+        finished(&pool);
+        pool.submit(job("a")); // and once it's done, not picked up yet
+        assert_eq!(results(&pool), ["a"]);
+        // The next to start is the next one asked for, not "a" again.
+        pool.submit(job("b"));
+        assert_eq!(starts.recv_timeout(LONG).unwrap(), PathBuf::from("b"));
+        gate.send("b").unwrap();
+        assert_eq!(results(&pool), ["b"]);
+    }
+
+    #[test]
+    fn a_changed_file_is_never_shown_as_it_was() {
+        let (pool, starts, gate) = gated();
+        pool.submit(job("a"));
+        starts.recv_timeout(LONG).unwrap();
+        // It changes while it's being decoded: what was read before is dropped, and asking
+        // again reads it again.
+        pool.forget(Path::new("a"));
+        pool.submit(job("a"));
+        gate.send("before").unwrap();
+        starts.recv_timeout(LONG).unwrap();
+        gate.send("after").unwrap();
+        assert_eq!(results(&pool), ["after"]);
+        // And when it was finished, but not picked up yet.
+        pool.submit(job("a"));
+        starts.recv_timeout(LONG).unwrap();
+        gate.send("before").unwrap();
+        finished(&pool);
+        pool.forget(Path::new("a"));
+        pool.submit(job("a"));
+        starts.recv_timeout(LONG).unwrap();
+        gate.send("after").unwrap();
+        assert_eq!(results(&pool), ["after"]);
+    }
+
+    #[test]
+    fn forgetting_one_file_leaves_the_others() {
+        let (pool, starts, gate) = gated();
+        pool.submit(job("a"));
+        pool.submit(job("b"));
+        starts.recv_timeout(LONG).unwrap();
+        pool.forget(Path::new("b"));
+        gate.send("a").unwrap();
+        assert_eq!(results(&pool), ["a"]);
+        // "b" hadn't been read yet, so it still is.
+        assert_eq!(starts.recv_timeout(LONG).unwrap(), PathBuf::from("b"));
+        gate.send("b").unwrap();
+        assert_eq!(results(&pool), ["b"]);
+    }
+
+    #[test]
+    fn a_photo_chosen_while_it_waits_is_no_longer_a_guess() {
+        let (pool, starts, _gate) = gated();
+        pool.submit(job("a"));
+        starts.recv_timeout(LONG).unwrap();
+        pool.submit(Job { ahead: true, priority: 12, ..job("b") });
+        pool.submit(job("b"));
+        let queue = pool.shared.queue.lock().unwrap();
+        assert_eq!(queue.iter().map(|j| (j.priority, j.ahead)).collect::<Vec<_>>(), [(0, false)]);
+    }
+
+    /// An animation called `.png` is found out when it's read ahead, and left for later.
+    #[test]
+    fn animations_are_not_kept_from_reading_ahead() {
+        // Two frames of one pixel each.
+        let gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+            \x21\xf9\x04\x00\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\
+            \x21\xf9\x04\x00\x0a\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b";
+        let path = std::env::temp_dir().join(format!("view-moves-{}.png", std::process::id()));
+        std::fs::write(&path, gif).unwrap();
+        let go = AtomicBool::new(false);
+        let mut job = job(&path.to_string_lossy());
+        assert!(matches!(run(None, &job, &go).unwrap().output, Output::Picture(p) if p.frames.len() == 2));
+        job.ahead = true;
+        assert!(matches!(run(None, &job, &go).unwrap().output, Output::Moves));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn closing_a_preview_drops_what_was_loading() {
+        let (pool, starts, gate) = gated();
+        pool.submit(job("a"));
+        pool.submit(job("b"));
+        starts.recv_timeout(LONG).unwrap();
+        pool.retain(|_, _| false);
+        gate.send("a").unwrap();
+        // Only what's asked for next comes through.
+        pool.submit(job("c"));
+        assert_eq!(starts.recv_timeout(LONG).unwrap(), PathBuf::from("c"));
+        gate.send("c").unwrap();
+        assert_eq!(results(&pool), ["c"]);
+    }
 }

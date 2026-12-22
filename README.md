@@ -117,7 +117,7 @@ Download **View-&lt;version&gt;-Setup.exe** from [Releases](https://github.com/B
 
 To run View without installing, download **View-&lt;version&gt;-Portable.exe** instead. Run it from anywhere, a USB stick included. It keeps its settings in a "View settings" folder beside itself rather than in your profile.
 
-Both keep themselves up to date. A few seconds after a window opens, at most once a day, View looks at its releases here; a newer one downloads in the background, is checked against the SHA-256 GitHub lists for it, and goes in when you close View. "Install View … now" in the menu does it straight away and opens your file again. "Check for updates" in Options looks right away, and "Update View automatically" there turns it off.
+Both keep themselves up to date. A few seconds after a window opens, at most once a day, View looks at its releases here; a newer one downloads in the background, is checked against the SHA-256 GitHub lists for it, and goes in when you close View. "Install View … now" in the menu does it straight away and opens your file again. "Check for updates" in Options looks right away, and "Update View automatically" there turns it off. The file browser has the same under Updates in its settings (Ctrl+,).
 
 ### Linux and macOS
 

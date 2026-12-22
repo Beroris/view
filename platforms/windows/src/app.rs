@@ -252,6 +252,8 @@ pub struct App {
     redone: bool,
     /// The number of the last thing it was told to show: the same one sent again is ignored.
     pane_seq: Option<u32>,
+    /// The window that last asked the Space preview to show something, and its number for it.
+    peek_last: Option<(isize, u32)>,
     /// The cover and tags of the song playing.
     pub art: Option<Art>,
     art_slot: ArtSlot,
@@ -992,14 +994,29 @@ impl App {
         // The preview's next file is often one it has read ahead.
         if self.peek.is_none() {
             self.cache.clear();
-        } else if self.shown.as_ref().is_some_and(|s| s.path == path) {
-            // Asked for again while it's showing: it has changed, though its size and date may not say so.
-            self.cache.remove(&path);
+        }
+        // Asked for again while it's showing: it has changed, though its size and date may not say so.
+        if self.shown.as_ref().is_some_and(|s| s.path == path) {
+            self.forget(&path);
+            // The preview may have read others ahead that changed with it, such as several
+            // photos turned at once.
+            if self.peek.is_some() {
+                self.cache.clear();
+                self.ahead.iter().for_each(|p| self.pool.forget(p));
+            }
         }
         self.go(0, true);
         if self.peek.is_none() {
             self.rescan();
         }
+    }
+
+    /// A file has changed, or gone: nothing decoded from it before now is shown again, nor its
+    /// thumbnail.
+    fn forget(&mut self, path: &Path) {
+        self.thumbs.forget(path);
+        self.cache.remove(path);
+        self.pool.forget(path);
     }
 
     /// List the folder again, off this thread.
@@ -1130,8 +1147,7 @@ impl App {
     /// Take note of the files either side of the one the preview is about to show: two at most,
     /// or one on a small processor, which leaves a worker free for whatever is asked for next.
     fn read_ahead(&mut self, beside: Vec<PathBuf>) {
-        let most = if std::thread::available_parallelism().is_ok_and(|n| n.get() > 3) { 2 } else { 1 };
-        self.ahead = beside.into_iter().filter(|p| worth_reading_ahead(p)).take(most).collect();
+        self.ahead = pick_ahead(beside, std::thread::available_parallelism().map_or(1, |n| n.get()));
     }
 
     /// Ask for what the current image and its neighbours need, and drop work that's stale.
@@ -1355,7 +1371,11 @@ impl App {
     }
 
     fn take_done(&mut self) {
-        for done in self.pool.take_done() {
+        let mut all = self.pool.take_done();
+        // The photo on screen last: showing it asks for its neighbours, and those that came in
+        // with it are to be found by then.
+        all.sort_by_key(|done| self.shown.as_ref().is_some_and(|s| s.path == done.path));
+        for done in all {
             self.finished(done);
         }
     }
@@ -1400,6 +1420,13 @@ impl App {
                     self.invalidate();
                 } else if done.task == Task::Copy {
                     self.say(&message);
+                }
+            }
+            // Not one to read ahead after all. If it's been chosen since, it's decoded properly.
+            Output::Moves => {
+                self.ahead.retain(|p| *p != done.path);
+                if is_current {
+                    self.request();
                 }
             }
             Output::Camera(c) => {
@@ -1565,7 +1592,8 @@ impl App {
         match shell::save_orientation(&path, shown.to_exif() as u16) {
             Ok(()) => {
                 // What's on screen is already right; the next decode reads the new tag.
-                self.cache.remove(&path);
+                self.forget(&path);
+                self.request();
                 self.say("Rotation saved");
             }
             Err(e) => {
@@ -1766,7 +1794,7 @@ impl App {
             }
             Cmd::Reload => {
                 if let Some(p) = &path {
-                    self.cache.remove(p);
+                    self.forget(p);
                     let i = self.folder.index;
                     self.go(i, true);
                     self.rescan();
@@ -1972,7 +2000,8 @@ impl App {
                 self.changed();
             }
             Cmd::AutoUpdate => {
-                self.settings.check_updates = !self.settings.check_updates;
+                self.settings.check_updates = !crate::update::wanted(self.settings.check_updates);
+                crate::update::want(self.settings.check_updates);
                 self.changed();
             }
             Cmd::Update => match self.update.press(self.hwnd) {
@@ -1983,7 +2012,7 @@ impl App {
                     self.remember_placement();
                     self.save_settings();
                     let reopen = self.folder.current().map(|e| e.path.clone());
-                    match self.update.install_now(reopen.as_deref()) {
+                    match self.update.install_now(reopen.as_deref(), false) {
                         // The portable copy has started its new version: this one goes.
                         Ok(true) => unsafe {
                             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2030,6 +2059,8 @@ impl App {
         if file.exists() {
             self.settings.model_up = saved.model_up;
             self.settings.files = saved.files;
+            // Saved the moment it's changed, here or in the file browser's settings.
+            self.settings.check_updates = saved.check_updates;
         }
         let _ = self.settings.save(&file);
     }
@@ -2086,8 +2117,7 @@ impl App {
         }
         match shell::recycle(self.hwnd, path) {
             Ok(()) => {
-                self.cache.remove(path);
-                self.thumbs.forget(path);
+                self.forget(path);
                 if let Some(i) = self.folder.entries.iter().position(|e| e.path == path) {
                     self.folder.remove(i);
                 }
@@ -3445,6 +3475,7 @@ impl App {
                         unsafe {
                             let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
                         }
+                        self.settings.check_updates = crate::update::wanted(self.settings.check_updates);
                         self.update.start(self.hwnd, self.settings.check_updates);
                     }
                     TIMER_FRAME => unsafe {
@@ -3550,7 +3581,7 @@ impl App {
                     }
                 }
                 // A new version that's downloaded goes in as View closes.
-                if self.peek.is_none() && self.settings.check_updates {
+                if self.peek.is_none() && crate::update::wanted(self.settings.check_updates) {
                     self.update.install_on_close(self.hwnd);
                 }
                 unsafe { PostQuitMessage(0) };
@@ -3585,6 +3616,18 @@ impl App {
 // ---- The Space preview ----
 
 impl App {
+    /// Say on the window whose preview it is now, and whether it's up with it: see `FOR_PROP`.
+    fn peek_for(&self, anchor: HWND) {
+        unsafe {
+            let _ = SetPropW(self.hwnd, crate::spacebar::FOR_PROP, Some(HANDLE(anchor.0)));
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = SetPropW(self.hwnd, crate::spacebar::SEEN_PROP, Some(HANDLE(anchor.0)));
+            } else {
+                let _ = RemovePropW(self.hwnd, crate::spacebar::SEEN_PROP);
+            }
+        }
+    }
+
     /// Show a file from File Explorer. Images open as pictures; anything else as a card.
     pub fn peek_open(&mut self, anchor: HWND, path: PathBuf) {
         if self.peek.is_none() {
@@ -3599,6 +3642,9 @@ impl App {
         self.leave_doc();
         // Whatever was being decoded for the last file, and isn't for this one, stops.
         self.pool.retain(|p, _| p == path || self.ahead.iter().any(|a| a == p));
+        if self.peek.as_ref().is_some_and(|p| !p.pane) {
+            self.peek_for(anchor);
+        }
         if let Some(peek) = &mut self.peek {
             peek.anchor = anchor;
             if !peek.standalone && !peek.pane {
@@ -3926,6 +3972,7 @@ impl App {
                 let _ = SetForegroundWindow(self.hwnd);
             } else {
                 let _ = SetWindowPos(self.hwnd, Some(z), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                self.peek_for(anchor);
             }
         }
         self.ui.show(true);
@@ -4342,6 +4389,13 @@ impl App {
                         }
                     }
                     self.pane_seq = seq;
+                } else {
+                    // The same one again, sent because the first wasn't answered in time.
+                    if seq.is_some() && self.peek_last == seq.map(|seq| (anchor.0 as isize, seq)) {
+                        return Some(LRESULT(1));
+                    }
+                    self.peek_last = seq.map(|seq| (anchor.0 as isize, seq));
+                    self.peek_for(anchor);
                 }
                 // Whoever sent it is waiting on this answer, and opening a file can take a
                 // while: it's noted and opened straight after. If another comes before it's
@@ -4378,7 +4432,10 @@ impl App {
                 // what it asks to be shown gets here first: a hide with a number from before
                 // the last of those was overtaken on the way, and what's showing stays.
                 let overtaken = lp.0 == 1 && self.pane_seq.is_some_and(|last| (last.wrapping_sub(wp.0 as u32) as i32) > 0);
-                if !overtaken {
+                // Another window has asked for something since: that stays.
+                let anchor = self.pane_next.as_ref().map(|(anchor, ..)| *anchor).or(self.peek.as_ref().map(|p| p.anchor.0 as isize));
+                let others = lp.0 & 0xff == crate::spacebar::PEEK_HIDE_FOR && (anchor != Some(wp.0 as isize) || crate::spacebar::overtaken(self.peek_last, wp.0 as isize, (lp.0 >> 8) as u32));
+                if !overtaken && !others {
                     if lp.0 == 1 {
                         // And it's the latest word: a file from before it that was still
                         // waiting to be opened isn't, now.
@@ -4587,6 +4644,12 @@ extern "system" fn foreground_changed(_: windows::Win32::UI::Accessibility::HWIN
         PeekMode::Window if hwnd == peek.anchor => app.peek_raise(),
         _ => {}
     }
+}
+
+/// Which of the files either side to decode ahead, on a processor with this many threads.
+fn pick_ahead(beside: Vec<PathBuf>, threads: usize) -> Vec<PathBuf> {
+    let most = if threads > 3 { 2 } else { 1 };
+    beside.into_iter().filter(|p| worth_reading_ahead(p)).take(most).collect()
 }
 
 /// Whether a file next to the one in the preview is a photo to decode before it's asked for.
@@ -4841,6 +4904,7 @@ pub fn create(start: Start) -> Option<HWND> {
         ahead: Vec::new(),
         redone: false,
         pane_seq: None,
+        peek_last: None,
         peek: start.peek.map(|anchor| Peek {
             anchor,
             card: None,
@@ -5045,6 +5109,27 @@ fn typed_text(vk: u16, flags: isize, dead: &mut Option<(u16, isize)>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only photos on this PC, not too big and not ones that move, and only so many of them.
+    #[test]
+    fn what_is_read_ahead() {
+        let dir = std::env::temp_dir().join(format!("view-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, size: u64| {
+            let path = dir.join(name);
+            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            path
+        };
+        let (a, b, c) = (file("a.jpg", 10), file("b.PNG", AHEAD_MOST), file("c.jpg", 10));
+        let not = [file("big.jpg", AHEAD_MOST + 1), file("moves.gif", 10), file("moves.webp", 10), file("film.mp4", 10), file("notes.txt", 10), dir.join("gone.jpg"), PathBuf::from("\\\\nowhere\\share\\a.jpg")];
+        for path in &not {
+            assert!(!worth_reading_ahead(path), "{}", path.display());
+        }
+        let all: Vec<PathBuf> = not.into_iter().chain([a.clone(), b.clone(), c]).collect();
+        assert_eq!(pick_ahead(all.clone(), 16), [a.clone(), b]);
+        assert_eq!(pick_ahead(all, 2), [a]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The Irish layout, where ` is an accent key, as on the machine this went wrong on.
     fn irish() -> Option<HKL> {

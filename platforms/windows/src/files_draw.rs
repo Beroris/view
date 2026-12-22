@@ -226,6 +226,16 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     if g.grid && !b.virtual_dir() {
         // What's in view first, then the screenful below it, so it's there by the time it's scrolled to.
         let ahead = visible.start..(visible.end + visible.len()).min(b.rows.len());
+        let mut changing = false;
+        for row in ahead.clone() {
+            let it = &b.items[b.rows[row]];
+            changing |= b.thumbs.stamp(&it.path, (it.size, it.modified));
+        }
+        if changing {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(b.hwnd), super::TIMER_THUMBS, crate::thumbs::SETTLE.as_millis() as u32, None);
+            }
+        }
         let wanted: Vec<&std::path::Path> = ahead.map(|row| b.items[b.rows[row]].path.as_path()).collect();
         b.thumbs.want(b.hwnd, wanted.into_iter());
     }
@@ -1224,6 +1234,7 @@ fn settings(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>
                     }
                 }
                 Ctl::Push(push, says) => {
+                    let says = b.push_says(push, says);
                     let bw = cx.measure(says, 13.0, 500).ceil() + px(32.0);
                     let button = rect(end - bw, y + ((row_h - px(32.0)) / 2.0).round(), bw, px(32.0));
                     let can = b.can_push(push);
