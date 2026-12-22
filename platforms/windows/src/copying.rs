@@ -222,12 +222,14 @@ unsafe extern "system" fn metered(_all: i64, done: i64, _stream: i64, _of_stream
 }
 
 /// Copy one file, with its dates, attributes and whatever else is kept with it, to a name
-/// that must be free. If it can't be finished, Windows takes away what there is of it.
+/// that must be free. A link that has taken the name since counts as taking it, even one that
+/// leads nowhere, which Windows would otherwise write through; that's what the second flag is
+/// for. If it can't be finished, Windows takes away what there is of it.
 fn copy_file(job: &Job, progress: &Progress) -> Result<(), u32> {
     let (from, to) = (long(&job.from), long(&job.to));
     let meter = Meter { progress, counted: AtomicU64::new(0) };
     let copied = unsafe {
-        CopyFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), Some(metered), Some(&meter as *const Meter as *const _), Some(progress.stop.as_ptr() as *mut _), COPY_FILE_FAIL_IF_EXISTS)
+        CopyFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), Some(metered), Some(&meter as *const Meter as *const _), Some(progress.stop.as_ptr() as *mut _), COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK)
     };
     let counted = meter.counted.load(Ordering::Relaxed);
     match copied {
@@ -602,5 +604,21 @@ mod tests {
         let t = Instant::now();
         let out = copy_with(&[from], &into, &Progress::new(), std::env::var("VIEW_THREADS").unwrap().parse().unwrap());
         println!("{:?} in {} ms", out.end, t.elapsed().as_millis());
+    }
+
+    /// A link that leads nowhere has a name all the same, and isn't written through.
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_written_through() {
+        let dir = scratch("link");
+        let (from, link, target) = (dir.join("a.txt"), dir.join("link.txt"), dir.join("elsewhere.txt"));
+        std::fs::write(&from, "a").unwrap();
+        // Making one takes a permission not every account has: then there's nothing to try.
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(copy_file(&Job { from, to: link, size: 1, top: true }, &Progress::new()).is_err());
+            assert!(!target.exists());
+        } else {
+            eprintln!("no permission to make links: not tried");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

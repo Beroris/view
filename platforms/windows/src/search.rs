@@ -1008,10 +1008,17 @@ fn load(file: &std::path::Path) -> Option<Index> {
     })
 }
 
+/// Whether lists are to be kept on disk. A tree that's still being read when that's turned off
+/// would otherwise put its list back once it's done.
+static KEEPING: AtomicBool = AtomicBool::new(true);
+
 impl Index {
     /// Keep the list on disk, if it's a long one and the one there is getting old.
     fn keep(&self) {
         let (Some(store), Some(moment)) = (&self.store, self.moment.get()) else { return };
+        if !KEEPING.load(Ordering::SeqCst) {
+            return;
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let recent = now.saturating_sub(self.kept.load(Ordering::Relaxed)) < 6 * 3600;
         if self.files.load(Ordering::Relaxed) < WORTH_KEEPING || (recent && self.patch.get().is_some_and(|p| p.redo.len() < 2000)) {
@@ -1020,6 +1027,10 @@ impl Index {
         if self.write(store, *moment, now).is_ok() {
             self.kept.store(now, Ordering::Relaxed);
             tidy_store(store, self.top(), self.hidden.load(Ordering::Relaxed), now);
+        }
+        // Turned off while it was being written, after what there was had been taken away.
+        if !KEEPING.load(Ordering::SeqCst) {
+            Search::forget_kept();
         }
     }
 
@@ -1265,6 +1276,7 @@ impl Search {
 
     /// Whether to keep lists on disk, for the first search next time.
     pub fn remember(&mut self, on: bool) {
+        KEEPING.store(on, Ordering::SeqCst);
         self.store = on.then(store_dir);
     }
 

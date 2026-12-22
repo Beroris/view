@@ -30,6 +30,8 @@ pub enum Trouble {
     Empty,
     Characters,
     TooLong,
+    /// One Windows keeps for itself: NUL, COM1 and the like.
+    Reserved,
     /// Something that isn't being renamed has it.
     Taken,
     /// Two of these would have it.
@@ -42,6 +44,7 @@ impl Trouble {
             Trouble::Empty => "No name left",
             Trouble::Characters => "Not allowed in a name",
             Trouble::TooLong => "Too long",
+            Trouble::Reserved => "Windows keeps this name",
             Trouble::Taken => "Name already taken",
             Trouble::Twice => "Same name twice",
         }
@@ -52,6 +55,13 @@ impl Trouble {
 pub struct Change {
     pub to: String,
     pub trouble: Option<Trouble>,
+}
+
+/// Whether Windows takes a name for a device, whatever comes after its first dot.
+fn reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let port = |rest: &str| matches!(rest, "\u{b9}" | "\u{b2}" | "\u{b3}") || (rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9'));
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || stem.strip_prefix("COM").or(stem.strip_prefix("LPT")).is_some_and(port)
 }
 
 /// A name as what's changed and what isn't: a file's extension, dot and all.
@@ -124,6 +134,8 @@ pub fn plan(names: &[Named], how: &How, others: &HashSet<(String, String)>) -> V
                 Some(Trouble::Characters)
             } else if to.encode_utf16().count() > 255 {
                 Some(Trouble::TooLong)
+            } else if reserved(&to) {
+                Some(Trouble::Reserved)
             } else {
                 None
             };
@@ -234,6 +246,9 @@ mod tests {
         assert_eq!(trouble(&replace("b", ""), &[])[2], Some(Trouble::Empty));
         assert_eq!(trouble(&replace("b", "taken"), &["taken.txt"])[2], Some(Trouble::Taken));
         assert_eq!(trouble(&replace("b", "x".repeat(300).as_str()), &[])[2], Some(Trouble::TooLong));
+        for (to, stuck) in [("nul", true), ("Com3.old", true), ("LPT\u{b2}", true), ("com10", false), ("null", false), ("console", false)] {
+            assert_eq!(trouble(&replace("b", to), &[])[2], stuck.then_some(Trouble::Reserved), "{to}");
+        }
         // Onto one that's staying.
         assert_eq!(trouble(&replace("b", "A1"), &[]), [None, None, Some(Trouble::Taken), None]);
         let same = plan(&files(&["a1.txt", "b1.txt"]), &replace("a", "b"), &HashSet::new());

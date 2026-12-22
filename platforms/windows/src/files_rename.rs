@@ -172,27 +172,38 @@ impl Browser {
         let mut done: Vec<(PathBuf, PathBuf, Stamp)> = Vec::new();
         let mut why = None;
         let steps = rename::steps(&b.names, &b.changes, |i| format!("{}.renaming-{}-{i}", b.names[i].name.chars().take(100).collect::<String>(), std::process::id()));
-        let mut rename = |now: &mut PathBuf, to: PathBuf| match fileops::rename_new(now, &to) {
-            Ok(()) => {
-                if let Some(stamp) = Stamp::of(&to) {
-                    done.push((now.clone(), to.clone(), stamp));
+        let mut rename = |now: &mut Vec<PathBuf>, i: usize, name: &str| {
+            let to = now[i].with_file_name(name);
+            match fileops::rename_new(&now[i], &to) {
+                Ok(()) => {
+                    if let Some(stamp) = Stamp::of(&to) {
+                        done.push((now[i].clone(), to.clone(), stamp));
+                    }
+                    let was = std::mem::replace(&mut now[i], to.clone());
+                    // A search can have found a folder and things inside it: they're
+                    // somewhere else now too.
+                    if b.names[i].folder {
+                        for path in now.iter_mut() {
+                            if let Some(inside) = path.strip_prefix(&was).ok().filter(|p| !p.as_os_str().is_empty()).map(|p| to.join(p)) {
+                                *path = inside;
+                            }
+                        }
+                    }
                 }
-                *now = to;
+                Err(e) => why = Some((now[i].clone(), e)),
             }
-            Err(e) => why = Some((now.clone(), e)),
         };
         for (i, to) in steps {
-            let to = now[i].with_file_name(to);
-            rename(&mut now[i], to);
+            rename(&mut now, i, &to);
         }
         // One that stepped aside and couldn't get to its new name goes back to its old one.
-        let wanted = |i: usize| b.paths[i].with_file_name(&b.changes[i].to);
+        let called = |path: &Path, name: &str| path.file_name().is_some_and(|n| n.to_string_lossy() == name);
         for i in 0..now.len() {
-            if now[i] != b.paths[i] && now[i] != wanted(i) {
-                rename(&mut now[i], b.paths[i].clone());
+            if !called(&now[i], &b.names[i].name) && !called(&now[i], &b.changes[i].to) {
+                rename(&mut now, i, &b.names[i].name);
             }
         }
-        let renamed = (0..now.len()).filter(|&i| now[i] != b.paths[i]).count();
+        let renamed = (0..now.len()).filter(|&i| !called(&now[i], &b.names[i].name)).count();
         let left = b.counts().0 - renamed;
         self.select_many = now.into_iter().collect();
         if !done.is_empty() {

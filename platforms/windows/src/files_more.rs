@@ -544,10 +544,16 @@ impl Browser {
             // If the folder can't be read, there'll be no telling what arrived: nothing's kept.
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
             let marked: Vec<(PathBuf, Stamp)> = from.iter().filter_map(|s| Some((s.clone(), Stamp::of(s)?))).collect();
-            Box::new(move |made| {
+            Box::new(move |made, windows| {
                 let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
                 if !sure.is_empty() {
                     slot.lock().unwrap().push((token, true, Undo::Copied(sure)));
+                }
+                // Only what Windows was given needs working out. Something new that looks like a
+                // copy of a file View copied itself is somebody else's.
+                let marked: Vec<(PathBuf, Stamp)> = if moving { marked } else { marked.into_iter().filter(|(p, _)| windows.contains(p)).collect() };
+                if marked.is_empty() {
+                    return;
                 }
                 let Some(mut before) = before else { return };
                 before.extend(made.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase()));
@@ -610,7 +616,7 @@ impl Browser {
         let around: Option<fileops::Around> = (!forever).then(|| -> fileops::Around {
             Box::new(move || -> fileops::After {
                 let since = filetime_now().saturating_sub(500_000);
-                Box::new(move |_| {
+                Box::new(move |_, _| {
                     let until = filetime_now();
                     let gone: Vec<PathBuf> = sent.into_iter().filter(|p| !p.exists()).collect();
                     if !gone.is_empty() {
@@ -838,15 +844,17 @@ impl Browser {
             self.select_after = path.file_name().map(|n| n.to_string_lossy().into_owned());
             self.rename_after = true;
         }
+        if let Some(undo) = done.take_if(|_| back) {
+            // Ctrl+Z was pressed while this was going on. It's this that's taken back, whatever
+            // has been done since.
+            self.take_back(undo);
+        }
         if let Some(undo) = done {
             // Not `did`: a search typed while this was going on is still the last thing done.
             self.record(undo);
             // One that was deleted after this, and is still on its way, is still the last.
             if let Some((_, serial)) = self.binned.as_mut().filter(|(t, _)| *t > token) {
                 *serial = self.undo_serial;
-            }
-            if back {
-                self.undo();
             }
         }
         let note = fileops::NOTE.lock().unwrap().take();
@@ -884,6 +892,10 @@ impl Browser {
         }
         let Some(u) = self.undo.pop() else { return self.say("Nothing to undo") };
         self.undo_serial += 1;
+        self.take_back(u);
+    }
+
+    fn take_back(&mut self, u: Undo) {
         match u {
             Undo::Renamed(pairs) => {
                 // Only the very thing that was renamed, and never onto something that has

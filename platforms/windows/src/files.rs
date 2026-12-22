@@ -1994,15 +1994,24 @@ impl Browser {
             util::trace("files: found some");
             self.by_everything = batch.everything;
             self.found_total = batch.total;
-            let have: HashSet<&PathBuf> = self.items[self.here..].iter().map(|it| &it.path).collect();
-            let new: Vec<_> = batch.found.into_iter().filter(|f| !have.contains(&f.path) && !self.is_going(&f.path)).collect();
-            if batch.fresh {
-                self.found_fresh.extend(new.iter().map(|f| f.path.clone()));
-                self.found_fresh.extend(have.into_iter().cloned());
-            }
-            for f in new {
+            let have: HashMap<PathBuf, usize> = self.items.iter().enumerate().skip(self.here).map(|(i, it)| (it.path.clone(), i)).collect();
+            for f in batch.found {
+                if self.is_going(&f.path) {
+                    continue;
+                }
+                if batch.fresh {
+                    self.found_fresh.insert(f.path.clone());
+                }
                 let ext = if f.dir { String::new() } else { f.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
                 let modified = f.modified.checked_sub(116_444_736_000_000_000).filter(|_| f.modified != 0).map(|t| std::time::UNIX_EPOCH + Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100));
+                // Listed already, from an older reading: it's as it is now that counts.
+                if let Some(it) = have.get(&f.path).map(|&i| &mut self.items[i]) {
+                    if batch.fresh && (it.size, it.modified, it.hidden) != (f.size, modified, f.hidden) {
+                        (it.size, it.modified, it.hidden) = (f.size, modified, f.hidden);
+                        (it.date, it.day) = Default::default();
+                    }
+                    continue;
+                }
                 self.items.push(Item { name: f.name, path: f.path, dir: f.dir, size: f.size, modified, hidden: f.hidden, ext, special: None, date: std::cell::OnceCell::new(), day: std::cell::OnceCell::new() });
             }
             if batch.done {
@@ -2344,6 +2353,8 @@ impl Browser {
                 self.forget_sizes();
                 self.list();
                 self.refresh_drives();
+                // Asked for by hand: however fresh what was read is, it's read again.
+                self.search.outdate();
                 self.seek(true);
             }
             Act::Sort(key) => {

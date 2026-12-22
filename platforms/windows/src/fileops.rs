@@ -442,19 +442,35 @@ fn path_list(paths: &[PathBuf]) -> Vec<u16> {
 /// Something to do around a copy, move or delete, on its own thread rather than the window's:
 /// it's called before the work starts, and what it gives back is called once the work is over.
 /// It's how what the work did is found out, for Ctrl+Z, without the window waiting on a disk.
-/// The second is handed what View's own copying made, which is known exactly.
-pub type After = Box<dyn FnOnce(Vec<PathBuf>) + Send>;
+/// The second is handed what View's own copying made, which is known exactly, and which of the
+/// things sent Windows was given instead.
+pub type After = Box<dyn FnOnce(Vec<PathBuf>, Vec<PathBuf>) + Send>;
 pub type Around = Box<dyn FnOnce() -> After + Send>;
+
+/// How Windows got on with what it was given.
+#[derive(Clone, Copy, PartialEq)]
+enum Went {
+    All,
+    /// Some of it was skipped, or couldn't be done.
+    Some,
+    /// The user stopped it.
+    Cancelled,
+}
 
 /// Have Windows copy or move files, with its own progress and questions. With `each`, every one
 /// has a place of its own to go to; otherwise they all go into the one folder.
-fn by_windows(owner: isize, moving: bool, from: &[PathBuf], to: &[PathBuf], each: bool, flags: FILEOPERATION_FLAGS) {
+fn by_windows(owner: isize, moving: bool, from: &[PathBuf], to: &[PathBuf], each: bool, flags: FILEOPERATION_FLAGS) -> Went {
     let (from, to) = (path_list(from), path_list(to));
     let flags = if each { flags | FOF_MULTIDESTFILES | FOF_NOCONFIRMMKDIR } else { flags };
     let mut op = SHFILEOPSTRUCTW { hwnd: HWND(owner as *mut _), wFunc: if moving { FO_MOVE } else { FO_COPY }, pFrom: PCWSTR(from.as_ptr()), pTo: PCWSTR(to.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        SHFileOperationW(&mut op);
+        // Cancelled is one of two numbers: today's, and the one from the days of old.
+        match SHFileOperationW(&mut op) {
+            0 if !op.fAnyOperationsAborted.as_bool() => Went::All,
+            1223 | 0x75 => Went::Cancelled,
+            _ => Went::Some,
+        }
     }
 }
 
@@ -481,6 +497,7 @@ pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, 
         }
         let into = std::slice::from_ref(&into);
         let mut made = Vec::new();
+        let mut windows = Vec::new();
         if moving {
             // Any that a program has open can't go: they're left, and it's said which has them.
             let (free, note) = crate::inuse::without(sources, "moved");
@@ -493,15 +510,23 @@ pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, 
         } else {
             let copied = crate::copying::copy(&sources, &into[0], &progress);
             made = copied.made;
+            windows = copied.left;
             match copied.end {
                 End::Done => {
                     progress.handed_over.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut went = Went::All;
                     if !copied.failed.is_empty() {
                         let (from, to): (Vec<PathBuf>, Vec<PathBuf>) = copied.failed.into_iter().unzip();
-                        by_windows(owner, false, &from, &to, true, FOF_ALLOWUNDO);
+                        went = by_windows(owner, false, &from, &to, true, FOF_ALLOWUNDO);
                     }
-                    if !copied.left.is_empty() {
-                        by_windows(owner, false, &copied.left, into, false, flags);
+                    // Cancelling the one is cancelling the other.
+                    if !windows.is_empty() && went != Went::Cancelled {
+                        let rest = by_windows(owner, false, &windows, into, false, flags);
+                        went = if rest == Went::All { went } else { rest };
+                    }
+                    // A folder that's there but hasn't everything in it looks finished.
+                    if went != Went::All && !made.is_empty() {
+                        *NOTE.lock().unwrap() = Some(("Not everything was copied. Ctrl+Z takes back what was".to_string(), false));
                     }
                 }
                 End::Stopped => *NOTE.lock().unwrap() = Some((if made.is_empty() { "Stopped before anything was copied" } else { "Stopped. Ctrl+Z takes back what was copied" }.to_string(), false)),
@@ -510,7 +535,7 @@ pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, 
         }
         unsafe {
             if let Some(after) = after {
-                after(made);
+                after(made, windows);
             }
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
@@ -549,7 +574,7 @@ pub fn delete(hwnd: HWND, paths: Vec<PathBuf>, forever: bool, ask: bool, done: u
                 SHFileOperationW(&mut op);
             }
             if let Some(after) = after {
-                after(Vec::new());
+                after(Vec::new(), Vec::new());
             }
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
@@ -806,7 +831,7 @@ pub fn typed_path(typed: &str) -> PathBuf {
 pub fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if bytes < 1024 {
-        return format!("{bytes} bytes");
+        return if bytes == 1 { "1 byte".to_string() } else { format!("{bytes} bytes") };
     }
     let mut v = bytes as f64 / 1024.0;
     let mut unit = 0;
