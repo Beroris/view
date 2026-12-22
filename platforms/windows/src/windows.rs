@@ -134,6 +134,9 @@ fn main() {
         if dir.is_dir() {
             // Spelled the one way, so a file asked for in it later is known to be in it.
             let dir = std::path::absolute(&dir).unwrap_or(dir);
+            if one {
+                link::opening();
+            }
             // With a window for each, or one on it already among several, that's the one.
             let open = link::browsers().len();
             if one && open == 1 && link::hand_over(Some(&dir)) {
@@ -170,6 +173,9 @@ fn main() {
     // (the exe started by itself). It's what View is; the viewer is for looking at a file.
     let viewer = args.iter().any(|a| a == "--viewer");
     if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || (path.is_none() && !viewer) || path.as_deref().is_some_and(|p| p.is_dir())) {
+        if one {
+            link::opening();
+        }
         if one && link::hand_over(path.as_deref()) {
             return;
         }

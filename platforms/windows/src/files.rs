@@ -1492,7 +1492,7 @@ impl Browser {
             link::SHOW => {
                 // Not in the middle of something, and not with nowhere to put it: the folder
                 // gets a window of its own then.
-                let full = self.tabs.len() >= self.tabs_fit() && !text.is_empty();
+                let full = self.tabs.len() + self.link_waiting.len() >= self.tabs_fit() && !text.is_empty();
                 if self.closing || self.pick.is_some() || full || self.sheet == Some(Sheet::Rename) || !unsafe { IsWindowEnabled(self.hwnd) }.as_bool() {
                     return 0;
                 }
@@ -1556,11 +1556,7 @@ impl Browser {
                 self.show_sheet(None);
             }
             let same = |a: &Path| a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'));
-            if !self.prefs.up && same(&self.dir) {
-                if name.is_some() {
-                    self.clear_filter();
-                }
-            } else {
+            if self.prefs.up || !same(&self.dir) {
                 // A program that asked Windows for this folder is waiting for a window on it
                 // to turn up, and only sees one join the list, not one that was on it go
                 // somewhere else.
@@ -1572,6 +1568,8 @@ impl Browser {
                 }
             }
             if let Some(name) = name {
+                // A search left in the tab could be hiding it.
+                self.clear_filter();
                 self.pick_out(&name);
             }
         }
@@ -4115,6 +4113,8 @@ impl Browser {
                 self.on_middle_click(x, y);
             }
             WM_MOUSEWHEEL => self.on_wheel(wp, lp),
+            // Not to another folder behind a sheet that's about this one.
+            WM_XBUTTONUP if self.sheet.is_some() => return Some(LRESULT(1)),
             WM_XBUTTONUP => {
                 self.act(if (wp.0 >> 16) & 0xFFFF == 1 { Act::Back } else { Act::Forward });
                 return Some(LRESULT(1));
@@ -4222,11 +4222,13 @@ impl Browser {
             WM_FOUND => self.on_found(),
             WM_LINKED => self.take_linked(),
             WM_JUMP => self.jump_learnt(),
-            WM_COPYDATA if crate::link::read(lp).is_some() => {
-                let (what, text) = crate::link::read(lp).unwrap_or_default();
-                // A picker is nobody's to open folders in or follow.
-                let mine = (what == crate::link::FOLDERS) == self.pick.is_some();
-                return Some(LRESULT(if mine { self.linked(what, text) } else { 0 }));
+            WM_COPYDATA => {
+                return Some(LRESULT(match crate::link::read(lp) {
+                    // A picker is nobody's to open folders in or follow.
+                    Some((what, text)) if (what == crate::link::FOLDERS) == self.pick.is_some() => self.linked(what, text),
+                    Some(_) => 0,
+                    None => self.search.copied(lp) as isize,
+                }));
             }
             // Folders may have been opened or closed while it was behind.
             WM_ACTIVATE => {
@@ -4237,7 +4239,6 @@ impl Browser {
                 }
                 return None;
             }
-            WM_COPYDATA => return Some(LRESULT(self.search.copied(lp) as isize)),
             WM_CHANGED => {
                 if wp.0 as u64 == self.generation {
                     unsafe {

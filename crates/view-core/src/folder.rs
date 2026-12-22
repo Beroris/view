@@ -147,20 +147,13 @@ impl Folder {
     }
 
     /// Take a fresh listing in the order the file browser has it: `order` is the files it lists,
-    /// which after a search can be in other folders too. If it lists the folder's files and not
-    /// a search's, any it hasn't got to yet go on the end; otherwise they're left out.
-    pub fn follow(&mut self, entries: Vec<Entry>, order: &[PathBuf], whole: bool, wanted: impl Fn(&str) -> bool, current: &Path, key: SortKey, descending: bool) {
+    /// which after a search can be in other folders too, and then `entries` has those as well.
+    /// If it lists the folder's files and not a search's, any it hasn't got to yet go on the
+    /// end; otherwise they're left out.
+    pub fn follow(&mut self, entries: Vec<Entry>, order: &[PathBuf], whole: bool, current: &Path, key: SortKey, descending: bool) {
         let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-        let home = current.parent().map(lower);
         let mut there: std::collections::HashMap<String, Entry> = entries.into_iter().map(|e| (lower(&e.path), e)).collect();
-        let mut out: Vec<Entry> = Vec::with_capacity(order.len());
-        for path in order {
-            if let Some(e) = there.remove(&lower(path)) {
-                out.push(e);
-            } else if path.parent().map(lower) != home && path.extension().and_then(|e| e.to_str()).is_some_and(&wanted) {
-                out.push(Entry::from_path(path));
-            }
-        }
+        let mut out: Vec<Entry> = order.iter().filter_map(|path| there.remove(&lower(path))).collect();
         let mut rest: Vec<Entry> = there.into_values().filter(|e| whole || same_path(&e.path, current)).collect();
         sort(&mut rest, key, descending);
         out.extend(rest);
@@ -325,11 +318,15 @@ mod tests {
         let scan = || vec![e("/x/a.jpg"), e("/x/b.jpg"), e("/x/c.jpg"), e("/x/new.jpg")];
         let listed = |f: &Folder| f.entries.iter().map(|e| e.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let mut f = Folder::default();
-        f.follow(scan(), &at(&["/x/c.jpg", "/x/notes.txt", "/x/a.jpg", "/x/b.jpg"]), true, |x| x == "jpg", Path::new("/x/a.jpg"), SortKey::Name, false);
+        f.follow(scan(), &at(&["/x/c.jpg", "/x/notes.txt", "/x/a.jpg", "/x/b.jpg"]), true, Path::new("/x/a.jpg"), SortKey::Name, false);
         assert_eq!(listed(&f), ["/x/c.jpg", "/x/a.jpg", "/x/b.jpg", "/x/new.jpg"]);
         assert_eq!(f.index, 1);
         // A search: only what it found, wherever that is.
-        f.follow(scan(), &at(&["/x/b.jpg", "/x/sub/d.jpg", "/x/sub/e.txt"]), false, |x| x == "jpg", Path::new("/x/b.jpg"), SortKey::Name, false);
+        let found = || scan().into_iter().chain([e("/x/sub/d.jpg")]).collect();
+        f.follow(found(), &at(&["/x/b.jpg", "/x/sub/d.jpg", "/x/sub/e.txt"]), false, Path::new("/x/b.jpg"), SortKey::Name, false);
         assert_eq!(listed(&f), ["/x/b.jpg", "/x/sub/d.jpg"]);
+        // Read again from the file in the other folder: the same files.
+        f.follow(found(), &at(&["/x/b.jpg", "/x/sub/d.jpg"]), false, Path::new("/x/sub/d.jpg"), SortKey::Name, false);
+        assert_eq!((listed(&f).len(), f.index), (2, 1));
     }
 }

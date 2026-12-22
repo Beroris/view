@@ -199,6 +199,7 @@ impl Browser {
                     }
                 }
                 Learnt::Typed(asked, found) if asked == self.jump.asked => {
+                    self.jump_changed();
                     self.jump.found = found;
                     self.jump.at = 0;
                     self.jump.waiting = false;
@@ -212,14 +213,30 @@ impl Browser {
         self.invalidate();
     }
 
+    /// The box has gone: whatever was still to happen in it won't.
+    pub(super) fn jump_drop(&mut self) {
+        self.jump.asked += 1;
+        self.jump.waiting = false;
+        self.jump.enter = None;
+        self.jump.files.clear();
+    }
+
+    /// What's listed has changed: until it's drawn, there are no rows for the mouse to press,
+    /// rather than the old ones standing for new folders.
+    fn jump_changed(&mut self) {
+        self.hits.retain(|(_, hit)| !matches!(hit, Hit::GoRow(_)));
+    }
+
     /// What's typed has changed: find what fits it.
     fn jump_find(&mut self) {
+        // An answer to what was typed before isn't wanted any more, whatever is typed now.
+        self.jump.asked += 1;
+        self.jump_changed();
         let text = self.jump.field.text();
         self.jump.at = 0;
         self.sheet_scroll = 0.0;
         self.jump.enter = None;
         if is_path(&text) {
-            self.jump.asked += 1;
             self.jump.waiting = true;
             let asked = self.jump.asked;
             return self.jump_learn(move || Learnt::Typed(asked, onward(&text)));

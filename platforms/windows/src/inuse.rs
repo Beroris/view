@@ -96,9 +96,15 @@ fn says(kept: &[(PathBuf, Vec<PathBuf>)], apps: &[String], done: &str) -> String
 /// is letting go of a file as it's deleted, and gets a moment to. Files on other computers are
 /// left for Windows to find out about: asking takes as long as doing.
 pub fn without(paths: Vec<PathBuf>, done: &str) -> (Vec<PathBuf>, Option<String>) {
+    without_in(paths, done, Duration::from_millis(300))
+}
+
+/// The same, with how long may go on looking. What isn't got to by then counts as free, and
+/// Windows finds out.
+fn without_in(paths: Vec<PathBuf>, done: &str, look: Duration) -> (Vec<PathBuf>, Option<String>) {
     let start = Instant::now();
     loop {
-        let until = Instant::now() + Duration::from_millis(300);
+        let until = Instant::now() + look;
         let (mut free, mut kept) = (Vec::new(), Vec::new());
         for path in &paths {
             let files = if Instant::now() > until || crate::fileops::remote(path) { Vec::new() } else { held_at(path, until) };
@@ -125,6 +131,11 @@ pub fn without(paths: Vec<PathBuf>, done: &str) -> (Vec<PathBuf>, Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With all the time it could want, however busy the PC is.
+    fn without(paths: Vec<PathBuf>, done: &str) -> (Vec<PathBuf>, Option<String>) {
+        without_in(paths, done, Duration::from_secs(20))
+    }
 
     #[test]
     fn a_file_in_use_is_kept_back_and_the_program_named() {

@@ -50,10 +50,33 @@ fn which() -> usize {
     })
 }
 
+/// Held by a View that's looking for a browser to hand a folder to, and on until its own can
+/// be found if there's none: several started at once then make one window between them.
+static OPENING: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Wait for another View that's starting, though not for long. To be called before looking
+/// for a browser, on the thread that will have the window.
+pub fn opening() {
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    let name = Wide::new(&format!("Local\\View.Opening.{:x}", which()));
+    unsafe {
+        if let Ok(mutex) = CreateMutexW(None, false, name.pcwstr()) {
+            if matches!(WaitForSingleObject(mutex, 2000), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                // Let go of by `mark`, or by Windows as this process ends.
+                OPENING.store(mutex.0 as isize, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub fn mark(hwnd: HWND, on: bool) {
     unsafe {
         if on {
             let _ = SetPropW(hwnd, MARK, Some(HANDLE(which() as *mut _)));
+            let mutex = OPENING.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if mutex != 0 {
+                let _ = windows::Win32::System::Threading::ReleaseMutex(HANDLE(mutex as *mut _));
+            }
         } else {
             let _ = RemovePropW(hwnd, MARK);
         }

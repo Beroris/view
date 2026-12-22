@@ -1663,6 +1663,11 @@ impl Browser {
         if sheet != Some(Sheet::Rename) {
             self.batch = None;
         }
+        // Put away, the box for choosing a folder sends nothing anywhere: not when a path
+        // that was still being looked up is found, either.
+        if sheet != Some(Sheet::Go) {
+            self.jump_drop();
+        }
         self.edit = None;
         self.hover = None;
         self.invalidate();
