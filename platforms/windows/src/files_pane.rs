@@ -26,6 +26,10 @@ const TRIES: u8 = 3;
 /// mouse with it, so a slow one costs only that.
 const PEEK_START: Duration = Duration::from_secs(3);
 const PEEK_WAIT: u32 = 120;
+/// The same for one that's known to be at it: it has heard, or its process was started for this
+/// window and is still running. And how soon one that hasn't heard is asked again.
+const PEEK_STUCK: Duration = Duration::from_secs(15);
+const PEEK_AGAIN: Duration = Duration::from_millis(400);
 /// The least time between one file and the next being sent to a preview, so that running
 /// through a folder doesn't open every file in it.
 const PACE: Duration = Duration::from_millis(100);
@@ -130,17 +134,38 @@ impl Browser {
         [row.checked_add(1), row.checked_sub(1)].into_iter().flatten().filter_map(|r| self.rows.get(r)).map(|&i| &self.items[i]).filter(|it| !it.dir && it.special.is_none() && it.path.parent() == path.parent()).map(|it| it.path.clone()).collect()
     }
 
+    /// The preview window has been asked for and hasn't been up yet.
+    fn peek_coming(&mut self) -> bool {
+        // It can have been up and gone between two looks at it.
+        self.peek_seen |= crate::spacebar::peek_seen_for(self.hwnd);
+        let owner = crate::spacebar::peek_owner();
+        // Another window has asked for something since: this one's isn't coming.
+        self.peek_seen |= self.peek_unheard.is_none() && owner.is_some_and(|w| w != self.hwnd);
+        let running = self.peek_child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        let limit = if running || owner == Some(self.hwnd) { PEEK_STUCK } else { PEEK_START };
+        !self.peek_seen && self.peeked.as_ref().is_some_and(|(_, at)| at.elapsed() < limit)
+    }
+
+    /// Ask for a file in the preview window, and note whether it's been heard.
+    fn peek_ask(&mut self, path: &Path) -> Option<std::process::Child> {
+        let asked = crate::spacebar::show(self.hwnd, path, &self.beside(path), PEEK_WAIT);
+        self.peek_unheard = asked.unheard.map(|number| (number, Instant::now()));
+        asked.child
+    }
+
     /// Space: the preview window comes up with the selected file, or goes if it's up.
     pub(super) fn peek_toggle(&mut self) {
+        let coming = self.peek_coming();
         match &self.peeked {
-            Some(_) if crate::spacebar::peek_visible() => {
+            Some(_) if crate::spacebar::peek_visible_for(self.hwnd) => {
                 self.peek_close();
             }
             // Asked for a moment ago and still on its way: a second press isn't a second one.
-            Some((_, at)) if at.elapsed() < PEEK_START => {}
+            Some(_) if coming => {}
             _ => match self.peek_target() {
                 Some(path) => {
-                    crate::spacebar::show(self.hwnd, &path, &self.beside(&path), PEEK_WAIT);
+                    self.peek_child = self.peek_ask(&path);
+                    self.peek_seen = false;
                     self.peeked = Some((path, Instant::now()));
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER_PEEK, 80, None);
@@ -151,34 +176,50 @@ impl Browser {
         }
     }
 
-    /// Take the preview window away, if this window put it up. Says whether it was up.
+    /// Take the preview window away, if this window put it up. Says whether it was up, or on its
+    /// way up.
     pub(super) fn peek_close(&mut self) -> bool {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
         }
-        let up = self.peeked.take().is_some() && crate::spacebar::peek_visible();
-        if up {
-            crate::spacebar::hide();
+        let coming = self.peek_coming();
+        let child = self.peek_child.take();
+        let up = self.peeked.take().is_some() && crate::spacebar::peek_visible_for(self.hwnd);
+        // One that never came up isn't to do so later, however long it's had. Started for this
+        // and with no window yet to be told through, nobody else can have asked it for anything.
+        if (up || !self.peek_seen) && !crate::spacebar::hide(self.hwnd) {
+            if let Some(mut child) = child {
+                let _ = child.kill();
+            }
         }
-        up
+        self.peek_seen = true;
+        self.peek_unheard = None;
+        up || coming
     }
 
     /// A few times a second while the preview window is up: it shows what's selected now, and
     /// once it's gone (closed from its own side, or by a click elsewhere) it's forgotten.
     pub(super) fn peek_follow(&mut self) {
-        let Some((shown, at)) = &self.peeked else {
-            self.peek_close();
-            return;
-        };
-        if !crate::spacebar::peek_visible() {
+        if let (Some((path, _)), Some((number, at))) = (&self.peeked, self.peek_unheard) {
+            if at.elapsed() >= PEEK_AGAIN {
+                let heard = crate::spacebar::show_again(self.hwnd, path, &self.beside(path), number, PEEK_WAIT);
+                self.peek_unheard = (!heard).then(|| (number, Instant::now()));
+            }
+        }
+        if !crate::spacebar::peek_visible_for(self.hwnd) {
             // Unless it's still on its way up.
-            if at.elapsed() >= PEEK_START {
+            if !self.peek_coming() {
                 self.peek_close();
             }
             return;
         }
+        let Some((shown, _)) = &self.peeked else {
+            self.peek_close();
+            return;
+        };
+        self.peek_seen = true;
         if let Some(path) = self.peek_target().filter(|path| path != shown) {
-            crate::spacebar::show(self.hwnd, &path, &self.beside(&path), PEEK_WAIT);
+            self.peek_ask(&path);
             self.peeked = Some((path, Instant::now()));
         }
     }
@@ -476,8 +517,12 @@ impl Browser {
         self.invalidate();
     }
 
-    /// The file that's showing has changed on the disk: show it afresh.
+    /// The file that's showing has changed on the disk: show it afresh, in the pane and in the
+    /// window Space brings up.
     pub(super) fn pane_again(&mut self) {
+        if let Some((path, _)) = self.peeked.clone().filter(|_| crate::spacebar::peek_visible_for(self.hwnd)) {
+            self.peek_ask(&path);
+        }
         (self.pane.showing, self.pane.told) = (None, None);
     }
 

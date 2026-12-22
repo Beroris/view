@@ -100,6 +100,10 @@ const TIMER_PANE: usize = 5;
 const TIMER_WATCH: usize = 6;
 /// While the preview window is up: keep it on what's selected, and notice when it's gone.
 const TIMER_PEEK: usize = 7;
+/// A file in view has changed: its thumbnail is made again once it's been left alone.
+const TIMER_THUMBS: usize = 8;
+/// Once, a little after the window opens: look for a new version of View.
+const TIMER_UPDATE: usize = 9;
 
 // Sizes in DIPs.
 const TABS: f32 = 38.0;
@@ -824,6 +828,7 @@ pub struct Browser {
     app_icons: AppIcons,
     /// The settings, while their tab is the one showing.
     prefs: more::Prefs,
+    update: crate::update::Updater,
     /// A menu the wheel put away, fading out, and how far down the list was when it did if
     /// the menu is to go with the list.
     fading: Option<(crate::popup::Fading, Option<f32>)>,
@@ -848,6 +853,11 @@ pub struct Browser {
     /// The preview window Space brings up, as it does over File Explorer: what it was last
     /// asked to show, and when. None once it's gone.
     peeked: Option<(PathBuf, Instant)>,
+    /// The preview process, if this window started it, and whether its window has been up.
+    peek_child: Option<std::process::Child>,
+    peek_seen: bool,
+    /// The number of what it was last asked for, if it hasn't said it got it, and when.
+    peek_unheard: Option<(u32, Instant)>,
     sizes: more::Sizes,
     /// What was last dragged out of this window, and when the drag ended.
     dragged: Option<(Vec<PathBuf>, Instant)>,
@@ -3783,6 +3793,20 @@ impl Browser {
                 }
                 TIMER_WATCH => self.pane_watch(),
                 TIMER_PEEK => self.peek_follow(),
+                TIMER_UPDATE => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
+                    }
+                    self.settings.check_updates = crate::update::wanted(self.settings.check_updates);
+                    self.update.start(self.hwnd, self.settings.check_updates);
+                    self.invalidate();
+                }
+                TIMER_THUMBS => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_THUMBS);
+                    }
+                    self.invalidate();
+                }
                 TIMER_RELIST => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_RELIST);
@@ -3821,6 +3845,7 @@ impl Browser {
                 }
                 _ => {}
             },
+            crate::update::WM_UPDATE => self.update_news(wp.0),
             WM_DROPFILES => self.on_drop(HDROP(wp.0 as *mut _)),
             WM_SETTINGCHANGE => {
                 self.motion = motion_wanted();
@@ -3868,6 +3893,10 @@ impl Browser {
                 self.save();
                 self.pick_closing();
                 self.peek_close();
+                // A new version that's downloaded goes in as the last View window closes.
+                if self.pick.is_none() && crate::update::wanted(self.settings.check_updates) {
+                    self.update.install_on_close(self.hwnd);
+                }
                 if !self.pane_end() {
                     // A viewer is still there, and taking this window away would wait on its
                     // window inside this one. Everything is saved: the process just ends, and
@@ -4071,6 +4100,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         handlers: Vec::new(),
         app_icons: AppIcons::default(),
         prefs: more::Prefs::default(),
+        update: crate::update::Updater::new(),
         fading: None,
         sheet: None,
         sheet_scroll: 0.0,
@@ -4083,6 +4113,9 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         shell: None,
         pane: pane::Pane::default(),
         peeked: None,
+        peek_child: None,
+        peek_seen: true,
+        peek_unheard: None,
         sizes: more::Sizes::default(),
         dragged: None,
         palette,
@@ -4196,6 +4229,15 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         }
     }
     util::trace("files: window shown");
+    if b.pick.is_none() {
+        if std::env::args().any(|a| a == crate::update::UPDATED_ARG) {
+            b.say(&format!("View is updated to {}", crate::update::CURRENT));
+        }
+        // Well after the window and its files are up, so looking costs the start nothing.
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_UPDATE, 3000, None);
+        }
+    }
 
     let mut msg = MSG::default();
     unsafe {

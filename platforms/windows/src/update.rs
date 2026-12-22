@@ -1,6 +1,7 @@
 //! New versions of View, from its releases on GitHub.
 //!
-//! View looks a few seconds after a window opens, at most once a day (Options has the switch).
+//! View looks a few seconds after a window opens, at most once a day (the viewer's Options and
+//! the file browser's settings have the switch).
 //! A newer version downloads in the background and is checked against the size and SHA-256
 //! GitHub lists for it. Then it installs itself when View is closed, or straight away from the
 //! menu, which opens the same file again in the new version:
@@ -13,7 +14,8 @@
 //!
 //! The check asks GitHub for the latest release and nothing else, with no cookies and no Windows
 //! sign-in. Downloads come only from github.com. Network work runs on a thread of its own, which
-//! posts what it found to the window. The Space preview never looks: only View's own window does.
+//! posts what it found to the window. The Space preview never looks, nor does a dialog shown for
+//! another program: only View's own windows do, the viewer's and the file browser's.
 
 use crate::util;
 use std::path::{Path, PathBuf};
@@ -212,8 +214,9 @@ impl Updater {
     }
 
     /// Installs the downloaded version now, and has it open `reopen` again. Setup closes this
-    /// View; for the portable copy, `Ok(true)` says this one should close itself.
-    pub fn install_now(&mut self, reopen: Option<&Path>) -> Result<bool, String> {
+    /// View; for the portable copy, `Ok(true)` says this one should close itself. `files` has the
+    /// file browser open again rather than the viewer, `reopen` being its folder.
+    pub fn install_now(&mut self, reopen: Option<&Path>, files: bool) -> Result<bool, String> {
         let (Phase::Ready(version), Some(file)) = (&self.phase, &self.file) else {
             return Err("There's no update downloaded to install".into());
         };
@@ -222,6 +225,9 @@ impl Updater {
             Kind::Installed => {
                 let mut setup = std::process::Command::new(&file);
                 setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/REOPEN=1"]);
+                if files {
+                    setup.arg("/REOPENBROWSER=1");
+                }
                 if let Some(path) = reopen {
                     setup.arg(format!("/REOPENFILE={}", path.display()));
                 }
@@ -231,6 +237,9 @@ impl Updater {
                 swap_in(&exe, &file)?;
                 let mut new = std::process::Command::new(&exe);
                 new.arg(UPDATED_ARG);
+                if files {
+                    new.arg("--files");
+                }
                 if let Some(path) = reopen {
                     new.arg(path);
                 }
@@ -252,7 +261,16 @@ impl Updater {
     /// View's window is closing: what's downloaded goes in now, with nothing shown. Not while
     /// another View window is open, since Setup would close that too.
     pub fn install_on_close(&mut self, closing: HWND) {
-        let (Phase::Ready(_), Some(file)) = (&self.phase, &self.file) else { return };
+        let file = match (&self.phase, &self.file) {
+            (Phase::Ready(_), Some(file)) => file.clone(),
+            // Another window may have downloaded one since this one looked, and left it for
+            // whichever closes last.
+            (Phase::Idle | Phase::UpToDate, _) => match waiting(self.kind) {
+                Some((_, file)) => file,
+                None => return,
+            },
+            _ => return,
+        };
         match self.kind {
             Kind::Installed => {
                 if !another_window(closing) {
@@ -261,7 +279,7 @@ impl Updater {
             }
             Kind::Portable => {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = swap_in(&exe, file);
+                    let _ = swap_in(&exe, &file);
                 }
             }
             Kind::Other => {}
@@ -286,19 +304,70 @@ impl Updater {
             Phase::Idle | Phase::UpToDate | Phase::Failed(_) => ("Check for updates".into(), true),
         }
     }
-}
 
-/// Whether a View window other than `this` is open.
-fn another_window(this: HWND) -> bool {
-    let class = util::Wide::new(crate::app::CLASS);
-    let mut after = None;
-    loop {
-        match unsafe { FindWindowExW(None, after, class.pcwstr(), None) } {
-            Ok(found) if found != this => return true,
-            Ok(found) => after = Some(found),
-            Err(_) => return false,
+    /// The button in the file browser's settings: what it says, and whether it can be pressed.
+    pub fn button(&self) -> (&'static str, bool) {
+        match &self.phase {
+            Phase::Ready(_) => ("Install now", true),
+            Phase::Available(_) => ("Open its page", true),
+            Phase::Downloading(_) => ("Downloading\u{2026}", false),
+            Phase::Installing(_) => ("Installing\u{2026}", false),
+            Phase::Checking => ("Checking\u{2026}", false),
+            Phase::Idle | Phase::UpToDate | Phase::Failed(_) => ("Check for updates", true),
         }
     }
+
+    /// What the file browser's settings say beside that button.
+    pub fn status(&self) -> String {
+        match &self.phase {
+            Phase::Idle => "See if there's a newer version.".into(),
+            Phase::Checking => "Looking for a newer version\u{2026}".into(),
+            Phase::UpToDate => "This is the newest version.".into(),
+            Phase::Downloading(version) => format!("Downloading View {version}\u{2026}"),
+            Phase::Ready(version) => format!("View {version} is ready. View closes to install it, then opens again."),
+            Phase::Available(version) => format!("View {version} is out. This copy can't install it itself."),
+            Phase::Installing(version) => format!("Installing View {version}\u{2026}"),
+            Phase::Failed(error) => error.clone(),
+        }
+    }
+
+    /// The version that's out, where this copy can only point to its page.
+    pub fn elsewhere(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Available(version) => Some(version),
+            _ => None,
+        }
+    }
+}
+
+/// Whether View is to update by itself, as saved now: another window may have changed it since
+/// this one read its settings. `known` is what this one read, for when the file can't be.
+pub fn wanted(known: bool) -> bool {
+    view_core::settings::Settings::saved(&util::settings_file()).map_or(known, |saved| saved.check_updates)
+}
+
+/// Saves that switch by itself, there and then, leaving everything else as it's saved.
+pub fn want(on: bool) -> bool {
+    let file = util::settings_file();
+    let Some(mut saved) = view_core::settings::Settings::saved(&file) else { return false };
+    saved.check_updates = on;
+    saved.save(&file).is_ok()
+}
+
+/// Whether a View window other than `this` is open: a viewer, a file in a window of its own, or
+/// the file browser, as itself or as another program's dialog.
+fn another_window(this: HWND) -> bool {
+    [crate::app::CLASS, crate::app::FILE_CLASS, crate::files::CLASS].iter().any(|class| {
+        let class = util::Wide::new(class);
+        let mut after = None;
+        loop {
+            match unsafe { FindWindowExW(None, after, class.pcwstr(), None) } {
+                Ok(found) if found != this => return true,
+                Ok(found) => after = Some(found),
+                Err(_) => return false,
+            }
+        }
+    })
 }
 
 // --- When it last looked ---------------------------------------------------------------------
@@ -595,7 +664,29 @@ mod tests {
         updater.phase = Phase::Ready("9.0.0".into());
         assert_eq!(updater.menu_item(), ("Install View 9.0.0 now".to_string(), true));
         // Ready, but with no file there's nothing to run.
-        assert!(updater.install_now(None).is_err());
+        assert!(updater.install_now(None, false).is_err());
+    }
+
+    #[test]
+    fn the_settings_button_can_be_pressed_only_when_there_is_something_to_do() {
+        let mut updater = Updater { kind: Kind::Installed, phase: Phase::Idle, asked: false, file: None, page: String::new() };
+        let version = || "9.0.0".to_string();
+        for (phase, says, can) in [
+            (Phase::Idle, "Check for updates", true),
+            (Phase::Checking, "Checking\u{2026}", false),
+            (Phase::UpToDate, "Check for updates", true),
+            (Phase::Downloading(version()), "Downloading\u{2026}", false),
+            (Phase::Ready(version()), "Install now", true),
+            (Phase::Available(version()), "Open its page", true),
+            (Phase::Installing(version()), "Installing\u{2026}", false),
+            (Phase::Failed("No connection".into()), "Check for updates", true),
+        ] {
+            updater.phase = phase;
+            assert_eq!(updater.button(), (says, can));
+            assert_eq!(updater.menu_item().1, can);
+            assert!(!updater.status().is_empty());
+        }
+        assert_eq!(updater.status(), "No connection");
     }
 
     /// Asks GitHub for real, and downloads and checks the latest release's portable exe. Run by

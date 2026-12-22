@@ -152,7 +152,8 @@ begin
   Result := (not WizardSilent()) or (Pos('dialogs', Lowercase(ExpandConstant('{param:TASKS|}') + ExpandConstant('{param:MERGETASKS|}'))) > 0);
 end;
 
-{ View's own updater passes /REOPEN=1, and /REOPENFILE= with the file that was open. }
+{ View's own updater passes /REOPEN=1, and /REOPENFILE= with the file that was open; from the
+  file browser, /REOPENBROWSER=1 too, and the file is its folder. }
 function Reopening(): Boolean;
 begin
   Result := ExpandConstant('{param:REOPEN|0}') = '1';
@@ -163,7 +164,12 @@ var
   OpenFile: String;
 begin
   Result := '--updated';
+  if ExpandConstant('{param:REOPENBROWSER|0}') = '1' then
+    Result := Result + ' --files';
   OpenFile := ExpandConstant('{param:REOPENFILE|}');
+  { A drive ends in a backslash, which would take the quote after it for part of the name. }
+  if Copy(OpenFile, Length(OpenFile), 1) = '\' then
+    OpenFile := OpenFile + '\';
   if OpenFile <> '' then
     Result := Result + ' "' + OpenFile + '"';
 end;

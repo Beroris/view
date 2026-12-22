@@ -24,6 +24,15 @@ pub const CLASS: &str = "View.SpacePreview";
 pub const PEEK_CLASS: &str = "View.Peek";
 /// Sent to the preview window to hide it.
 pub const WM_PEEK_HIDE: u32 = WM_APP + 20;
+/// Sent with it, in the low byte: only if it's showing something for the window that's given.
+/// Above it is the number of the last thing that window's program asked to be shown.
+pub const PEEK_HIDE_FOR: isize = 2;
+/// Set on the preview window to the window it was last asked to show something for, and, once
+/// it has been up with it, to the same again.
+pub const FOR_PROP: windows::core::PCWSTR = w!("View.For");
+pub const SEEN_PROP: windows::core::PCWSTR = w!("View.Seen");
+/// How many times this program has asked for something to be shown.
+static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Sent to the preview window to copy the text selected in it.
 pub const WM_PEEK_COPY: u32 = WM_APP + 21;
 /// Set on the preview window while it has text selected: then Ctrl+C in Explorer copies that.
@@ -126,6 +135,27 @@ fn peek_with(prop: windows::core::PCWSTR) -> Option<HWND> {
 
 pub(crate) fn peek_visible() -> bool {
     peek_window().is_some_and(|h| unsafe { IsWindowVisible(h) }.as_bool())
+}
+
+/// The preview window is up, and with something `anchor` asked for.
+pub(crate) fn peek_visible_for(anchor: HWND) -> bool {
+    peek_window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && GetPropW(h, FOR_PROP).0 == anchor.0 })
+}
+
+/// The window the preview was last asked to show something for, once it has heard.
+pub(crate) fn peek_owner() -> Option<HWND> {
+    peek_window().map(|h| HWND(unsafe { GetPropW(h, FOR_PROP) }.0)).filter(|h| !h.is_invalid())
+}
+
+/// It has been up with the last thing `anchor` asked for, if it isn't now.
+pub(crate) fn peek_seen_for(anchor: HWND) -> bool {
+    peek_window().is_some_and(|h| unsafe { GetPropW(h, SEEN_PROP).0 == anchor.0 })
+}
+
+/// Whether what the preview was `last` asked to show, by which window and with what number, is
+/// newer than a hide from that window: a hide is posted, so one can be overtaken.
+pub(crate) fn overtaken(last: Option<(isize, u32)>, anchor: isize, number: u32) -> bool {
+    last.is_some_and(|(by, shown)| by == anchor && shown.wrapping_sub(number) as i32 > 0)
 }
 
 fn post(msg: u32, wp: usize) {
@@ -342,13 +372,12 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
-/// Take the preview window away, if it's up.
-pub(crate) fn hide() {
-    if let Some(peek) = peek_window() {
-        unsafe {
-            let _ = PostMessageW(Some(peek), WM_PEEK_HIDE, WPARAM(0), LPARAM(0));
-        }
-    }
+/// Take the preview window away, or stop it coming up, if what it was last asked to show was
+/// for `anchor`. False if there's no such window yet.
+pub(crate) fn hide(anchor: HWND) -> bool {
+    let Some(peek) = peek_window() else { return false };
+    let number = ASKED.load(Ordering::Relaxed);
+    unsafe { PostMessageW(Some(peek), WM_PEEK_HIDE, WPARAM(anchor.0 as usize), LPARAM(PEEK_HIDE_FOR | (number as isize) << 8)) }.is_ok()
 }
 
 /// What a preview is sent to have it show `path`: the window it's for, the file, a number if
@@ -362,23 +391,48 @@ pub(crate) fn request(anchor: HWND, path: &std::path::Path, seq: Option<u32>, be
     text.encode_utf16().collect()
 }
 
+/// What came of asking for something to be shown.
+pub(crate) struct Asked {
+    /// The process, if one was started for it.
+    pub child: Option<std::process::Child>,
+    /// The number it went under, if the preview was too busy to say it had got it. Windows may
+    /// never hand it over then: it's to be sent again with `show_again`.
+    pub unheard: Option<u32>,
+}
+
 /// Show `path` in the preview window, starting the preview process if it isn't running.
 /// `anchor` is the window it's shown over, and `wait` how many milliseconds a preview that's
-/// busy is waited on: it still gets what it was sent. `beside` is what may be asked for next.
-pub(crate) fn show(anchor: HWND, path: &std::path::Path, beside: &[PathBuf], wait: u32) {
+/// busy is waited on. `beside` is what may be asked for next.
+pub(crate) fn show(anchor: HWND, path: &std::path::Path, beside: &[PathBuf], wait: u32) -> Asked {
     trace(&format!("space: {}", path.display()));
+    let number = ASKED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if let Some(peek) = peek_window() {
-        let text = request(anchor, path, None, beside);
-        let data = COPYDATASTRUCT { dwData: COPY_SHOW, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
-        unsafe {
-            let host = HWND(HOST.load(Ordering::Acquire) as *mut _);
-            let mut result = 0usize;
-            let _ = SendMessageTimeoutW(peek, WM_COPYDATA, WPARAM(host.0 as usize), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, wait, Some(&mut result));
+        // Nobody's yet, and yet to be up with this one, however long it takes to hear of it.
+        if !unsafe { IsWindowVisible(peek) }.as_bool() {
+            unsafe {
+                let _ = RemovePropW(peek, SEEN_PROP);
+                let _ = RemovePropW(peek, FOR_PROP);
+            }
         }
-        return;
+        return Asked { child: None, unheard: (!show_again(anchor, path, beside, number, wait)).then_some(number) };
     }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let _ = std::process::Command::new(exe).arg("--peek").arg((anchor.0 as isize).to_string()).arg(path).args(beside.iter().filter(|p| p.to_str().is_some())).spawn();
+    let child = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--peek").arg((anchor.0 as isize).to_string()).arg(path).args(beside.iter().filter(|p| p.to_str().is_some())).spawn()).ok();
+    Asked { child, unheard: None }
+}
+
+/// Send the preview what `show` did, under the same number, so that it's opened once however
+/// many of them arrive. True once it has it, or there's no preview left to have it.
+pub(crate) fn show_again(anchor: HWND, path: &std::path::Path, beside: &[PathBuf], number: u32, wait: u32) -> bool {
+    let Some(peek) = peek_window() else { return true };
+    let text = request(anchor, path, Some(number), beside);
+    let data = COPYDATASTRUCT { dwData: COPY_SHOW, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+    let host = HWND(HOST.load(Ordering::Acquire) as *mut _);
+    let mut result = 0usize;
+    let heard = unsafe { SendMessageTimeoutW(peek, WM_COPYDATA, WPARAM(host.0 as usize), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, wait, Some(&mut result)) }.0 != 0;
+    if !heard {
+        trace(&format!("space: number {number} not heard"));
+    }
+    heard
 }
 
 /// The Run-key value that starts the helper when the user signs in.
@@ -425,5 +479,19 @@ pub fn set_enabled(on: bool) -> bool {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hide_only_counts_against_what_came_before_it() {
+        assert!(!overtaken(None, 1, 0)); // started with its file, and asked for nothing since
+        assert!(!overtaken(Some((1, 5)), 1, 5));
+        assert!(overtaken(Some((1, 6)), 1, 5));
+        assert!(overtaken(Some((1, 0)), 1, u32::MAX)); // the numbers go round
+        assert!(!overtaken(Some((2, 6)), 1, 5)); // another window's have nothing to do with it
     }
 }

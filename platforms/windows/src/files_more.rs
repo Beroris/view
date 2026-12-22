@@ -107,6 +107,8 @@ pub enum Opt {
     Folders,
     /// Other programs' Open and Save dialogs are shown by View.
     Dialogs,
+    /// New versions download and go in by themselves.
+    AutoUpdate,
 }
 
 /// One of the settings with several answers, picked from a list.
@@ -125,6 +127,8 @@ pub enum Choice {
 pub enum Push {
     /// Drop every folder's own view.
     ForgetViews,
+    /// Look for a new version of View, or install the one that's come.
+    Update,
 }
 
 /// What a settings row has at its right-hand end.
@@ -132,7 +136,7 @@ pub enum Push {
 pub enum Ctl {
     Switch(Opt),
     Choice(Choice),
-    /// A button, and what it says.
+    /// A button, and what it says (see `push_says` for one that depends on how things stand).
     Push(Push, &'static str),
 }
 
@@ -206,6 +210,17 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
         )],
     ),
     ("Search", '\u{E721}', &[("Searching", &[(Ctl::Switch(Opt::Everything), "Search with Everything when it's running", "View's own search covers what Everything doesn't.")])]),
+    (
+        "Updates",
+        '\u{E895}',
+        &[(
+            "New versions",
+            &[
+                (Ctl::Push(Push::Update, "Check for updates"), concat!("View ", env!("CARGO_PKG_VERSION")), ""),
+                (Ctl::Switch(Opt::AutoUpdate), "Update automatically", "Looks once a day, and installs when you close View."),
+            ],
+        )],
+    ),
     ("Keyboard", '\u{E765}', &[]),
 ];
 
@@ -1056,6 +1071,7 @@ impl Browser {
     pub(super) fn can_push(&self, p: Push) -> bool {
         match p {
             Push::ForgetViews => !self.settings.files.folders.is_empty(),
+            Push::Update => self.update.button().1,
         }
     }
 
@@ -1069,7 +1085,56 @@ impl Browser {
                 self.save();
                 self.say("Every folder opens the usual way again");
             }
+            // The row says how it's going, so there's nothing more to say here.
+            Push::Update => {
+                if let crate::update::Press::Install = self.update.press(self.hwnd) {
+                    self.install_update();
+                }
+                self.invalidate();
+            }
         }
+    }
+
+    /// What a row's button says, where that depends on how things stand.
+    pub(super) fn push_says(&self, p: Push, says: &'static str) -> &'static str {
+        match p {
+            Push::Update => self.update.button().0,
+            Push::ForgetViews => says,
+        }
+    }
+
+    /// Put the new version in now, and have it open the browser again on the folder beside the
+    /// settings.
+    fn install_update(&mut self) {
+        // Closing would stop a copy half way.
+        if !self.inflight.is_empty() {
+            return self.say("Files are still being copied or moved. Try again when that's done.");
+        }
+        self.save();
+        let folder = |t: &Tab| (!t.settings && !fileops::is_home(&t.dir) && !t.dir.as_os_str().is_empty()).then(|| t.dir.clone());
+        let reopen = if self.prefs.up { self.tabs[..self.tab].iter().rev().chain(&self.tabs[self.tab..]).find_map(folder) } else { Some(self.dir.clone()).filter(|d| !fileops::is_home(d)) };
+        match self.update.install_now(reopen.as_deref(), true) {
+            // The portable copy has started its new version: this one goes.
+            Ok(true) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            // Setup closes this window itself, in a moment.
+            Ok(false) => {}
+            Err(error) => self.say(&error),
+        }
+    }
+
+    /// News of a new version. The Updates page shows it as it comes; anywhere else it's said.
+    pub(super) fn update_news(&mut self, news: usize) {
+        let line = self.update.on_message(news);
+        let there = self.prefs.up && page_rows(self.prefs.page).any(|(ctl, ..)| matches!(ctl, Ctl::Push(Push::Update, _)));
+        if let Some(line) = line.filter(|_| !there) {
+            match self.update.elsewhere().map(str::to_string) {
+                Some(version) => self.say(&format!("View {version} is out. Settings has it, under Updates.")),
+                None => self.say(&line),
+            }
+        }
+        self.invalidate();
     }
 
     /// What a row says under its name, where that depends on how things stand.
@@ -1080,6 +1145,7 @@ impl Browser {
                 1 => "1 folder has a view of its own.".into(),
                 n => format!("{n} folders have a view of their own.").into(),
             },
+            Ctl::Push(Push::Update, _) => self.update.status().into(),
             _ => hint.into(),
         }
     }
@@ -1181,6 +1247,7 @@ impl Browser {
             Opt::Preview => f.preview,
             Opt::Folders => self.folders_ours,
             Opt::Dialogs => self.dialogs_ours,
+            Opt::AutoUpdate => self.settings.check_updates,
         }
     }
 
@@ -1206,6 +1273,14 @@ impl Browser {
                 self.say("Windows wouldn't let View take the dialogs");
             }
             self.dialogs_ours = crate::filetypes::dialogs_ours();
+            return self.invalidate();
+        }
+        // This one is the viewer's as well as the browser's.
+        if o == Opt::AutoUpdate {
+            if !crate::update::want(on) {
+                return self.say("Couldn't save that. Try again.");
+            }
+            self.settings.check_updates = on;
             return self.invalidate();
         }
         let f = &mut self.settings.files;
@@ -1244,7 +1319,7 @@ impl Browser {
             Opt::ShowType => f.show_type = on,
             Opt::ShowSize => f.show_size = on,
             Opt::Preview => f.preview = on,
-            Opt::Folders | Opt::Dialogs => {}
+            Opt::Folders | Opt::Dialogs | Opt::AutoUpdate => {}
         }
         // What's set in the settings is kept there and then, not only when the window
         // closes: it would be lost if the window never got to.
