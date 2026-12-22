@@ -318,6 +318,8 @@ impl Browser {
         loop {
             let gone = going.iter_mut().all(|child| matches!(child.try_wait(), Ok(Some(_))));
             if gone || since.elapsed() >= Duration::from_millis(400) {
+                // Still known of, for a window that has work to finish before it goes.
+                self.pane.closing.extend(going.into_iter().filter_map(|mut child| (!matches!(child.try_wait(), Ok(Some(_)))).then_some((child, since))));
                 return gone;
             }
             std::thread::sleep(Duration::from_millis(10));

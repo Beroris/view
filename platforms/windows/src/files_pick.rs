@@ -137,11 +137,13 @@ pub struct Request {
     pub must_exist: bool,
     /// Where the answer goes.
     pub out: PathBuf,
+    /// What to set when the program needn't wait any longer, if it's listening for that.
+    pub free: String,
 }
 
 impl Request {
     pub fn parse(text: &str) -> Option<Request> {
-        let mut r = Request { mode: Mode::Open, multi: false, owner: 0, app: String::new(), title: String::new(), ok: String::new(), label: String::new(), name: String::new(), ext: String::new(), folder: None, fallback: None, filters: Vec::new(), kind: 0, overwrite: false, must_exist: false, out: PathBuf::new() };
+        let mut r = Request { free: String::new(), mode: Mode::Open, multi: false, owner: 0, app: String::new(), title: String::new(), ok: String::new(), label: String::new(), name: String::new(), ext: String::new(), folder: None, fallback: None, filters: Vec::new(), kind: 0, overwrite: false, must_exist: false, out: PathBuf::new() };
         let mut version = 0;
         for line in text.lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
@@ -173,6 +175,7 @@ impl Request {
                     }
                 }
                 "out" => r.out = PathBuf::from(value),
+                "free" => r.free = value.to_string(),
                 _ => {}
             }
         }
@@ -331,6 +334,21 @@ impl Pick {
             return true;
         }
         self.req.mode != Mode::Folder && self.req.filters.get(self.kind).is_none_or(|f| f.takes(it))
+    }
+
+    /// Tell the program the dialog is over while this process stays on to finish its work.
+    /// It goes by whether there's an answer.
+    pub fn release(&self) {
+        use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+        if self.req.free.is_empty() {
+            return;
+        }
+        unsafe {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, Wide::new(&self.req.free).pcwstr()) {
+                let _ = SetEvent(event);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
     }
 
     /// What the process ends with: 0 for something picked, 1 for nothing, 2 for a failure.

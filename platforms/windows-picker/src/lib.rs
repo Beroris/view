@@ -326,6 +326,13 @@ impl State {
         say("fallback", &unsafe { self.real.GetFolder() }.ok().and_then(|f| path_of(&f)).unwrap_or_default());
         say("name", &name);
         say("out", &answer.to_string_lossy());
+        // Set by View if it's done with here but has a copy, say, to finish before it ends.
+        let free_name = format!("Local\\View.Pick.{stamp}");
+        let free = unsafe { CreateEventW(None, true, false, PCWSTR(wide(&free_name).as_ptr())) }.unwrap_or_default();
+        if !free.is_invalid() {
+            say("free", &free_name);
+        }
+        let _free = Closing(free);
         if std::fs::write(&request, ask).is_err() {
             return Asked::Unable;
         }
@@ -348,7 +355,7 @@ impl State {
             }
         }
         self.child.set(started.hProcess.0 as isize);
-        let waited = wait(started.hProcess, started.dwProcessId);
+        let waited = wait(started.hProcess, free, started.dwProcessId);
         self.child.set(0);
         let mut code = 2u32;
         unsafe {
@@ -370,6 +377,9 @@ impl State {
             return Asked::Unable;
         }
         let answered = std::fs::read_to_string(&answer).unwrap_or_default();
+        if matches!(waited, Waited::Freed) {
+            code = if answered.is_empty() { 1 } else { 0 };
+        }
         let _ = std::fs::remove_file(&request);
         let _ = std::fs::remove_file(&answer);
         if let Some(hr) = self.closed.take() {
@@ -407,10 +417,25 @@ impl State {
     }
 }
 
+/// A handle, closed when it's done with.
+struct Closing(HANDLE);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// How waiting for View ended.
 enum Waited {
     /// View closed, having been answered or not.
     Closed,
+    /// View's window closed, and the process has work of its own to finish.
+    Freed,
     /// The program was told to quit meanwhile.
     Quit,
     /// View never put a window up.
@@ -424,13 +449,19 @@ const PATIENCE_MS: u64 = 15_000;
 
 /// Wait for View to finish, letting the program's own messages through meanwhile so that it
 /// goes on drawing itself.
-fn wait(process: HANDLE, pid: u32) -> Waited {
+fn wait(process: HANDLE, free: HANDLE, pid: u32) -> Waited {
+    let both = [process, free];
+    let handles = if free.is_invalid() { &both[..1] } else { &both[..] };
+    let messages = WAIT_EVENT(WAIT_OBJECT_0.0 + handles.len() as u32);
     let started = unsafe { GetTickCount64() };
     let mut up = false;
     loop {
-        let woken = unsafe { MsgWaitForMultipleObjects(Some(&[process]), false, if up { INFINITE } else { 250 }, QS_ALLINPUT) };
+        let woken = unsafe { MsgWaitForMultipleObjects(Some(handles), false, if up { INFINITE } else { 250 }, QS_ALLINPUT) };
         if woken == WAIT_OBJECT_0 || woken == WAIT_FAILED {
             return Waited::Closed;
+        }
+        if woken != messages && woken != WAIT_TIMEOUT {
+            return Waited::Freed;
         }
         let mut msg = MSG::default();
         while woken != WAIT_TIMEOUT && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {

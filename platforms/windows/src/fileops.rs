@@ -1,8 +1,10 @@
 //! What the file browser asks of Windows: the user's folders and drives, the icon and name of a
-//! kind of file, and copying, moving, deleting and dragging files. Copies, moves and deletes go
-//! through the shell, so they show Windows' own progress and questions, land in the Recycle Bin,
-//! and can be undone from File Explorer.
+//! kind of file, and copying, moving, deleting and dragging files. Moves and deletes go through
+//! the shell, so they show Windows' own progress and questions, land in the Recycle Bin, and can
+//! be undone from File Explorer. So do the copies that need a question answered; the rest are
+//! View's own (see `copying`).
 
+use crate::copying::{End, Progress};
 use crate::util::{Wide, from_wide, wide_path};
 use std::path::{Path, PathBuf};
 use view_core::picture::Bitmap;
@@ -437,21 +439,47 @@ fn path_list(paths: &[PathBuf]) -> Vec<u16> {
     out
 }
 
-/// What `done` is posted with when a zip has been made or an archive extracted: the window
-/// may have been told what to select once it's there.
-pub const MADE: usize = usize::MAX;
-
 /// Something to do around a copy, move or delete, on its own thread rather than the window's:
 /// it's called before the work starts, and what it gives back is called once the work is over.
 /// It's how what the work did is found out, for Ctrl+Z, without the window waiting on a disk.
-pub type After = Box<dyn FnOnce() + Send>;
+/// The second is handed what View's own copying made, which is known exactly, and which of the
+/// things sent Windows was given instead.
+pub type After = Box<dyn FnOnce(Vec<PathBuf>, Vec<PathBuf>) + Send>;
 pub type Around = Box<dyn FnOnce() -> After + Send>;
 
-/// Copy or move files into a folder, on a thread of its own so the window stays live while
-/// Windows shows its progress. `done` is posted to the window when it's over, either way, with
+/// How Windows got on with what it was given.
+#[derive(Clone, Copy, PartialEq)]
+enum Went {
+    All,
+    /// Some of it was skipped, or couldn't be done.
+    Some,
+    /// The user stopped it.
+    Cancelled,
+}
+
+/// Have Windows copy or move files, with its own progress and questions. With `each`, every one
+/// has a place of its own to go to; otherwise they all go into the one folder.
+fn by_windows(owner: isize, moving: bool, from: &[PathBuf], to: &[PathBuf], each: bool, flags: FILEOPERATION_FLAGS) -> Went {
+    let (from, to) = (path_list(from), path_list(to));
+    let flags = if each { flags | FOF_MULTIDESTFILES | FOF_NOCONFIRMMKDIR } else { flags };
+    let mut op = SHFILEOPSTRUCTW { hwnd: HWND(owner as *mut _), wFunc: if moving { FO_MOVE } else { FO_COPY }, pFrom: PCWSTR(from.as_ptr()), pTo: PCWSTR(to.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        // Cancelled is one of two numbers: today's, and the one from the days of old.
+        match SHFileOperationW(&mut op) {
+            0 if !op.fAnyOperationsAborted.as_bool() => Went::All,
+            1223 | 0x75 => Went::Cancelled,
+            _ => Went::Some,
+        }
+    }
+}
+
+/// Copy or move files into a folder, on a thread of its own so the window stays live. A copy is
+/// View's own as far as it can be, and `progress` says how it's going; the rest, and every move,
+/// is Windows', which shows its own. `done` is posted to the window when it's over, either way, with
 /// `token` to say which piece of work it was. False if there was nothing to do or it couldn't
 /// be started, and so nothing will be posted.
-pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, done: u32, token: usize, around: Option<Around>) -> bool {
+pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, progress: std::sync::Arc<Progress>, done: u32, token: usize, around: Option<Around>) -> bool {
     if sources.is_empty() {
         return false;
     }
@@ -463,18 +491,51 @@ pub fn transfer(hwnd: HWND, sources: Vec<PathBuf>, into: PathBuf, moving: bool, 
     let owner = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("files".into()).spawn(move || {
         let after = around.map(|before| before());
-        let from = path_list(&sources);
-        let to = path_list(std::slice::from_ref(&into));
         let mut flags = FOF_ALLOWUNDO;
         if same_folder {
             flags |= FOF_RENAMEONCOLLISION;
         }
-        let mut op = SHFILEOPSTRUCTW { hwnd: HWND(owner as *mut _), wFunc: if moving { FO_MOVE } else { FO_COPY }, pFrom: PCWSTR(from.as_ptr()), pTo: PCWSTR(to.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
+        let into = std::slice::from_ref(&into);
+        let mut made = Vec::new();
+        let mut windows = Vec::new();
+        if moving {
+            // Any that a program has open can't go: they're left, and it's said which has them.
+            let (free, note) = crate::inuse::without(sources, "moved");
+            if let Some(note) = note {
+                *NOTE.lock().unwrap() = Some((note, true));
+            }
+            if !free.is_empty() {
+                by_windows(owner, true, &free, into, false, flags);
+            }
+        } else {
+            let copied = crate::copying::copy(&sources, &into[0], &progress);
+            made = copied.made;
+            windows = copied.left;
+            match copied.end {
+                End::Done => {
+                    progress.handed_over.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut went = Went::All;
+                    if !copied.failed.is_empty() {
+                        let (from, to): (Vec<PathBuf>, Vec<PathBuf>) = copied.failed.into_iter().unzip();
+                        went = by_windows(owner, false, &from, &to, true, FOF_ALLOWUNDO);
+                    }
+                    // Cancelling the one is cancelling the other.
+                    if !windows.is_empty() && went != Went::Cancelled {
+                        let rest = by_windows(owner, false, &windows, into, false, flags);
+                        went = if rest == Went::All { went } else { rest };
+                    }
+                    // A folder that's there but hasn't everything in it looks finished.
+                    if went != Went::All && !made.is_empty() {
+                        *NOTE.lock().unwrap() = Some(("Not everything was copied. Ctrl+Z takes back what was".to_string(), false));
+                    }
+                }
+                End::Stopped => *NOTE.lock().unwrap() = Some((if made.is_empty() { "Stopped before anything was copied" } else { "Stopped. Ctrl+Z takes back what was copied" }.to_string(), false)),
+                End::Full => *NOTE.lock().unwrap() = Some(("The disk is full, so not everything was copied".to_string(), true)),
+            }
+        }
         unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-            SHFileOperationW(&mut op);
             if let Some(after) = after {
-                after();
+                after(made, windows);
             }
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
@@ -491,6 +552,11 @@ pub fn delete(hwnd: HWND, paths: Vec<PathBuf>, forever: bool, ask: bool, done: u
     let owner = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("files".into()).spawn(move || {
         let after = around.map(|before| before());
+        // Any that a program has open can't go: they're left, and it's said which has them.
+        let (paths, note) = crate::inuse::without(paths, "deleted");
+        if let Some(note) = note {
+            *NOTE.lock().unwrap() = Some((note, true));
+        }
         let from = path_list(&paths);
         // To the bin without a question, since it can be taken back out; Windows still asks
         // where there's no bin and the files would be gone for good.
@@ -504,9 +570,11 @@ pub fn delete(hwnd: HWND, paths: Vec<PathBuf>, forever: bool, ask: bool, done: u
         let mut op = SHFILEOPSTRUCTW { hwnd: HWND(owner as *mut _), wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-            SHFileOperationW(&mut op);
+            if !paths.is_empty() {
+                SHFileOperationW(&mut op);
+            }
             if let Some(after) = after {
-                after();
+                after(Vec::new(), Vec::new());
             }
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
@@ -763,7 +831,7 @@ pub fn typed_path(typed: &str) -> PathBuf {
 pub fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if bytes < 1024 {
-        return format!("{bytes} bytes");
+        return if bytes == 1 { "1 byte".to_string() } else { format!("{bytes} bytes") };
     }
     let mut v = bytes as f64 / 1024.0;
     let mut unit = 0;
@@ -777,8 +845,9 @@ pub fn size_text(bytes: u64) -> String {
 // ---- More of what the browser does ----
 
 /// Something to tell the user when the work a thread was doing is over: taken by the window
-/// when it's told the work is done.
-pub static NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// when it's told the work is done. With whether it's that something went wrong, which is said
+/// even if the window has been closed since.
+pub static NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
 /// A name for something new in `dir` that nothing there has: "stem.ext", or "stem (2).ext".
 pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -803,12 +872,37 @@ pub fn is_archive(ext: &str) -> bool {
     matches!(ext, "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst" | "cab" | "iso")
 }
 
+/// Have a program that View starts end when View does, however that comes about: ending View
+/// in Task Manager is how to stop work it's finishing after its window was closed.
+fn end_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    // Never closed: Windows closes it when this process ends, and that ends what's in it.
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, size_of_val(&limits) as u32).ok()?;
+        Some(job.0 as usize)
+    });
+    if let Some(job) = job {
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(*job as *mut _), HANDLE(child.as_raw_handle()));
+        }
+    }
+}
+
 /// Run Windows' tar, which reads and writes zips, without a window; true if it went well.
 fn tar(dir: &Path, args: &[&std::ffi::OsStr]) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32").join("tar.exe");
-    std::process::Command::new(exe).current_dir(dir).args(args).creation_flags(CREATE_NO_WINDOW).status().is_ok_and(|s| s.success())
+    std::process::Command::new(exe).current_dir(dir).args(args).creation_flags(CREATE_NO_WINDOW).spawn().is_ok_and(|mut child| {
+        end_with_us(&child);
+        child.wait().is_ok_and(|s| s.success())
+    })
 }
 
 /// Put files from one folder into a new zip, off the window's thread. `done` is posted when
@@ -816,7 +910,7 @@ fn tar(dir: &Path, args: &[&std::ffi::OsStr]) -> bool {
 /// nothing else will have, and given its real name only once it's whole, by a rename that
 /// never takes the place of anything: if `out` has been taken meanwhile, it gets the next
 /// free name.
-pub fn zip(hwnd: HWND, dir: PathBuf, names: Vec<std::ffi::OsString>, out: PathBuf, done: u32) -> std::io::Result<()> {
+pub fn zip(hwnd: HWND, dir: PathBuf, names: Vec<std::ffi::OsString>, out: PathBuf, done: u32, token: usize) -> std::io::Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     // Short, whatever the zip is to be called: a long name with more on the end may be longer
     // than a name can be.
@@ -833,11 +927,11 @@ pub fn zip(hwnd: HWND, dir: PathBuf, names: Vec<std::ffi::OsString>, out: PathBu
             let _ = std::fs::remove_file(&part);
         }
         *NOTE.lock().unwrap() = Some(match named.as_ref().and_then(|p| p.file_name()) {
-            Some(name) => format!("Made {}", name.to_string_lossy()),
-            None => "Windows couldn't make the zip".to_string(),
+            Some(name) => (format!("Made {}", name.to_string_lossy()), false),
+            None => ("Windows couldn't make the zip".to_string(), true),
         });
         unsafe {
-            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(MADE), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
     });
     if let Err(e) = started {
@@ -884,7 +978,7 @@ pub fn claim_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
 /// land on or take the place of anything that was there before. With `here`, what came out is
 /// moved up beside the folder afterwards, each thing only if nothing of its name is there;
 /// what's in the way stays in the folder, and the folder goes if nothing's left in it.
-pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u32) -> std::io::Result<()> {
+pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u32, token: usize) -> std::io::Result<()> {
     let owner = hwnd.0 as isize;
     std::thread::Builder::new().name("zip".into()).spawn(move || {
         let ok = tar(&folder, &["-x".as_ref(), "-f".as_ref(), archive.as_os_str()]);
@@ -916,15 +1010,16 @@ pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u3
         }
         let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let kept = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        *NOTE.lock().unwrap() = Some(match (ok, here, emptied) {
+        let says = match (ok, here, emptied) {
             (false, _, true) => format!("Windows couldn't extract {name}"),
             (false, true, false) => format!("Windows couldn't extract all of {name}; what's left of it is in “{kept}”"),
             (false, ..) => format!("Windows couldn't extract all of {name}"),
             (true, true, false) => format!("Extracted {name}. Names already taken here are in “{kept}”"),
             (true, ..) => format!("Extracted {name}"),
-        });
+        };
+        *NOTE.lock().unwrap() = Some((says, !ok));
         unsafe {
-            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(MADE), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
     })?;
     Ok(())
@@ -933,20 +1028,22 @@ pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u3
 /// Take files back out of the Recycle Bin, off the window's thread: the ones deleted between
 /// `since` and `until` (as Windows counts time), not any deleted from the same place before
 /// or after.
-pub fn restore(hwnd: HWND, paths: Vec<PathBuf>, since: u64, until: u64, done: u32) {
+pub fn restore(hwnd: HWND, paths: Vec<PathBuf>, since: u64, until: u64, done: u32, token: usize) -> bool {
     let owner = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("files".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("files".into()).spawn(move || {
         let mut why = None;
         let back = paths.iter().filter(|p| crate::shell::restore(p, since, until).map_err(|e| why = Some(e)).is_ok()).count();
-        *NOTE.lock().unwrap() = Some(match (back, why) {
+        let says = match (back, why) {
             (0, Some(why)) => why,
             (n, _) if n == paths.len() => if n == 1 { "Undone: it's back from the Recycle Bin".to_string() } else { format!("Undone: {n} items are back from the Recycle Bin") },
             (n, _) => format!("{n} of {} could be put back", paths.len()),
-        });
+        };
+        *NOTE.lock().unwrap() = Some((says, back < paths.len()));
         unsafe {
-            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
     });
+    started.is_ok()
 }
 
 /// How much is in a folder, all the way down. `wanted` is asked now and then, and a no stops

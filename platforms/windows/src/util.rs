@@ -201,9 +201,9 @@ pub fn taskbar_identity(hwnd: windows::Win32::Foundation::HWND, app: Taskbar, on
     let key = |pid| PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid };
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.to_string_lossy();
-    // The icons are resources 1 and 2 in app.rc.
+    // The icons are resources 3 and 2 in app.rc.
     let (command, icon) = match app {
-        Taskbar::Viewer => (format!("\"{exe}\""), format!("{exe},-1")),
+        Taskbar::Viewer => (format!("\"{exe}\" --viewer"), format!("{exe},-3")),
         Taskbar::Files => (format!("\"{exe}\" --files"), format!("{exe},-2")),
     };
     // The relaunch details go before the ID, which the taskbar reads them by; off, the ID goes first.

@@ -2,6 +2,7 @@
 
 mod app;
 mod cmd;
+mod copying;
 mod doc;
 mod editor;
 mod explorer;
@@ -11,10 +12,14 @@ mod folderwatch;
 mod search;
 mod filetypes;
 mod gfx;
+mod inuse;
+mod journal;
+mod link;
 mod media;
 mod menu;
 mod model;
 mod ocr;
+mod pasted;
 mod pdf;
 mod pick;
 mod popup;
@@ -55,6 +60,11 @@ fn main() {
     // File Explorer. What the switch in the file browser's settings does.
     if let Some(i) = args.iter().position(|a| a == "--folders") {
         filetypes::take_folders(args.get(i + 1).is_some_and(|a| a == "on"));
+        return;
+    }
+    // `--win-e on` or `off`: the same for Win+E.
+    if let Some(i) = args.iter().position(|a| a == "--win-e") {
+        filetypes::take_win_e(args.get(i + 1).is_some_and(|a| a == "on"));
         return;
     }
     // `--picker on` or `off`: have other programs' Open and Save dialogs shown by this View,
@@ -112,6 +122,9 @@ fn main() {
     };
 
     let settings = view_core::settings::Settings::load(&util::settings_file());
+    // One browser window, with folders opened from elsewhere as tabs in it, unless it's to be a
+    // window each. `--new-window` is View's own "New window".
+    let one = !settings.files.new_windows && !args.iter().any(|a| a == "--new-window" || a == update::UPDATED_ARG);
     // `--folder <what>`: Windows opening a folder, when View is what opens them. Windows calls
     // more things folders than are on a disk (This PC, Control Panel, the Recycle Bin): those
     // are File Explorer's still.
@@ -121,6 +134,14 @@ fn main() {
         if dir.is_dir() {
             // Spelled the one way, so a file asked for in it later is known to be in it.
             let dir = std::path::absolute(&dir).unwrap_or(dir);
+            if one {
+                link::opening();
+            }
+            // With a window for each, or one on it already among several, that's the one.
+            let open = link::browsers().len();
+            if one && open == 1 && link::hand_over(Some(&dir)) {
+                return;
+            }
             // Most often a new window is needed: what it takes longest over starts now, while
             // the windows there are get asked after.
             let device = files::begin_device();
@@ -139,13 +160,25 @@ fn main() {
                 }
             }
             trace("no window on it yet");
+            if one && open > 1 && link::hand_over(Some(&dir)) {
+                let _ = device.join();
+                return;
+            }
             std::process::exit(files::run(Some(dir), settings, device));
         }
         filetypes::hand_to_explorer(&asked);
         return;
     }
-    // The file browser: asked for, or handed a folder rather than a file.
-    if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || path.as_deref().is_some_and(|p| p.is_dir())) {
+    // The file browser: asked for, handed a folder rather than a file, or nothing in particular
+    // (the exe started by itself). It's what View is; the viewer is for looking at a file.
+    let viewer = args.iter().any(|a| a == "--viewer");
+    if peek.is_none() && pane.is_none() && (args.iter().any(|a| a == "--files") || (path.is_none() && !viewer) || path.as_deref().is_some_and(|p| p.is_dir())) {
+        if one {
+            link::opening();
+        }
+        if one && link::hand_over(path.as_deref()) {
+            return;
+        }
         std::process::exit(files::run(path, settings, files::begin_device()));
     }
     // Everything from here on is the viewer, which is an app of its own on the taskbar.
@@ -192,12 +225,17 @@ fn main() {
 }
 
 /// Close every View window, the Space preview and the helpers, and wait (up to a few seconds)
-/// for them to go.
+/// for them to go. A file browser with a copy, say, to finish is given as long as that takes,
+/// up to half an hour: whoever asked is about to replace or remove View, which can't be done
+/// under it.
 fn quit_all() {
     let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS, folderwatch::CLASS].map(Wide::new);
-    for _ in 0..50 {
+    for i in 0..18_000 {
         let found: Vec<_> = classes.iter().filter_map(|c| unsafe { FindWindowW(c.pcwstr(), None) }.ok()).collect();
         if found.is_empty() {
+            return;
+        }
+        if i >= 50 && !files::any_finishing() {
             return;
         }
         for hwnd in found {

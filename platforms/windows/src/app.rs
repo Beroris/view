@@ -153,6 +153,17 @@ impl Drop for Animation {
     }
 }
 
+/// The order a file browser has its files in.
+struct Order {
+    /// The folder that was open here when it came.
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+    /// They're the whole folder, not what a search found in it.
+    whole: bool,
+    /// Those a search found in other folders, which reading this one doesn't come across.
+    outside: Vec<Entry>,
+}
+
 struct Scan {
     dir: PathBuf,
     entries: Vec<Entry>,
@@ -217,6 +228,14 @@ pub struct App {
     folder_dir: Option<PathBuf>,
     scan: Arc<Mutex<Option<Scan>>>,
     scanned_at: Option<Instant>,
+    /// The file browser this file was opened from, and the order its list is in, which the
+    /// arrows then go in too: its files, and whether they're the whole folder.
+    leader: Option<HWND>,
+    order: Option<Order>,
+    /// One that's just come, once what it lists has been looked at.
+    order_slot: Arc<Mutex<Option<(isize, Order)>>>,
+    /// An order was chosen here, and that's the one kept to.
+    own_order: bool,
     pub extensions: Arc<Mutex<Vec<String>>>,
     /// How far apart the fingers were at the last step of a pinch on a touch screen.
     pinch: f32,
@@ -416,6 +435,21 @@ pub struct Card {
 
 pub fn scale(dpi: u32) -> f32 {
     dpi as f32 / 96.0
+}
+
+/// The extensions of what can be shown, found out the first time they're wanted.
+fn known_extensions(extensions: &Mutex<Vec<String>>) -> Vec<String> {
+    let known = extensions.lock().unwrap().clone();
+    if !known.is_empty() {
+        return known;
+    }
+    let found = supported_extensions();
+    *extensions.lock().unwrap() = found.clone();
+    found
+}
+
+fn shows(extensions: &[String], e: &str) -> bool {
+    extensions.iter().any(|x| x.eq_ignore_ascii_case(e)) || view_core::kind::is_media(e)
 }
 
 impl App {
@@ -1026,22 +1060,19 @@ impl App {
         let slot = self.scan.clone();
         let extensions = self.extensions.clone();
         let hwnd = self.hwnd.0 as isize;
+        // If it was opened from a file browser, that sends the order its list is in.
+        if let Some(path) = self.folder.current().map(|e| e.path.clone()).filter(|_| self.peek.is_none()) {
+            let _ = std::thread::Builder::new().name("ask".into()).spawn(move || {
+                crate::link::ask(HWND(hwnd as *mut _), &path);
+            });
+        }
         let _ = std::thread::Builder::new().name("scan".into()).spawn(move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
-            let exts = {
-                let known = extensions.lock().unwrap().clone();
-                if known.is_empty() {
-                    let found = supported_extensions();
-                    *extensions.lock().unwrap() = found.clone();
-                    found
-                } else {
-                    known
-                }
-            };
+            let exts = known_extensions(&extensions);
             let started = Instant::now();
-            let entries = folder::scan(&dir, |e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)) || view_core::kind::is_media(e), |m| {
+            let entries = folder::scan(&dir, |e| shows(&exts, e), |m| {
                 use std::os::windows::fs::MetadataExt;
                 const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
                 m.file_attributes() & HIDDEN_OR_SYSTEM == 0
@@ -1062,7 +1093,59 @@ impl App {
             return; // an old folder's listing
         }
         let Some(current) = self.folder.current().map(|e| e.path.clone()) else { return };
-        self.folder.replace(scan.entries, &current, self.settings.sort, self.settings.sort_descending);
+        self.listed(scan.entries, &current);
+    }
+
+    /// The browser this file was opened from has sent the order its list is in. A search's can
+    /// have files from all over in it, which are looked at off this thread.
+    fn order_sent(&mut self, text: String) {
+        let Some(dir) = self.folder_dir.clone().filter(|_| self.peek.is_none()) else { return };
+        let (slot, extensions, hwnd) = (self.order_slot.clone(), self.extensions.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("order".into()).spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let Some((window, whole, files)) = crate::link::list(&text) else { return };
+            let exts = known_extensions(&extensions);
+            let elsewhere = |p: &&PathBuf| p.parent().is_some_and(|d| !folder::same_path(d, &dir)) && p.extension().and_then(|e| e.to_str()).is_some_and(|e| shows(&exts, e));
+            let outside = files.iter().filter(elsewhere).map(|p| Entry::from_path(p)).collect();
+            *slot.lock().unwrap() = Some((window, Order { dir, files, whole, outside }));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_FOLDER, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn take_order(&mut self) {
+        let Some((window, order)) = self.order_slot.lock().unwrap().take() else { return };
+        let window = HWND(window as *mut _);
+        let Some(current) = self.folder.current().map(|e| e.path.clone()) else { return };
+        // Only from a browser, and only a list this file is in: another may have been opened
+        // since it was asked for.
+        if !crate::files::is_browser(window) || self.folder_dir.as_ref() != Some(&order.dir) || !order.files.contains(&current) {
+            return;
+        }
+        self.leader = Some(window);
+        if self.own_order {
+            return;
+        }
+        self.order = Some(order);
+        // The folder may have been read already, in an order of View's own. If it hasn't, this
+        // is the file showing and those from other folders, and the rest join when it has.
+        let entries = std::mem::take(&mut self.folder.entries);
+        self.listed(entries, &current);
+    }
+
+    /// These are the folder's files: put them in order.
+    fn listed(&mut self, entries: Vec<folder::Entry>, current: &Path) {
+        let (sort, descending) = (self.settings.sort, self.settings.sort_descending);
+        match &self.order {
+            Some(order) if self.folder_dir.as_ref() == Some(&order.dir) => {
+                let entries = entries.into_iter().chain(order.outside.iter().cloned()).collect();
+                self.folder.follow(entries, &order.files, order.whole, current, sort, descending);
+            }
+            _ => self.folder.replace(entries, current, sort, descending),
+        }
         let (index, len) = (self.folder.index, self.folder.len());
         self.strip_at = index as f32; // the filmstrip starts on the file, rather than sliding to it
         if let Some(g) = &mut self.grid {
@@ -2027,6 +2110,8 @@ impl App {
     }
 
     fn resort(&mut self) {
+        self.own_order = true;
+        self.order = None;
         self.folder.resort(self.settings.sort, self.settings.sort_descending);
         self.changed();
         self.request();
@@ -2118,6 +2203,9 @@ impl App {
         match shell::recycle(self.hwnd, path) {
             Ok(()) => {
                 self.forget(path);
+                if let Some(order) = &mut self.order {
+                    order.outside.retain(|e| e.path != path);
+                }
                 if let Some(i) = self.folder.entries.iter().position(|e| e.path == path) {
                     self.folder.remove(i);
                 }
@@ -3515,8 +3603,15 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_FOLDER => {
+                self.take_order();
                 self.take_scan();
                 Some(LRESULT(0))
+            }
+            WM_COPYDATA if self.peek.is_none() => {
+                if let Some((crate::link::LIST, text)) = crate::link::read(lp) {
+                    self.order_sent(text);
+                }
+                Some(LRESULT(1))
             }
             crate::thumbs::WM_THUMB => {
                 if self.thumbs.take(self.gpu.as_ref()) {
@@ -3558,6 +3653,10 @@ impl App {
                 None
             }
             WM_CLOSE => {
+                // The browser this came from selects the file it ended on.
+                if let (Some(leader), Some(last)) = (self.leader, self.folder.current()) {
+                    crate::link::send(leader, crate::link::LEFT, &format!("{}\n{}", self.hwnd.0 as isize, last.path.display()), 200);
+                }
                 self.remember_placement();
                 self.leave_video();
                 self.save_settings();
@@ -4816,7 +4915,7 @@ pub fn create(start: Start) -> Option<HWND> {
         style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
-        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(1 as _)) }.unwrap_or_default(),
+        hIcon: unsafe { LoadIconW(Some(instance.into()), PCWSTR(3 as _)) }.unwrap_or_default(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         hbrBackground: background,
         lpszClassName: class.pcwstr(),
@@ -4878,6 +4977,10 @@ pub fn create(start: Start) -> Option<HWND> {
         folder_dir: None,
         scan: Arc::new(Mutex::new(None)),
         scanned_at: None,
+        leader: None,
+        order: None,
+        order_slot: Arc::default(),
+        own_order: false,
         extensions: Arc::new(Mutex::new(Vec::new())),
         pinch: 0.0,
         shown: None,

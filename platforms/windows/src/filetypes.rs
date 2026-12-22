@@ -127,7 +127,7 @@ pub fn register(style: FileIcons) {
     let exe = exe.to_string_lossy().to_string();
     let open = format!("\"{exe}\" \"%1\"");
     set(HKEY_CURRENT_USER, KEY_APP, "FriendlyAppName", "View");
-    set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\DefaultIcon"), "", &format!("\"{exe}\",0"));
+    set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\DefaultIcon"), "", &format!("\"{exe}\",-3"));
     set(HKEY_CURRENT_USER, &format!("{KEY_APP}\\shell\\open\\command"), "", &open);
     for t in types() {
         let key = format!("{KEY_CLASSES}\\{}", t.progid);
@@ -158,6 +158,9 @@ pub fn register(style: FileIcons) {
 pub fn unregister() {
     if folders_ours() {
         take_folders(false);
+    }
+    if win_e_ours() {
+        take_win_e(false);
     }
     if exists(HKEY_CURRENT_USER, KEY_PICKER) {
         take_dialogs(false);
@@ -352,6 +355,41 @@ pub fn take_folders(on: bool) {
     }
     watch_folders(on);
     changed();
+}
+
+/// What Windows runs for Win+E: a verb of its own on the thing it calls File Explorer. Nobody
+/// else keeps anything under this, for this user.
+const WIN_E: &str = "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+
+fn win_e_command() -> Option<String> {
+    Some(format!("\"{}\" --files", std::env::current_exe().ok()?.to_string_lossy()))
+}
+
+/// Whether Win+E opens this copy of View.
+pub fn win_e_ours() -> bool {
+    let set = read(HKEY_CURRENT_USER, &format!("{WIN_E}\\shell\\opennewwindow\\command"), "");
+    matches!((win_e_command(), set), (Some(ours), Some(set)) if ours.eq_ignore_ascii_case(&set))
+}
+
+/// Have Win+E open this View, or give it back to File Explorer. As with folders, only this
+/// user's entry is written, and taking it away leaves Windows' own as it was.
+pub fn take_win_e(on: bool) {
+    let Some(command) = win_e_command() else { return };
+    let key = format!("{WIN_E}\\shell\\opennewwindow\\command");
+    if on {
+        set(HKEY_CURRENT_USER, &key, "", &command);
+        set(HKEY_CURRENT_USER, &key, "DelegateExecute", "");
+    } else {
+        delete_tree(HKEY_CURRENT_USER, &key);
+        // The keys over it, each only if nothing else is in it.
+        for key in [format!("{WIN_E}\\shell\\opennewwindow"), format!("{WIN_E}\\shell"), WIN_E.to_string()] {
+            if values(HKEY_CURRENT_USER, &key).is_empty() {
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, Wide::new(&key).pcwstr());
+                }
+            }
+        }
+    }
 }
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
