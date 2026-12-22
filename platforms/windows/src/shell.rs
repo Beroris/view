@@ -422,6 +422,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_colours_that_are_not_premultiplied_are_made_so() {
+        let mut straight = [255, 255, 255, 0, 200, 100, 50, 128, 9, 8, 7, 255];
+        premultiply(&mut straight);
+        assert_eq!(straight, [0, 0, 0, 0, 100, 50, 25, 128, 9, 8, 7, 255]);
+        let mut already = [0, 0, 0, 0, 100, 50, 25, 128];
+        premultiply(&mut already);
+        assert_eq!(already, [0, 0, 0, 0, 100, 50, 25, 128]);
+    }
+
+    #[test]
     fn dib_is_bottom_up_and_straight_alpha() {
         let px = [10, 10, 10, 255, 64, 32, 0, 128];
         let d = dib_bytes(1, 2, &px);
@@ -447,6 +457,18 @@ pub fn thumbnail(path: &Path, px: i32) -> Option<view_core::picture::Bitmap> {
         let pixels = hbitmap_pixels(hbm);
         let _ = DeleteObject(hbm.into());
         pixels
+    }
+}
+
+/// Make a picture's colours premultiplied, if they aren't. Windows' pictures of some folders
+/// come with what's see-through stored as white, which would be drawn as a white box. A colour
+/// brighter than its alpha can't be premultiplied, so one is enough to tell.
+fn premultiply(data: &mut [u8]) {
+    if data.chunks_exact(4).any(|px| px[..3].iter().any(|&c| c > px[3])) {
+        for px in data.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            px[..3].iter_mut().for_each(|c| *c = ((*c as u32 * a + 127) / 255) as u8);
+        }
     }
 }
 
@@ -477,6 +499,7 @@ pub fn hbitmap_pixels(hbm: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<vie
         if out.data.chunks_exact(4).all(|px| px[3] == 0) {
             out.data.chunks_exact_mut(4).for_each(|px| px[3] = 255);
         }
+        premultiply(&mut out.data);
         Some(out)
     }
 }
