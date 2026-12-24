@@ -874,11 +874,11 @@ impl Browser {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        // What a zip or an extraction made is selected once it's there: not when something
-        // else happens to finish first.
-        if making {
-            if let Some(name) = self.select_next.take() {
-                self.select_after = Some(name);
+        // What a zip or an extraction made is selected once it's there, by the name it really
+        // got, and only if the folder it's in is the one showing.
+        if let Some(made) = fileops::take_made(self.hwnd, token) {
+            if making && !self.closing && made.parent() == Some(self.dir.as_path()) {
+                self.select_after = made.file_name().map(|n| n.to_string_lossy().into_owned());
             }
         }
     }
@@ -1003,10 +1003,9 @@ impl Browser {
         .unwrap_or_else(|| "Archive".to_string());
         let out = fileops::unique(&dir, &stem, "zip");
         let token = self.next_token();
-        match fileops::zip(self.hwnd, dir, names, out.clone(), WM_OPDONE, token) {
+        match fileops::zip(self.hwnd, dir, names, out, WM_OPDONE, token) {
             Ok(()) => {
                 self.making(token);
-                self.select_next = out.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.say("Compressing…");
             }
             Err(e) => self.say(&format!("A zip can't be made here: {e}")),
@@ -1034,9 +1033,6 @@ impl Browser {
         match fileops::unzip(self.hwnd, archive, folder.clone(), !own_folder, WM_OPDONE, token) {
             Ok(()) => {
                 self.making(token);
-                if own_folder {
-                    self.select_next = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-                }
                 self.say("Extracting…");
             }
             Err(e) => {

@@ -868,8 +868,6 @@ pub struct Browser {
     next_op: usize,
     /// The last thing done was typing in the search box: that's what Ctrl+Z takes back.
     typed: bool,
-    /// A file to select when the work being done is over.
-    select_next: Option<String>,
     /// Files to select when the folder's next read: the ones just renamed together.
     select_many: HashSet<PathBuf>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
@@ -4550,7 +4548,6 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         busy: HashMap::new(),
         next_op: 0,
         typed: false,
-        select_next: None,
         select_many: HashSet::new(),
         jump: going::Jump::default(),
         batch: None,
