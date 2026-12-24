@@ -2316,18 +2316,19 @@ impl Browser {
                 }
             }
             Act::Paste => {
-                if let Some(c) = shell::paste_files(self.hwnd) {
-                    if !c.cut {
+                match shell::paste_files(self.hwnd) {
+                    Ok(c) if !c.cut => {
                         self.transfer(c.paths, self.dir.clone(), false);
-                    } else if self.cut_pasted.values().any(|moving| *moving == c.paths) {
-                        self.say("Those files are being moved already");
-                    } else if let Some(token) = self.transfer_cut(c.paths.clone(), self.dir.clone(), true, true) {
-                        self.cut_pasted.insert(token, c.paths);
                     }
-                } else if shell::has_files() {
-                    self.say("The clipboard is busy. Try again in a moment");
-                } else {
-                    self.paste_as_file();
+                    Ok(c) if self.cut_pasted.values().any(|moving| *moving == c.paths) => self.say("Those files are being moved already"),
+                    Ok(c) => {
+                        if let Some(token) = self.transfer_cut(c.paths.clone(), self.dir.clone(), true, true) {
+                            self.cut_pasted.insert(token, c.paths);
+                        }
+                    }
+                    Err(shell::NoFiles::Empty) => self.paste_as_file(),
+                    Err(shell::NoFiles::Busy) => self.say("The clipboard is busy. Try again in a moment"),
+                    Err(shell::NoFiles::Unreadable) => self.say("The files on the clipboard can't be read. Copy or cut them again"),
                 }
             }
             Act::Jump => self.jump_open(going::Purpose::Go, Vec::new()),

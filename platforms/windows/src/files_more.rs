@@ -546,7 +546,6 @@ impl Browser {
             }
         }
         let (slot, dir, from) = (self.outcomes.clone(), into.clone(), sources.clone());
-        let owner = self.hwnd.0 as isize;
         let around: fileops::Around = Box::new(move || -> fileops::After {
             // If the folder can't be read, there'll be no telling what arrived: nothing's kept.
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
@@ -555,7 +554,7 @@ impl Browser {
                 if cut {
                     let left: Vec<PathBuf> = from.iter().filter(|p| !has_gone(p)).cloned().collect();
                     if left.len() < from.len() {
-                        shell::cut_moved(HWND(owner as *mut _), &from, &left);
+                        shell::cut_moved(&from, &left);
                     }
                 }
                 let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
@@ -809,8 +808,13 @@ impl Browser {
         self.cut_round += 1;
         let (slot, hwnd, round) = (self.cut_read.clone(), self.hwnd.0 as isize, self.cut_round);
         let _ = std::thread::Builder::new().name("cut".into()).spawn(move || {
-            // Not to be read at all: what's known stands.
-            let Some(paths) = shell::cut_files() else { return };
+            // Tried once more, later, if some program had it open the whole time. After that,
+            // what's known stands.
+            let again = || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                shell::cut_files()
+            };
+            let Some(paths) = shell::cut_files().or_else(again) else { return };
             let cut = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
             let mut slot = slot.lock().unwrap();
             // A later change has been read already: that's the one that counts.
