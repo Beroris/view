@@ -1133,9 +1133,9 @@ impl Doc {
                 Transparency::Checkerboard => {
                     let dark = (p.checker.0).0 < 128;
                     let (a, b) = if dark && *light < 0.3 {
-                        (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD8, 0xD8, 0xDC))
+                        (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD9, 0xD9, 0xD9))
                     } else if !dark && *light > 0.8 {
-                        (Rgb(0x2A, 0x2A, 0x2F), Rgb(0x3A, 0x3A, 0x40))
+                        (Rgb(0x2B, 0x2B, 0x2B), Rgb(0x3B, 0x3B, 0x3B))
                     } else {
                         p.checker
                     };
