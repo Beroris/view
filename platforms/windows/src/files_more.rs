@@ -525,6 +525,12 @@ impl Browser {
     /// Copy or move files into a folder. What it did is worked out on the thread that does
     /// it, from what was in the folder before and after, and kept for Ctrl+Z when it's over.
     pub(super) fn transfer(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool) -> Option<usize> {
+        self.transfer_cut(sources, into, moving, None)
+    }
+
+    /// The same for files that were cut, with the clipboard's number when they were read off it:
+    /// those that have been moved are taken off it afterwards.
+    pub(super) fn transfer_cut(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool, cut: Option<u32>) -> Option<usize> {
         if sources.is_empty() {
             return None;
         }
@@ -540,11 +546,18 @@ impl Browser {
             }
         }
         let (slot, dir, from) = (self.outcomes.clone(), into.clone(), sources.clone());
+        let owner = self.hwnd.0 as isize;
         let around: fileops::Around = Box::new(move || -> fileops::After {
             // If the folder can't be read, there'll be no telling what arrived: nothing's kept.
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
             let marked: Vec<(PathBuf, Stamp)> = from.iter().filter_map(|s| Some((s.clone(), Stamp::of(s)?))).collect();
             Box::new(move |made, windows| {
+                if let Some(number) = cut {
+                    let left: Vec<PathBuf> = from.iter().filter(|p| !has_gone(p)).cloned().collect();
+                    if left.len() < from.len() {
+                        shell::cut_moved(HWND(owner as *mut _), number, &left);
+                    }
+                }
                 let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
                 if !sure.is_empty() {
                     slot.lock().unwrap().push((token, true, Undo::Copied(sure)));
@@ -790,10 +803,28 @@ impl Browser {
         true
     }
 
-    /// Something else is on the clipboard: which files are drawn as cut may have changed.
+    /// Something else is on the clipboard: which files are drawn as cut may have changed. Read
+    /// off this thread, since the program they were cut in may be slow to hand them over.
     pub(super) fn clip_changed(&mut self) {
-        let cut: HashSet<PathBuf> = shell::cut_files(self.hwnd).into_iter().collect();
-        if cut != self.cut {
+        let (slot, hwnd) = (self.cut_read.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("cut".into()).spawn(move || {
+            // Not to be read at all: what's known stands.
+            let Some((paths, number)) = shell::cut_files() else { return };
+            let cut = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+            let mut slot = slot.lock().unwrap();
+            // Changed again meanwhile: that change is being read too, and is the one that counts.
+            if shell::clip_number() == number {
+                *slot = Some(cut);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CUT, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    pub(super) fn cut_read(&mut self) {
+        let read = self.cut_read.lock().unwrap().take();
+        if let Some(cut) = read.filter(|cut| *cut != self.cut) {
             self.cut = cut;
             self.invalidate();
         }
@@ -809,13 +840,7 @@ impl Browser {
     pub(super) fn op_done(&mut self, token: usize) {
         let alone = self.inflight.remove(&token).is_some_and(|(_, alone)| alone);
         let making = self.busy.remove(&token).unwrap_or(false);
-        // Cut files that have been moved can't be pasted again. If the move was called off,
-        // they're all still there, and still cut.
-        if let Some((_, number)) = self.cut_pasted.take_if(|(t, _)| *t == token) {
-            if self.cut.iter().take(20).any(|p| !p.exists()) {
-                shell::clear_clip(self.hwnd, number);
-            }
-        }
+        self.cut_pasted.remove(&token);
         self.copies.remove(&token);
         self.going.remove(&token);
         if !self.busy.values().any(|&making| making) {
@@ -1684,6 +1709,13 @@ impl Browser {
         self.hover = None;
         self.invalidate();
     }
+}
+
+/// Whether a file that was somewhere no longer is, rather than being out of reach with the
+/// folder it's in, on a disk that's been unplugged.
+fn has_gone(path: &Path) -> bool {
+    let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing(path) && path.parent().is_some_and(|dir| std::fs::symlink_metadata(dir).is_ok())
 }
 
 #[cfg(test)]

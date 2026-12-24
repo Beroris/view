@@ -93,6 +93,8 @@ const WM_ICONS: u32 = WM_APP + 22;
 const WM_DRIVES: u32 = WM_APP + 23;
 /// A copy, move or delete has finished.
 const WM_OPDONE: u32 = WM_APP + 24;
+/// Which files on the clipboard have been cut has been read.
+const WM_CUT: u32 = WM_APP + 36;
 /// The search has found some more.
 const WM_FOUND: u32 = WM_APP + 25;
 
@@ -870,10 +872,13 @@ pub struct Browser {
     typed: bool,
     /// Files to select when the folder's next read: the ones just renamed together.
     select_many: HashSet<PathBuf>,
-    /// The files that have been cut, here or elsewhere, and not pasted yet: they're drawn faint.
-    cut: HashSet<PathBuf>,
-    /// The paste that's moving them, and the clipboard's number when it began.
-    cut_pasted: Option<(usize, u32)>,
+    /// The files that have been cut, here or elsewhere, and not pasted yet, in lower case:
+    /// they're drawn faint.
+    cut: HashSet<String>,
+    /// The same, read off the clipboard and not picked up yet.
+    cut_read: Arc<Mutex<Option<HashSet<String>>>>,
+    /// Pastes that are moving cut files, each with the clipboard's number when it began.
+    cut_pasted: HashMap<usize, u32>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
     jump: going::Jump,
     batch: Option<renaming::Batch>,
@@ -2304,11 +2309,13 @@ impl Browser {
                 }
             }
             Act::Paste => {
-                if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
-                    let number = shell::clip_number();
-                    let token = self.transfer(paths, self.dir.clone(), cut);
-                    if cut {
-                        self.cut_pasted = token.map(|t| (t, number));
+                if let Some(c) = shell::paste_files(self.hwnd) {
+                    if !c.cut {
+                        self.transfer(c.paths, self.dir.clone(), false);
+                    } else if self.cut_pasted.values().any(|&n| n == c.number) {
+                        self.say("Those files are being moved already");
+                    } else if let Some(token) = self.transfer_cut(c.paths, self.dir.clone(), true, Some(c.number)) {
+                        self.cut_pasted.insert(token, c.number);
                     }
                 } else {
                     self.paste_as_file();
@@ -4225,6 +4232,7 @@ impl Browser {
                 return None;
             }
             WM_CLIPBOARDUPDATE => self.clip_changed(),
+            WM_CUT => self.cut_read(),
             WM_LISTED => self.on_listed(),
             WM_FOUND => self.on_found(),
             WM_LINKED => self.take_linked(),
@@ -4505,11 +4513,12 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     }
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
-    unsafe {
-        DragAcceptFiles(hwnd, true);
-        let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
-        // What was cut before there was a window to hear of it.
-        if shell::has_files() {
+    unsafe { DragAcceptFiles(hwnd, true) };
+    // Another program's Open or Save dialog has nothing to do with what's been cut.
+    if pick.is_none() {
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+            // What was cut before there was a window to hear of it.
             let _ = PostMessageW(Some(hwnd), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
         }
     }
@@ -4567,7 +4576,8 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         typed: false,
         select_many: HashSet::new(),
         cut: HashSet::new(),
-        cut_pasted: None,
+        cut_read: Arc::default(),
+        cut_pasted: HashMap::new(),
         jump: going::Jump::default(),
         batch: None,
         sheet_fields: Vec::new(),

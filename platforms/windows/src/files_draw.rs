@@ -685,7 +685,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let it = &b.items[index];
         let cell = g.cell(row, scroll - rise);
         let selected = b.selected.contains(&index);
-        let fade = if it.hidden || b.cut.contains(&it.path) { 0.5 } else { 1.0 };
+        let fade = if it.hidden || (!b.cut.is_empty() && b.cut.contains(&it.path.to_string_lossy().to_lowercase())) { 0.5 } else { 1.0 };
         let kind = b.kinds.get(it.kind_key());
         // Its own icon if it has one, its kind's otherwise; either fades in when it turns up.
         let icon = match b.file_icons.get(&it.path).and_then(Option::as_ref) {

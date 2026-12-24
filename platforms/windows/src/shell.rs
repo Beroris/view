@@ -32,8 +32,13 @@ fn global_from(bytes: &[u8]) -> Option<HGLOBAL> {
 /// Open the clipboard, retrying briefly: a clipboard manager reacting to the last change may
 /// hold it for a moment.
 fn open(hwnd: HWND) -> bool {
+    open_for(Some(hwnd))
+}
+
+/// Without a window, the clipboard can be read but not filled.
+fn open_for(hwnd: Option<HWND>) -> bool {
     for attempt in 0..10 {
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(10 + attempt * 5));
@@ -191,12 +196,20 @@ pub fn copy_file(hwnd: HWND, path: &Path) -> bool {
     })
 }
 
-/// Put several files on the clipboard, to copy or (with `cut`) to move when they're pasted.
-pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
-    if paths.is_empty() {
-        return false;
+/// The files in such a list, read in one go: asking Windows for them one at a time has it start
+/// from the top for each. Nothing if it isn't in Unicode.
+fn from_drop_list(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if word(16)? == 0 {
+        return None;
     }
+    let units: Vec<u16> = bytes.get(word(0)? as usize..)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    Some(units.split(|&u| u == 0).take_while(|name| !name.is_empty()).map(|name| std::ffi::OsString::from_wide(name).into()).collect())
+}
+
+/// A list of files as the clipboard holds them.
+fn drop_list(paths: &[PathBuf]) -> Vec<u8> {
     let header = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, pt: POINT::default(), fNC: BOOL(0), fWide: BOOL(1) };
     let mut bytes = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, size_of::<DROPFILES>()) }.to_vec();
     for path in paths {
@@ -205,6 +218,16 @@ pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
         }
     }
     bytes.extend_from_slice(&[0, 0]);
+    bytes
+}
+
+/// Put several files on the clipboard, to copy or (with `cut`) to move when they're pasted.
+pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    if paths.is_empty() {
+        return false;
+    }
+    let bytes = drop_list(paths);
     let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }.0.to_le_bytes();
     with_clipboard(hwnd, || {
         let ok = set(CF_HDROP.0 as u32, &bytes);
@@ -263,30 +286,51 @@ pub fn has_files() -> bool {
     unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
 }
 
-/// The files on the clipboard, and whether they were cut (so pasting moves them).
-pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
-    use windows::Win32::System::DataExchange::GetClipboardData;
+/// Files on the clipboard.
+pub struct Clipped {
+    pub paths: Vec<PathBuf>,
+    /// They were cut, so pasting moves them.
+    pub cut: bool,
+    /// The clipboard's number at the time: it changes whenever what's on it does.
+    pub number: u32,
+}
+
+/// The files on the clipboard.
+pub fn paste_files(hwnd: HWND) -> Option<Clipped> {
     if !has_files() || !open(hwnd) {
         return None;
     }
-    let found = unsafe {
-        GetClipboardData(CF_HDROP.0 as u32).ok().map(|h| {
-            let drop = HDROP(h.0);
-            let n = DragQueryFileW(drop, u32::MAX, None);
-            let mut paths = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                let len = DragQueryFileW(drop, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(drop, i, Some(&mut buf));
-                paths.push(PathBuf::from(crate::util::from_wide(&buf)));
-            }
-            (paths, is_cut())
-        })
-    };
+    let found = clipped();
     unsafe {
         let _ = CloseClipboard();
     }
-    found.filter(|(paths, _)| !paths.is_empty())
+    found.filter(|c| !c.paths.is_empty())
+}
+
+/// The files on the clipboard, which is open.
+fn clipped() -> Option<Clipped> {
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::GlobalSize;
+    unsafe {
+        let data = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+        let h = HGLOBAL(data.0);
+        let p = GlobalLock(h) as *const u8;
+        let quick = if p.is_null() { None } else { from_drop_list(std::slice::from_raw_parts(p, GlobalSize(h))) };
+        if !p.is_null() {
+            let _ = GlobalUnlock(h);
+        }
+        let paths = quick.unwrap_or_else(|| {
+            let drop = HDROP(data.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let name = |i| {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                DragQueryFileW(drop, i, Some(&mut buf));
+                PathBuf::from(crate::util::from_wide(&buf))
+            };
+            (0..n).map(name).collect()
+        });
+        Some(Clipped { paths, cut: is_cut(), number: clip_number() })
+    }
 }
 
 /// Whether what's on the clipboard is there to be moved: files that were cut.
@@ -310,17 +354,21 @@ fn is_cut() -> bool {
     }
 }
 
-/// The files that have been cut and not pasted yet, here or in another program. Copied ones
-/// aren't read: whoever put them there may have to work to hand them over.
-pub fn cut_files(hwnd: HWND) -> Vec<PathBuf> {
-    if !has_files() || !open(hwnd) {
-        return Vec::new();
+/// The files that have been cut and not pasted yet, here or in another program, and the
+/// clipboard's number at the time; nothing if it couldn't be read. For a thread of its own: whoever put them there may take a while
+/// to hand them over.
+pub fn cut_files() -> Option<(Vec<PathBuf>, u32)> {
+    if !open_for(None) {
+        return None;
     }
-    let cut = is_cut();
+    // Copied ones aren't read any further than to see that that's what they are.
+    let found = if has_files() && is_cut() { clipped().map(|c| c.paths) } else { Some(Vec::new()) };
+    // Only now: being handed over can count as a change of its own.
+    let number = clip_number();
     unsafe {
         let _ = CloseClipboard();
     }
-    if cut { paste_files(hwnd).filter(|(_, cut)| *cut).map_or(Vec::new(), |(paths, _)| paths) } else { Vec::new() }
+    Some((found?, number))
 }
 
 /// A number that changes whenever what's on the clipboard does.
@@ -328,10 +376,26 @@ pub fn clip_number() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-/// Empty the clipboard, if it's still as it was at this number.
-pub fn clear_clip(hwnd: HWND, number: u32) {
+/// Files that were cut have been moved, all but those `left`: leave only those on the clipboard,
+/// still cut. Nothing's touched if something else has been put there since this number.
+pub fn cut_moved(hwnd: HWND, number: u32, left: &[PathBuf]) {
+    // Opened before the number's looked at: nobody else can change what's on it from then on.
+    if !open(hwnd) {
+        return;
+    }
     if clip_number() == number {
-        with_clipboard(hwnd, || true);
+        unsafe {
+            let _ = EmptyClipboard();
+        }
+        if !left.is_empty() {
+            let f = registered("Preferred DropEffect");
+            if f != 0 && set(f, &windows::Win32::System::Ole::DROPEFFECT_MOVE.0.to_le_bytes()) {
+                set(CF_HDROP.0 as u32, &drop_list(left));
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseClipboard();
     }
 }
 
@@ -453,6 +517,16 @@ pub fn properties(hwnd: HWND, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_files_reads_back_as_it_was_written() {
+        let paths = vec![PathBuf::from(r"C:\a b\one.txt"), PathBuf::from(r"D:\é\写真.jpg")];
+        assert_eq!(from_drop_list(&drop_list(&paths)), Some(paths));
+        assert_eq!(from_drop_list(&drop_list(&[])), Some(Vec::new()));
+        // Cut short, or not in Unicode: left to Windows.
+        assert_eq!(from_drop_list(&[20, 0, 0]), None);
+        assert_eq!(from_drop_list(&[0; 24]), None);
+    }
 
     #[test]
     fn only_colours_that_are_not_premultiplied_are_made_so() {

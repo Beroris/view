@@ -699,6 +699,14 @@ pub fn at_hand(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() && m.file_attributes() & away == 0).map(|m| m.len())
 }
 
+/// Whether a file is only in the cloud, where reading it would download it.
+pub fn only_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+    let away = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & away != 0)
+}
+
 /// Whether a file is on a solid-state disk inside this PC, where reading it takes no time to
 /// speak of. Asked once for each drive; anything Windows won't say is taken as slow.
 pub fn quick_disk(path: &Path) -> bool {

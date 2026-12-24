@@ -96,7 +96,9 @@ impl Drop for Thumbs {
 
 impl Thumbs {
     pub fn new() -> Thumbs {
-        Thumbs::with_threads(THREADS)
+        let mut thumbs = Thumbs::with_threads(THREADS);
+        thumbs.most = RESTING;
+        thumbs
     }
 
     /// With more hands than usual, for a grid that fills a whole window.
@@ -363,7 +365,7 @@ fn quicker_here(path: &Path) -> bool {
 
 /// Whether a file is of a kind that can be see-through.
 fn see_through(path: &Path) -> bool {
-    path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "webp" | "gif" | "avif" | "tif" | "tiff" | "ico"))
+    path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "apng" | "webp" | "gif" | "avif" | "tif" | "tiff" | "ico" | "cur" | "jxl" | "dds"))
 }
 
 /// One thumbnail, no more than [`SIZE`] either way.
@@ -373,8 +375,8 @@ fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
 
 /// One thumbnail, no more than `side` either way: a small decode or Windows' own, whichever is
 /// quicker, else the other, else the type's icon. For a folder's `card`, one that may be
-/// see-through is View's own if it can be, since Windows' has black there, and a file that isn't
-/// on this PC is never fetched to make one.
+/// see-through is View's own if it can be, since Windows' has black there, and View never has a
+/// file that's only in the cloud downloaded to make one.
 pub fn make_at(wic: Option<&crate::wic::Wic>, path: &Path, side: u32, card: bool) -> Option<Bitmap> {
     let shrink = |b: Bitmap| {
         let (w, h) = view_core::picture::fit_within(b.width, b.height, side, side, u64::MAX);
@@ -396,7 +398,7 @@ pub fn make_at(wic: Option<&crate::wic::Wic>, path: &Path, side: u32, card: bool
     if let Some(b) = crate::shell::art(path, side as i32) {
         return shrink(b);
     }
-    if !here && !crate::app::is_media(path) && !(card && crate::fileops::at_hand(path).is_none()) {
+    if !here && !crate::app::is_media(path) && !(card && crate::fileops::only_cloud(path)) {
         if let Some(b) = own() {
             return Some(b);
         }
