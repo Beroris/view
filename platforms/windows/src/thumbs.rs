@@ -24,6 +24,11 @@ pub const SIZE: u32 = 320;
 const BUDGET: usize = 160 << 20;
 const THREADS: usize = 2;
 
+/// How many threads make a whole window's worth of thumbnails: half the processor's.
+pub fn grid_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)
+}
+
 enum Slot {
     Ready { texture: Texture, used: u64, born: std::time::Instant },
     Failed,
@@ -69,7 +74,9 @@ pub struct Thumbs {
     renew: HashSet<PathBuf>,
     clock: u64,
     bytes: usize,
-    started: bool,
+    /// How many threads there are, and how many there may be: they're started when there's
+    /// something to make.
+    running: usize,
     threads: usize,
 }
 
@@ -87,7 +94,12 @@ impl Thumbs {
 
     /// With more hands than usual, for a grid that fills a whole window.
     pub fn with_threads(threads: usize) -> Thumbs {
-        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), stamps: HashMap::new(), renew: HashSet::new(), clock: 0, bytes: 0, started: false, threads }
+        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), stamps: HashMap::new(), renew: HashSet::new(), clock: 0, bytes: 0, running: 0, threads }
+    }
+
+    /// Have at least the hands a grid that fills a whole window wants, from now on.
+    pub fn many_hands(&mut self) {
+        self.threads = self.threads.max(grid_threads());
     }
 
     /// Ask for these files' thumbnails, most wanted first. Anything asked for before and not
@@ -110,12 +122,10 @@ impl Thumbs {
             *queue = list;
         }
         self.shared.wake.notify_all();
-        if !self.started {
-            self.started = true;
-            for i in 0..self.threads {
-                let shared = self.shared.clone();
-                let _ = std::thread::Builder::new().name(format!("thumbs{i}")).spawn(move || work(shared));
-            }
+        while self.running < self.threads {
+            let shared = self.shared.clone();
+            let _ = std::thread::Builder::new().name(format!("thumbs{}", self.running)).spawn(move || work(shared));
+            self.running += 1;
         }
     }
 
@@ -312,6 +322,9 @@ fn quick_size(path: &Path) -> Option<u64> {
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("jpg" | "jpeg" | "jfif") => Some(16 << 20),
         Some("png" | "bmp") => Some(4 << 20),
+        // A phone's photo has a small copy inside, and is quick to decode small without one.
+        // Windows needs a codec from its Store for these, and takes longer with it.
+        Some("heic" | "heif") => Some(16 << 20),
         _ => None,
     }
 }
@@ -324,15 +337,20 @@ fn quicker_here(path: &Path) -> bool {
     crate::fileops::at_hand(path).is_some_and(|size| size <= most) && crate::fileops::quick_disk(path)
 }
 
-/// One thumbnail: a small decode or Windows' own, whichever is quicker, else the other, else
-/// the type's icon.
+/// One thumbnail, no more than [`SIZE`] either way.
 fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
+    make_at(wic, path, SIZE)
+}
+
+/// One thumbnail, no more than `side` either way: a small decode or Windows' own, whichever is
+/// quicker, else the other, else the type's icon.
+pub fn make_at(wic: Option<&crate::wic::Wic>, path: &Path, side: u32) -> Option<Bitmap> {
     let shrink = |b: Bitmap| {
-        let (w, h) = view_core::picture::fit_within(b.width, b.height, SIZE, SIZE, u64::MAX);
+        let (w, h) = view_core::picture::fit_within(b.width, b.height, side, side, u64::MAX);
         if (w, h) == (b.width, b.height) { Some(b) } else { view_core::picture::downscale(&b, w, h) }
     };
     let own = || {
-        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0, background: false, still: true, ahead: false };
+        let req = crate::wic::Request { max_width: side, max_height: side, max_pixels: side as u64 * side as u64 * 4, slack: 1.0, background: true, still: true, ahead: false };
         let p = crate::worker::decode(wic, path, req, &AtomicBool::new(false)).ok()?;
         let f = &p.frames[0].bitmap;
         let (w, h, data) = view_core::orient::apply(p.orient, f.width, f.height, &f.data);
@@ -342,7 +360,7 @@ fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
     if let Some(b) = here.then(own).flatten() {
         return Some(b);
     }
-    if let Some(b) = crate::shell::art(path, SIZE as i32) {
+    if let Some(b) = crate::shell::art(path, side as i32) {
         return shrink(b);
     }
     if !here && !crate::app::is_media(path) {
@@ -350,7 +368,7 @@ fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
             return Some(b);
         }
     }
-    crate::shell::thumbnail(path, SIZE as i32).and_then(shrink)
+    crate::shell::thumbnail(path, side as i32).and_then(shrink)
 }
 
 #[cfg(test)]
@@ -364,7 +382,8 @@ mod tests {
         assert_eq!(most("a.jfif"), Some(16 << 20));
         assert_eq!(most("a.png"), Some(4 << 20));
         assert_eq!(most("a.bmp"), Some(4 << 20));
-        for name in ["a.gif", "a.webp", "a.heic", "a.mp4", "a.pdf", "jpg", "a"] {
+        assert_eq!(most("a.HEIC"), Some(16 << 20));
+        for name in ["a.gif", "a.webp", "a.avif", "a.mp4", "a.pdf", "jpg", "a"] {
             assert_eq!(most(name), None, "{name}");
         }
     }

@@ -4646,7 +4646,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         icon_tx,
         icon_done,
         // A grid asks for a screenful at a time, so more hands than the viewer's filmstrip has.
-        thumbs: crate::thumbs::Thumbs::with_threads(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)),
+        thumbs: crate::thumbs::Thumbs::with_threads(crate::thumbs::grid_threads()),
         hits: Vec::new(),
         hover: None,
         tracking: false,

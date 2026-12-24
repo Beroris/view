@@ -337,6 +337,7 @@ fn decode_own(wic: Option<&Wic>, path: &Path, format: Format, req: Request, canc
         max_pixels: req.max_pixels,
         slack: req.slack,
         background: req.background,
+        thumbnail: req.still,
         animation_bytes: if req.still { 0 } else if req.ahead { AHEAD_ANIMATION } else { view_core::decode::Limits::default().animation_bytes },
         ..Default::default()
     };

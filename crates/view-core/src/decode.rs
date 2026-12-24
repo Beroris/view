@@ -33,11 +33,13 @@ pub struct Limits {
     /// For a decode nobody is likely to wait for soon, such as a photo a few away: a HEIC then uses only a
     /// couple of cores, and leaves the rest to the one on screen.
     pub background: bool,
+    /// For a thumbnail: the small copy a phone puts in its HEICs will do, when it's big enough.
+    pub thumbnail: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_width: 0, max_height: 0, max_pixels: 256_000_000, animation_bytes: 256 << 20, slack: 1.0, background: false }
+        Limits { max_width: 0, max_height: 0, max_pixels: 256_000_000, animation_bytes: 256 << 20, slack: 1.0, background: false, thumbnail: false }
     }
 }
 
@@ -149,12 +151,15 @@ fn heif(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) -> Res
     // Only HEVC grids (HEIC) go tile by tile; heifer decodes an AVIF grid whole regardless.
     let avif = ftyp_brands(data).any(|b| b == b"avif" || b == b"avis");
     let tiled = shrink && &info.item_type.0 == b"grid" && !info.has_alpha && !avif && (w as u64 * h as u64) > 6 * (tw as u64 * th as u64);
-    let image = if tiled {
+    let small = if limits.thumbnail && shrink && !info.has_alpha { heif_small(data, (w, h), (tw, th)) } else { None };
+    let image = if let Some(small) = small {
+        small
+    } else if tiled {
         heifer::decode_preview_rgba8(data, &heifer::PreviewOptions::new(tw, th).with_decode_options(options).with_to_srgb(false))
+            .map_err(heif_err)?
     } else {
-        heifer::decode_rgba8(data, &options)
-    }
-    .map_err(heif_err)?;
+        heifer::decode_rgba8(data, &options).map_err(heif_err)?
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -193,6 +198,46 @@ fn heif(data: &[u8], format: Format, limits: Limits, cancel: &AtomicBool) -> Res
     };
     describe_icc(&mut p, icc);
     Ok(p)
+}
+
+/// The small copy of a photo that's in the file beside it, for a thumbnail of about `want`: a
+/// phone's is 320 pixels across, one small picture to decode instead of dozens of tiles. Only
+/// one that shows the whole photo (`full` is its size), the same way up, and isn't much
+/// smaller than what's wanted.
+fn heif_small(data: &[u8], full: (u32, u32), want: (u32, u32)) -> Option<heifer::Image<u8>> {
+    use heifer::heifer_isobmff::{HeifFile, ItemId, boxes::Property};
+    let file = HeifFile::parse(data).ok()?;
+    // How a picture is turned is said for each picture in the file separately. A copy whose
+    // turns aren't those of the photo itself can't be trusted to be the right way up.
+    let turns = |id: ItemId| -> Option<Vec<(bool, u8)>> {
+        let all = file.item_properties(id).ok()?;
+        Some(all.filter_map(|p| match p {
+            Property::Rotation(quarter) => Some((false, *quarter)),
+            Property::Mirror(across) => Some((true, *across as u8)),
+            _ => None,
+        }).collect())
+    };
+    let copies = file.referencing_items(file.primary_id, b"thmb");
+    // The one `decode_thumbnail` would pick is the smallest, so only a file with one is sure.
+    let &[copy] = copies.as_slice() else { return None };
+    if turns(copy)? != turns(file.primary_id)? {
+        return None;
+    }
+    let (cw, ch) = file.image_size(copy).ok()??;
+    if cw.max(ch) > 1024 || cw.max(ch) * 4 < want.0.max(want.1) * 3 {
+        return None;
+    }
+    let image = heifer::decode_thumbnail(data).ok()??;
+    // The same shape, to within a pixel or two of rounding.
+    let (iw, ih) = (image.width as f64, image.height as f64);
+    let off = (iw * full.1 as f64 / full.0 as f64 - ih).abs();
+    (off <= 2.0).then(|| heifer::Image {
+        width: image.width,
+        height: image.height,
+        bit_depth: 8,
+        has_alpha: image.has_alpha,
+        data: image.to_rgba8(),
+    })
 }
 
 fn heif_err(e: heifer::Error) -> String {
@@ -707,6 +752,23 @@ mod tests {
         let close = Limits { max_width: 48, max_height: 48, slack: 2.25, ..Limits::default() };
         let p = decode(&data, Format::Heif, close, &AtomicBool::new(false)).unwrap();
         assert!(p.is_full());
+    }
+
+    /// A HEIC with a small copy of itself inside, as a phone's has: that's what a thumbnail is
+    /// made from, and nothing else is.
+    #[test]
+    fn heic_thumbnails_come_from_the_copy_inside() {
+        let data = heic(1280, 960, [200, 100, 20, 255]);
+        assert!(heif_small(&data, (1280, 960), (320, 240)).is_some());
+        // Another shape (the photo was cropped, say), or too small for what's wanted.
+        assert!(heif_small(&data, (1280, 1280), (320, 320)).is_none());
+        assert!(heif_small(&data, (1280, 960), (900, 675)).is_none());
+        let limits = Limits { max_width: 320, max_height: 320, thumbnail: true, ..Limits::default() };
+        let p = decode(&data, Format::Heif, limits, &AtomicBool::new(false)).unwrap();
+        assert_eq!((p.width, p.height), (1280, 960));
+        assert_eq!((p.frames[0].bitmap.width, p.frames[0].bitmap.height), (320, 240));
+        let px = &p.frames[0].bitmap.data[0..4];
+        assert!(px[0].abs_diff(20) <= 6 && px[1].abs_diff(100) <= 6 && px[2].abs_diff(200) <= 6, "{px:?}");
     }
 
     #[test]
