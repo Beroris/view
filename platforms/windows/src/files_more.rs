@@ -525,12 +525,12 @@ impl Browser {
     /// Copy or move files into a folder. What it did is worked out on the thread that does
     /// it, from what was in the folder before and after, and kept for Ctrl+Z when it's over.
     pub(super) fn transfer(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool) -> Option<usize> {
-        self.transfer_cut(sources, into, moving, None)
+        self.transfer_cut(sources, into, moving, false)
     }
 
-    /// The same for files that were cut, with the clipboard's number when they were read off it:
-    /// those that have been moved are taken off it afterwards.
-    pub(super) fn transfer_cut(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool, cut: Option<u32>) -> Option<usize> {
+    /// The same, and with `cut` for files off the clipboard that were cut: those that have been
+    /// moved are taken off it afterwards.
+    pub(super) fn transfer_cut(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool, cut: bool) -> Option<usize> {
         if sources.is_empty() {
             return None;
         }
@@ -552,10 +552,10 @@ impl Browser {
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
             let marked: Vec<(PathBuf, Stamp)> = from.iter().filter_map(|s| Some((s.clone(), Stamp::of(s)?))).collect();
             Box::new(move |made, windows| {
-                if let Some(number) = cut {
+                if cut {
                     let left: Vec<PathBuf> = from.iter().filter(|p| !has_gone(p)).cloned().collect();
                     if left.len() < from.len() {
-                        shell::cut_moved(HWND(owner as *mut _), number, &left);
+                        shell::cut_moved(HWND(owner as *mut _), &from, &left);
                     }
                 }
                 let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
@@ -806,24 +806,26 @@ impl Browser {
     /// Something else is on the clipboard: which files are drawn as cut may have changed. Read
     /// off this thread, since the program they were cut in may be slow to hand them over.
     pub(super) fn clip_changed(&mut self) {
-        let (slot, hwnd) = (self.cut_read.clone(), self.hwnd.0 as isize);
+        self.cut_round += 1;
+        let (slot, hwnd, round) = (self.cut_read.clone(), self.hwnd.0 as isize, self.cut_round);
         let _ = std::thread::Builder::new().name("cut".into()).spawn(move || {
             // Not to be read at all: what's known stands.
-            let Some((paths, number)) = shell::cut_files() else { return };
+            let Some(paths) = shell::cut_files() else { return };
             let cut = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
             let mut slot = slot.lock().unwrap();
-            // Changed again meanwhile: that change is being read too, and is the one that counts.
-            if shell::clip_number() == number {
-                *slot = Some(cut);
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CUT, WPARAM(0), LPARAM(0));
-                }
+            // A later change has been read already: that's the one that counts.
+            if slot.0 > round {
+                return;
+            }
+            *slot = (round, Some(cut));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CUT, WPARAM(0), LPARAM(0));
             }
         });
     }
 
     pub(super) fn cut_read(&mut self) {
-        let read = self.cut_read.lock().unwrap().take();
+        let read = self.cut_read.lock().unwrap().1.take();
         if let Some(cut) = read.filter(|cut| *cut != self.cut) {
             self.cut = cut;
             self.invalidate();
@@ -1711,11 +1713,11 @@ impl Browser {
     }
 }
 
-/// Whether a file that was somewhere no longer is, rather than being out of reach with the
-/// folder it's in, on a disk that's been unplugged.
+/// Whether a file that was somewhere no longer is, rather than being out of reach on a disk
+/// that's been unplugged. The folder it was in may have gone too.
 fn has_gone(path: &Path) -> bool {
     let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    missing(path) && path.parent().is_some_and(|dir| std::fs::symlink_metadata(dir).is_ok())
+    missing(path) && path.ancestors().last().is_some_and(|root| std::fs::symlink_metadata(root).is_ok())
 }
 
 #[cfg(test)]

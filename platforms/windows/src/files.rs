@@ -875,10 +875,12 @@ pub struct Browser {
     /// The files that have been cut, here or elsewhere, and not pasted yet, in lower case:
     /// they're drawn faint.
     cut: HashSet<String>,
-    /// The same, read off the clipboard and not picked up yet.
-    cut_read: Arc<Mutex<Option<HashSet<String>>>>,
-    /// Pastes that are moving cut files, each with the clipboard's number when it began.
-    cut_pasted: HashMap<usize, u32>,
+    /// The same, read off the clipboard and not picked up yet, and which reading it was: they're
+    /// counted, and an earlier one that ends late doesn't replace a later one.
+    cut_read: Arc<Mutex<(u64, Option<HashSet<String>>)>>,
+    cut_round: u64,
+    /// Pastes that are moving cut files, each with those files.
+    cut_pasted: HashMap<usize, Vec<PathBuf>>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
     jump: going::Jump,
     batch: Option<renaming::Batch>,
@@ -2303,7 +2305,12 @@ impl Browser {
             }
             Act::Cut | Act::Copy => {
                 let paths = self.selection();
-                if !paths.is_empty() && shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                if paths.is_empty() {
+                    return;
+                }
+                if !shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                    self.say("The clipboard is busy. Try again in a moment");
+                } else {
                     let what = if paths.len() == 1 { "1 item".to_string() } else { format!("{} items", paths.len()) };
                     self.say(&if a == Act::Cut { format!("{what} ready to move: paste where they should go") } else { format!("Copied {what}") });
                 }
@@ -2312,11 +2319,13 @@ impl Browser {
                 if let Some(c) = shell::paste_files(self.hwnd) {
                     if !c.cut {
                         self.transfer(c.paths, self.dir.clone(), false);
-                    } else if self.cut_pasted.values().any(|&n| n == c.number) {
+                    } else if self.cut_pasted.values().any(|moving| *moving == c.paths) {
                         self.say("Those files are being moved already");
-                    } else if let Some(token) = self.transfer_cut(c.paths, self.dir.clone(), true, Some(c.number)) {
-                        self.cut_pasted.insert(token, c.number);
+                    } else if let Some(token) = self.transfer_cut(c.paths.clone(), self.dir.clone(), true, true) {
+                        self.cut_pasted.insert(token, c.paths);
                     }
+                } else if shell::has_files() {
+                    self.say("The clipboard is busy. Try again in a moment");
                 } else {
                     self.paste_as_file();
                 }
@@ -4577,6 +4586,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         select_many: HashSet::new(),
         cut: HashSet::new(),
         cut_read: Arc::default(),
+        cut_round: 0,
         cut_pasted: HashMap::new(),
         jump: going::Jump::default(),
         batch: None,

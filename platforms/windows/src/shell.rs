@@ -291,11 +291,10 @@ pub struct Clipped {
     pub paths: Vec<PathBuf>,
     /// They were cut, so pasting moves them.
     pub cut: bool,
-    /// The clipboard's number at the time: it changes whenever what's on it does.
-    pub number: u32,
 }
 
-/// The files on the clipboard.
+/// The files on the clipboard; nothing if there are none, or (see `has_files`) if another
+/// program is keeping it busy.
 pub fn paste_files(hwnd: HWND) -> Option<Clipped> {
     if !has_files() || !open(hwnd) {
         return None;
@@ -329,61 +328,79 @@ fn clipped() -> Option<Clipped> {
             };
             (0..n).map(name).collect()
         });
-        Some(Clipped { paths, cut: is_cut(), number: clip_number() })
+        Some(Clipped { paths, cut: is_cut()? })
     }
 }
 
-/// Whether what's on the clipboard is there to be moved: files that were cut.
-fn is_cut() -> bool {
+/// Whether what's on the clipboard, which is open, is there to be moved: files that were cut.
+/// Nothing if that's said but can't be read.
+fn is_cut() -> Option<bool> {
     use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::System::Memory::GlobalSize;
     use windows::Win32::System::Ole::DROPEFFECT_MOVE;
     let f = registered("Preferred DropEffect");
     if f == 0 || unsafe { IsClipboardFormatAvailable(f) }.is_err() {
-        return false;
+        return Some(false);
     }
     unsafe {
-        let Ok(h) = GetClipboardData(f) else { return false };
-        let h = HGLOBAL(h.0);
+        let h = HGLOBAL(GetClipboardData(f).ok()?.0);
+        if GlobalSize(h) < 4 {
+            return None;
+        }
         let p = GlobalLock(h) as *const u32;
         if p.is_null() {
-            return false;
+            return None;
         }
         let effect = p.read_unaligned();
         let _ = GlobalUnlock(h);
-        effect & DROPEFFECT_MOVE.0 != 0
+        Some(effect & DROPEFFECT_MOVE.0 != 0)
     }
 }
 
-/// The files that have been cut and not pasted yet, here or in another program, and the
-/// clipboard's number at the time; nothing if it couldn't be read. For a thread of its own: whoever put them there may take a while
-/// to hand them over.
-pub fn cut_files() -> Option<(Vec<PathBuf>, u32)> {
-    if !open_for(None) {
-        return None;
+/// The files that have been cut and not pasted yet, here or in another program. Nothing if the
+/// clipboard couldn't be read, in some seconds of trying. For a thread of its own: whoever put
+/// them there may take a while to hand them over.
+pub fn cut_files() -> Option<Vec<PathBuf>> {
+    for _ in 0..15 {
+        if !open_for(None) {
+            continue;
+        }
+        // Copied ones aren't read any further than to see that that's what they are.
+        let found = match has_files().then(is_cut) {
+            Some(Some(true)) => clipped().map(|c| c.paths),
+            Some(None) => None,
+            _ => Some(Vec::new()),
+        };
+        // Only now: being handed over can count as a change of its own.
+        let number = clip_number();
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        if clip_number() == number {
+            if let Some(found) = found {
+                return Some(found);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    // Copied ones aren't read any further than to see that that's what they are.
-    let found = if has_files() && is_cut() { clipped().map(|c| c.paths) } else { Some(Vec::new()) };
-    // Only now: being handed over can count as a change of its own.
-    let number = clip_number();
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    Some((found?, number))
+    None
 }
 
 /// A number that changes whenever what's on the clipboard does.
-pub fn clip_number() -> u32 {
+fn clip_number() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-/// Files that were cut have been moved, all but those `left`: leave only those on the clipboard,
-/// still cut. Nothing's touched if something else has been put there since this number.
-pub fn cut_moved(hwnd: HWND, number: u32, left: &[PathBuf]) {
-    // Opened before the number's looked at: nobody else can change what's on it from then on.
-    if !open(hwnd) {
+/// These files were cut and have been moved, all but those `left`: leave only those on the
+/// clipboard, still cut. Nothing's touched if something else has been put there since. For the
+/// thread that moved them, as the clipboard may be busy for a while.
+pub fn cut_moved(hwnd: HWND, cut: &[PathBuf], left: &[PathBuf]) {
+    if !(0..15).any(|_| open(hwnd)) {
         return;
     }
-    if clip_number() == number {
+    // Looked at while it's open, when nobody else can change it. By the files, not by its number,
+    // which also goes up when a program hands over what it had only promised.
+    if has_files() && clipped().is_some_and(|c| c.cut && c.paths == cut) {
         unsafe {
             let _ = EmptyClipboard();
         }
