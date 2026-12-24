@@ -297,6 +297,7 @@ impl App {
             self.begin_screen_switch(false);
         }
         if self.grid.take().is_some() {
+            self.thumbs.settle();
             self.ui.show(true);
             self.arm_idle();
             self.invalidate();
@@ -311,7 +312,7 @@ impl App {
         self.held_z = None;
         self.begin_screen_switch(true);
         self.thumbs.many_hands();
-        self.grid = Some(Grid { selected: self.folder.index, scroll: 0.0, target: 0.0, keyed: false, follow: false });
+        self.grid = Some(Grid { selected: self.folder.index, scroll: 0.0, target: 0.0, keyed: false, follow: false, fading: false, motion: crate::files::motion_wanted() });
         self.grid_reveal(true);
         self.ui.show(true);
         self.invalidate();
@@ -366,6 +367,7 @@ impl App {
             self.begin_screen_switch(false);
         }
         self.grid = None;
+        self.thumbs.settle();
         if index != self.folder.index && index < self.folder.len() {
             self.forward = index > self.folder.index;
             self.go(index, false);

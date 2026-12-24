@@ -330,6 +330,10 @@ pub struct Grid {
     pub keyed: bool,
     /// Select the file showing once the folder has been listed again: one was just put back.
     pub follow: bool,
+    /// A thumbnail in sight is still fading in: there's another frame to draw.
+    pub fading: bool,
+    /// Whether Windows is set to animate things: if not, thumbnails are just there.
+    pub motion: bool,
 }
 
 /// Something Undo can put back.
@@ -531,7 +535,7 @@ impl App {
             || self.player().is_some_and(|p| p.playing() && p.has_video())
             || self.peek.as_ref().and_then(|p| p.doc.as_ref()).is_some_and(|d| d.scrolling())
             || self.selection_overshoot() != 0.0
-            || self.grid.as_ref().is_some_and(|g| (g.scroll - g.target).abs() > 0.5)
+            || self.grid.as_ref().is_some_and(|g| g.fading || (g.scroll - g.target).abs() > 0.5)
             || self.strip_moving()
             || self.trim.as_ref().is_some_and(|t| t.saving.is_some())
             || self.peek.as_ref().and_then(|p| p.model.as_ref()).is_some_and(|m| m.moving())

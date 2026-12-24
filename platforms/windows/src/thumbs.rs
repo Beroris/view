@@ -22,6 +22,9 @@ pub const WM_THUMB: u32 = WM_APP + 9;
 pub const SIZE: u32 = 320;
 /// How much GPU memory thumbnails may take.
 const BUDGET: usize = 160 << 20;
+/// How much is kept once a grid is closed: about the screenful that was showing, for opening
+/// it again.
+const RESTING: usize = 40 << 20;
 const THREADS: usize = 2;
 
 /// How many threads make a whole window's worth of thumbnails: half the processor's.
@@ -202,13 +205,18 @@ impl Thumbs {
                 self.bytes -= texture.width as usize * texture.height as usize * 4;
             }
         }
-        self.trim();
+        self.trim(BUDGET, BUDGET * 3 / 4);
         any
     }
 
-    /// Let go of the least recently drawn past the budget.
-    fn trim(&mut self) {
-        if self.bytes <= BUDGET {
+    /// The grid has closed: let go of all but what was last on screen.
+    pub fn settle(&mut self) {
+        self.trim(RESTING, RESTING);
+    }
+
+    /// Past `most` bytes, let go of the least recently drawn until there are only `down_to`.
+    fn trim(&mut self, most: usize, down_to: usize) {
+        if self.bytes <= most {
             return;
         }
         let mut ready: Vec<(u64, PathBuf, usize)> = self
@@ -221,7 +229,7 @@ impl Thumbs {
             .collect();
         ready.sort_by_key(|r| r.0);
         for (_, path, size) in ready {
-            if self.bytes <= BUDGET * 3 / 4 {
+            if self.bytes <= down_to {
                 break;
             }
             self.slots.remove(&path);

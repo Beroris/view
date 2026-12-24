@@ -79,7 +79,7 @@ pub(super) fn draw_grid(app: &mut App, gpu: &mut Gpu) {
     g.target = g.target.clamp(0.0, max);
     let d = g.target - g.scroll;
     g.scroll = if d.abs() < 0.5 { g.target } else { g.scroll + d * 0.3 };
-    let (scroll, selected) = (g.scroll, g.selected);
+    let (scroll, selected, motion) = (g.scroll, g.selected, g.motion);
 
     let scene = gpu.begin_scene();
     gpu.clear(p.backdrop.d2d(1.0));
@@ -93,13 +93,22 @@ pub(super) fn draw_grid(app: &mut App, gpu: &mut Gpu) {
 
     let cx = Ctx { text: &app.text, s };
     let radius = cx.px(6.0);
+    let mut fading = false;
     for i in a..b {
         let (row, col) = (i / l.cols, i % l.cols);
         let r = rect(l.left + col as f32 * l.step, (l.top + row as f32 * l.step - scroll).round(), l.cell, l.cell);
         let path = &app.folder.entries[i].path;
         let hit = Hit::Thumb(i as u32);
-        match app.thumbs.get(path) {
-            Some(t) => gpu.draw_texture_cover(t, r, radius, 1.0),
+        match app.thumbs.get_aged(path) {
+            Some((t, age)) => {
+                // As in the Files grid: it fades in over the box that held its place.
+                let shown = if motion { (age / 0.12).min(1.0) } else { 1.0 };
+                fading |= shown < 1.0;
+                if shown < 1.0 {
+                    gpu.fill_round(r, radius, p.text.d2d(0.06 * (1.0 - shown)));
+                }
+                gpu.draw_texture_cover(t, r, radius, shown);
+            }
             None => {
                 gpu.fill_round(r, radius, p.text.d2d(0.06));
                 if app.thumbs.failed(path) {
@@ -126,6 +135,9 @@ pub(super) fn draw_grid(app: &mut App, gpu: &mut Gpu) {
             gpu.stroke_round(rect(r.left - k, r.top - k, l.cell + k * 2.0, l.cell + k * 2.0), radius + k, cx.px(2.0).max(1.0), p.accent.d2d(1.0));
         }
         app.ui.targets.push((r, hit));
+    }
+    if let Some(g) = &mut app.grid {
+        g.fading = fading;
     }
     if n == 0 {
         let cx = Ctx { text: &app.text, s };

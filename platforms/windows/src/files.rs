@@ -4368,7 +4368,7 @@ fn edit_key(hwnd: HWND, f: &mut Field, key: VIRTUAL_KEY, ctrl: bool, shift: bool
     false
 }
 
-fn motion_wanted() -> bool {
+pub(crate) fn motion_wanted() -> bool {
     let mut on = windows::core::BOOL(1);
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
