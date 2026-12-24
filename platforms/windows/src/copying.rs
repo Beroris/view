@@ -223,9 +223,13 @@ unsafe extern "system" fn metered(_all: i64, done: i64, _stream: i64, _of_stream
 
 /// Copy one file, with its dates, attributes and whatever else is kept with it, to a name
 /// that must be free. A link that has taken the name since counts as taking it, even one that
-/// leads nowhere, which Windows would otherwise write through; that's what the second flag is
-/// for. If it can't be finished, Windows takes away what there is of it.
+/// leads nowhere. Windows refuses a file or a link to one by itself, but some versions of it
+/// write through a link to nothing, whatever the flags, so the name is looked at first. If it
+/// can't be finished, Windows takes away what there is of it.
 fn copy_file(job: &Job, progress: &Progress) -> Result<(), u32> {
+    if !free(&job.to) {
+        return Err(FILE_EXISTS);
+    }
     let (from, to) = (long(&job.from), long(&job.to));
     let meter = Meter { progress, counted: AtomicU64::new(0) };
     let copied = unsafe {
@@ -248,6 +252,7 @@ fn copy_file(job: &Job, progress: &Progress) -> Result<(), u32> {
     }
 }
 
+const FILE_EXISTS: u32 = 80;
 const DISK_FULL: u32 = 112;
 const HANDLE_DISK_FULL: u32 = 39;
 
