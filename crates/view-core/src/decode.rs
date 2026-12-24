@@ -209,13 +209,18 @@ fn heif_small(data: &[u8], full: (u32, u32), want: (u32, u32)) -> Option<heifer:
     let file = HeifFile::parse(data).ok()?;
     // How a picture is turned is said for each picture in the file separately. A copy whose
     // turns aren't those of the photo itself can't be trusted to be the right way up.
+    // One that's cropped by the file isn't tried: the copy may show what was cropped away.
     let turns = |id: ItemId| -> Option<Vec<(bool, u8)>> {
-        let all = file.item_properties(id).ok()?;
-        Some(all.filter_map(|p| match p {
-            Property::Rotation(quarter) => Some((false, *quarter)),
-            Property::Mirror(across) => Some((true, *across as u8)),
-            _ => None,
-        }).collect())
+        let mut turns = Vec::new();
+        for p in file.item_properties(id).ok()? {
+            match p {
+                Property::Rotation(quarter) => turns.push((false, *quarter)),
+                Property::Mirror(across) => turns.push((true, *across as u8)),
+                Property::CleanAperture { .. } => return None,
+                _ => {}
+            }
+        }
+        Some(turns)
     };
     let copies = file.referencing_items(file.primary_id, b"thmb");
     // The one `decode_thumbnail` would pick is the smallest, so only a file with one is sure.
@@ -767,8 +772,16 @@ mod tests {
         let p = decode(&data, Format::Heif, limits, &AtomicBool::new(false)).unwrap();
         assert_eq!((p.width, p.height), (1280, 960));
         assert_eq!((p.frames[0].bitmap.width, p.frames[0].bitmap.height), (320, 240));
-        let px = &p.frames[0].bitmap.data[0..4];
-        assert!(px[0].abs_diff(20) <= 6 && px[1].abs_diff(100) <= 6 && px[2].abs_diff(200) <= 6, "{px:?}");
+
+        // With detail in it, the copy isn't the same to the last bit as the photo shrunk, which
+        // tells which of them a decode used.
+        let pixels: Vec<u8> = (0..1280u32 * 960).flat_map(|i| [(i * 31 % 251) as u8, (i / 1280 % 256) as u8, (i * 7 % 239) as u8, 255]).collect();
+        let data = heifer::encode_rgba8(1280, 960, &pixels, &heifer::EncodeOptions::new().with_quality(95)).unwrap();
+        let mut copy = heif_small(&data, (1280, 960), (320, 240)).unwrap().data;
+        rgba_to_pbgra(&mut copy);
+        let made = |thumbnail| decode(&data, Format::Heif, Limits { thumbnail, ..limits }, &AtomicBool::new(false)).unwrap().frames.remove(0).bitmap.data;
+        assert!(made(true) == copy);
+        assert!(made(false) != copy);
     }
 
     #[test]

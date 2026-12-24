@@ -244,7 +244,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     b.ensure_icons(visible.clone());
     if g.grid && !b.virtual_dir() {
         // What's in view first, then the screenful below it, so it's there by the time it's scrolled to.
-        let ahead = visible.start..(visible.end + visible.len()).min(b.rows.len());
+        let ahead = visible.start..(visible.end + crate::thumbs::Thumbs::room_ahead(visible.len(), visible.len())).min(b.rows.len());
         let mut changing = false;
         for row in ahead.clone() {
             let it = &b.items[b.rows[row]];

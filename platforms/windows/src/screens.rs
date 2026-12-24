@@ -87,7 +87,7 @@ pub(super) fn draw_grid(app: &mut App, gpu: &mut Gpu) {
     let last_row = ((scroll + ch - l.top) / l.step).ceil().max(0.0) as usize;
     let (a, b) = ((first_row * l.cols).min(n), ((last_row + 1) * l.cols).min(n));
     // Thumbnails on screen first, then a screenful on either side, ready for scrolling.
-    let ahead = (b - a).max(l.cols);
+    let ahead = crate::thumbs::Thumbs::room_ahead(b - a, (b - a).max(l.cols) * 2) / 2;
     let order: Vec<usize> = (a..b).chain(b..(b + ahead).min(n)).chain((a.saturating_sub(ahead)..a).rev()).collect();
     app.thumbs.want(app.hwnd, order.iter().map(|&i| app.folder.entries[i].path.as_path()));
 

@@ -296,8 +296,7 @@ impl App {
         if self.grid.is_some() {
             self.begin_screen_switch(false);
         }
-        if self.grid.take().is_some() {
-            self.thumbs.settle();
+        if self.close_grid() {
             self.ui.show(true);
             self.arm_idle();
             self.invalidate();
@@ -311,11 +310,20 @@ impl App {
         }
         self.held_z = None;
         self.begin_screen_switch(true);
-        self.thumbs.many_hands();
+        self.thumbs.open_up();
         self.grid = Some(Grid { selected: self.folder.index, scroll: 0.0, target: 0.0, keyed: false, follow: false, fading: false, motion: crate::files::motion_wanted() });
         self.grid_reveal(true);
         self.ui.show(true);
         self.invalidate();
+    }
+
+    /// Put the grid away, with its thumbnails. False if it wasn't open.
+    pub(crate) fn close_grid(&mut self) -> bool {
+        let was = self.grid.take().is_some();
+        if was {
+            self.thumbs.settle();
+        }
+        was
     }
 
     fn grid_layout(&self) -> ui::GridLayout {
@@ -366,8 +374,7 @@ impl App {
         if self.grid.is_some() {
             self.begin_screen_switch(false);
         }
-        self.grid = None;
-        self.thumbs.settle();
+        self.close_grid();
         if index != self.folder.index && index < self.folder.len() {
             self.forward = index > self.folder.index;
             self.go(index, false);
@@ -463,7 +470,7 @@ impl App {
         let path = s.path.clone();
         match Editor::new(&path, &p.frames[0].bitmap, p.orient, self.user) {
             Some(e) => {
-                self.grid = None;
+                self.close_grid();
                 self.held_z = None;
                 if let Some(w) = &mut self.words {
                     w.selection = None;
@@ -1057,13 +1064,13 @@ impl App {
         }
         let slot = peek.folder.clone();
         *slot.lock().unwrap() = FolderFound { path: path.clone(), ..Default::default() };
-        // Another folder asked for meanwhile stops the work on this one.
-        let round = FOLDER_ROUND.fetch_add(1, Ordering::Relaxed) + 1;
-        let wanted = move || FOLDER_ROUND.load(Ordering::Relaxed) == round;
+        // Another card asked for meanwhile stops the work on this one.
+        let round = CARD_ROUND.load(Ordering::Relaxed);
+        let wanted = move || CARD_ROUND.load(Ordering::Relaxed) == round;
         let tell = move |put: &dyn Fn(&mut FolderFound)| {
             let mut found = slot.lock().unwrap();
-            // Looked at with the slot held: a newer folder has put its own there after moving
-            // the round on.
+            // Looked at with the slot held: a newer card moved the round on before its folder
+            // was put there.
             if wanted() {
                 put(&mut found);
                 drop(found);
@@ -1191,9 +1198,6 @@ fn copy_name(path: &Path, word: &str, ext: &str) -> PathBuf {
         .unwrap()
 }
 
-/// Which folder the preview's card is for, counted up with each: work for an earlier one stops.
-static FOLDER_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// How much is in a folder, all the way down, in words; nothing if it's no longer wanted.
 /// `slow` is called once if it's taking long enough to say so.
 fn folder_contents(dir: &Path, wanted: &dyn Fn() -> bool, slow: &dyn Fn()) -> Option<String> {
@@ -1263,7 +1267,7 @@ fn folder_pictures(dir: &Path, px: u32, wanted: &(dyn Fn() -> bool + Sync)) -> V
                 let wic = crate::wic::Wic::new();
                 while let Some((i, path)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, paths.get(i)?))).filter(|_| wanted()) {
                     // View's own, which keeps what's see-through: Windows' are black there.
-                    if let Some(b) = crate::thumbs::make_at(wic.as_ref(), path, px) {
+                    if let Some(b) = crate::thumbs::make_at(wic.as_ref(), path, px, true) {
                         made.lock().unwrap().push((i, b));
                     }
                 }

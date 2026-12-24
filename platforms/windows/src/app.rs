@@ -425,6 +425,10 @@ impl BarKind {
     }
 }
 
+/// Which card the preview is showing, counted up with each: work on a folder for an earlier one
+/// stops.
+static CARD_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What's been found out about the folder on the preview's card, each part as it's ready.
 #[derive(Default)]
 struct FolderFound {
@@ -3294,7 +3298,7 @@ impl App {
         if n == 0 || self.editor.is_some() || self.trim.is_some() {
             return;
         }
-        self.grid = None;
+        self.close_grid();
         let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
         if path.is_dir() {
             // A folder: open its first image.
@@ -3907,6 +3911,7 @@ impl App {
             lines.push(format!("Modified {}", util::local_time(t)));
         }
         let Some(peek) = &mut self.peek else { return };
+        CARD_ROUND.fetch_add(1, Ordering::Relaxed);
         peek.card = Some(Card { path: path.clone(), name, lines, count_line: usize::MAX, texture: None, loading: true, pictures: Vec::new() });
         let slot = peek.thumbnail.clone();
         let hwnd = self.hwnd.0 as isize;
