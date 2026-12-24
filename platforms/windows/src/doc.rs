@@ -1337,7 +1337,7 @@ impl Doc {
                 }
                 y += (24.0 * s).round();
                 let cols = list_columns(x, inner, s);
-                for (name, cx, cw, align) in [("Name", cols.name, cols.name_w, Align::Left), ("Size", cols.size, cols.size_w, Align::Right), ("Modified", cols.date, cols.date_w, Align::Right)] {
+                for (name, cx, cw, align) in [("Name", cols.name, cols.name_w, Align::Left), ("Size", cols.size, cols.size_w, Align::Right), ("Modified", cols.date, cols.date_w, Align::Right)].into_iter().filter(|c| c.2 > 0.0) {
                     if let Some(layout) = l.plain(name, 11.5, 600, cw, align) {
                         let (_, th) = Text::size(&layout);
                         l.pieces.push(Piece::Text { layout, x: cx, y: y + ((LIST_HEAD - 24.0) * s - th) / 2.0 + 0.5, h: th, ink: Ink::Dim, copy: None });
@@ -1655,7 +1655,8 @@ fn shown_rows(tree: &Tree, open: &HashSet<usize>) -> Vec<usize> {
     out
 }
 
-/// Where a zip's columns go, across a list `width` wide starting at `x`.
+/// Where a zip's columns go, across a list `width` wide starting at `x`. One there's no room
+/// for has no width, and isn't drawn.
 struct Columns {
     name: f32,
     name_w: f32,
@@ -1669,9 +1670,13 @@ fn list_columns(x: f32, width: f32, s: f32) -> Columns {
     let date_w = (96.0 * s).round();
     let size_w = (78.0 * s).round();
     let gap = (14.0 * s).round();
+    // The names get the room first: in a narrow window the dates go, then the sizes.
+    let date_w = if width - date_w - size_w - gap * 2.0 < 200.0 * s { 0.0 } else { date_w };
+    let size_w = if width - size_w - gap < 130.0 * s { 0.0 } else { size_w };
     let date = x + width - date_w;
-    let size = date - gap - size_w;
-    Columns { name: x, name_w: (size - gap - x).max(40.0 * s), size, size_w, date, date_w }
+    let size = date - if date_w > 0.0 { gap } else { 0.0 } - size_w;
+    let name_w = (size - if size_w > 0.0 { gap } else { 0.0 } - x).max(40.0 * s);
+    Columns { name: x, name_w, size, size_w, date, date_w }
 }
 
 /// The glyph for a file in a zip, from Windows' icon font, by its extension.
@@ -1736,9 +1741,9 @@ fn draw_rows(laid: &mut Laid, tree: &Tree, rows: &[usize], open: &HashSet<usize>
             let size = if n.folder && n.files == 0 { String::new() } else { view_core::human_bytes(n.size) };
             let date = n.modified.map(view_core::zip::date_text).unwrap_or_default();
             [
-                text.layout(&name, if n.folder { &folder_bold } else { &body }, (cols.size - 10.0 * s - nx).max(20.0 * s), rh),
-                text.layout(&size, &small, cols.size_w, rh),
-                text.layout(&date, &small, cols.date_w, rh),
+                text.layout(&name, if n.folder { &folder_bold } else { &body }, (cols.name + cols.name_w - nx).max(20.0 * s), rh),
+                (cols.size_w > 0.0).then(|| text.layout(&size, &small, cols.size_w, rh)).flatten(),
+                (cols.date_w > 0.0).then(|| text.layout(&date, &small, cols.date_w, rh)).flatten(),
             ]
         });
         for (i, (l, at)) in cached.iter().zip([nx, cols.size, cols.date]).enumerate() {
