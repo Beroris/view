@@ -147,6 +147,14 @@ fn free(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Whether nothing has this name just before it's written, spelled to the letter as `long`
+/// spells it. Written plainly, "a." is taken for "a" and "nul" for a device.
+fn still_free(path: &Path) -> bool {
+    let mut name = std::ffi::OsString::from("\\\\?\\");
+    name.push(path);
+    free(Path::new(&name))
+}
+
 /// What Windows calls a copy put beside the thing it's of: "a - Copy.txt", "a - Copy (2).txt".
 fn beside(from: &Path, folder: bool, taken: &HashSet<PathBuf>) -> Option<PathBuf> {
     let name = from.file_name()?.to_str()?;
@@ -227,7 +235,7 @@ unsafe extern "system" fn metered(_all: i64, done: i64, _stream: i64, _of_stream
 /// write through a link to nothing, whatever the flags, so the name is looked at first. If it
 /// can't be finished, Windows takes away what there is of it.
 fn copy_file(job: &Job, progress: &Progress) -> Result<(), u32> {
-    if !free(&job.to) {
+    if !still_free(&job.to) {
         return Err(FILE_EXISTS);
     }
     let (from, to) = (long(&job.from), long(&job.to));
@@ -257,7 +265,11 @@ const DISK_FULL: u32 = 112;
 const HANDLE_DISK_FULL: u32 = 39;
 
 /// Make a folder like another: its attributes, and what goes with them, such as its own icon.
+/// Its name must be free, as a file's must in `copy_file`.
 fn make_dir(like: &Path, to: &Path) -> Result<(), u32> {
+    if !still_free(to) {
+        return Err(FILE_EXISTS);
+    }
     let (like, to) = (long(like), long(to));
     unsafe { CreateDirectoryExW(PCWSTR(like.as_ptr()), PCWSTR(to.as_ptr()), None) }.map_err(|e| e.code().0 as u32 & 0xFFFF)
 }
@@ -625,5 +637,40 @@ mod tests {
             eprintln!("no permission to make links: not tried");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same for a folder.
+    #[test]
+    fn a_folder_is_not_made_through_a_link_that_leads_nowhere() {
+        let dir = scratch("folder-link");
+        let (from, link, target) = (dir.join("from"), dir.join("link"), dir.join("elsewhere"));
+        std::fs::create_dir(&from).unwrap();
+        if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+            assert!(make_dir(&from, &link).is_err());
+            assert!(!target.exists());
+        } else {
+            eprintln!("no permission to make links: not tried");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Names that Windows reads as something else when they're written plainly.
+    #[test]
+    fn odd_names_in_a_folder_are_copied_to_the_letter() {
+        let dir = scratch("odd-names");
+        let (from, into) = (dir.join("from"), dir.join("into"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        let exact = |folder: &Path, name: &str| PathBuf::from(format!("\\\\?\\{}\\{name}", folder.display()));
+        let names = ["a", "a.", "nul"];
+        for name in names {
+            std::fs::write(exact(&from, name), name).unwrap();
+        }
+        let out = copy_with(&[from], &into, &Progress::new(), 1);
+        assert!(out.left.is_empty() && out.failed.is_empty());
+        for name in names {
+            assert_eq!(std::fs::read(exact(&into.join("from"), name)).unwrap(), name.as_bytes());
+        }
+        std::fs::remove_dir_all(format!("\\\\?\\{}", dir.display())).unwrap();
     }
 }
