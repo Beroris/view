@@ -266,7 +266,6 @@ pub fn has_files() -> bool {
 /// The files on the clipboard, and whether they were cut (so pasting moves them).
 pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
     use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
     if !has_files() || !open(hwnd) {
         return None;
     }
@@ -281,25 +280,59 @@ pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
                 DragQueryFileW(drop, i, Some(&mut buf));
                 paths.push(PathBuf::from(crate::util::from_wide(&buf)));
             }
-            let f = registered("Preferred DropEffect");
-            let cut = f != 0
-                && GetClipboardData(f).ok().is_some_and(|h| {
-                    let h = HGLOBAL(h.0);
-                    let p = GlobalLock(h) as *const u32;
-                    if p.is_null() {
-                        return false;
-                    }
-                    let effect = p.read_unaligned();
-                    let _ = GlobalUnlock(h);
-                    effect & DROPEFFECT_MOVE.0 != 0
-                });
-            (paths, cut)
+            (paths, is_cut())
         })
     };
     unsafe {
         let _ = CloseClipboard();
     }
     found.filter(|(paths, _)| !paths.is_empty())
+}
+
+/// Whether what's on the clipboard is there to be moved: files that were cut.
+fn is_cut() -> bool {
+    use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    let f = registered("Preferred DropEffect");
+    if f == 0 || unsafe { IsClipboardFormatAvailable(f) }.is_err() {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = GetClipboardData(f) else { return false };
+        let h = HGLOBAL(h.0);
+        let p = GlobalLock(h) as *const u32;
+        if p.is_null() {
+            return false;
+        }
+        let effect = p.read_unaligned();
+        let _ = GlobalUnlock(h);
+        effect & DROPEFFECT_MOVE.0 != 0
+    }
+}
+
+/// The files that have been cut and not pasted yet, here or in another program. Copied ones
+/// aren't read: whoever put them there may have to work to hand them over.
+pub fn cut_files(hwnd: HWND) -> Vec<PathBuf> {
+    if !has_files() || !open(hwnd) {
+        return Vec::new();
+    }
+    let cut = is_cut();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    if cut { paste_files(hwnd).filter(|(_, cut)| *cut).map_or(Vec::new(), |(paths, _)| paths) } else { Vec::new() }
+}
+
+/// A number that changes whenever what's on the clipboard does.
+pub fn clip_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// Empty the clipboard, if it's still as it was at this number.
+pub fn clear_clip(hwnd: HWND, number: u32) {
+    if clip_number() == number {
+        with_clipboard(hwnd, || true);
+    }
 }
 
 // ---- Files ----

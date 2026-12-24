@@ -870,6 +870,10 @@ pub struct Browser {
     typed: bool,
     /// Files to select when the folder's next read: the ones just renamed together.
     select_many: HashSet<PathBuf>,
+    /// The files that have been cut, here or elsewhere, and not pasted yet: they're drawn faint.
+    cut: HashSet<PathBuf>,
+    /// The paste that's moving them, and the clipboard's number when it began.
+    cut_pasted: Option<(usize, u32)>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
     jump: going::Jump,
     batch: Option<renaming::Batch>,
@@ -2301,7 +2305,11 @@ impl Browser {
             }
             Act::Paste => {
                 if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
-                    self.transfer(paths, self.dir.clone(), cut);
+                    let number = shell::clip_number();
+                    let token = self.transfer(paths, self.dir.clone(), cut);
+                    if cut {
+                        self.cut_pasted = token.map(|t| (t, number));
+                    }
                 } else {
                     self.paste_as_file();
                 }
@@ -4216,6 +4224,7 @@ impl Browser {
                 self.refresh_drives();
                 return None;
             }
+            WM_CLIPBOARDUPDATE => self.clip_changed(),
             WM_LISTED => self.on_listed(),
             WM_FOUND => self.on_found(),
             WM_LINKED => self.take_linked(),
@@ -4298,6 +4307,7 @@ impl Browser {
                 }
             }
             WM_DESTROY => unsafe {
+                let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(self.hwnd);
                 if self.pick.is_none() {
                     util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
                 }
@@ -4495,7 +4505,14 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     }
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
-    unsafe { DragAcceptFiles(hwnd, true) };
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+        let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+        // What was cut before there was a window to hear of it.
+        if shell::has_files() {
+            let _ = PostMessageW(Some(hwnd), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
     let Some(text) = Text::new() else { return 1 };
 
     util::trace("files: text ready");
@@ -4549,6 +4566,8 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         next_op: 0,
         typed: false,
         select_many: HashSet::new(),
+        cut: HashSet::new(),
+        cut_pasted: None,
         jump: going::Jump::default(),
         batch: None,
         sheet_fields: Vec::new(),

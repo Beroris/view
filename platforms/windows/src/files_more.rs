@@ -790,6 +790,15 @@ impl Browser {
         true
     }
 
+    /// Something else is on the clipboard: which files are drawn as cut may have changed.
+    pub(super) fn clip_changed(&mut self) {
+        let cut: HashSet<PathBuf> = shell::cut_files(self.hwnd).into_iter().collect();
+        if cut != self.cut {
+            self.cut = cut;
+            self.invalidate();
+        }
+    }
+
     fn next_token(&mut self) -> usize {
         self.next_op += 1;
         self.next_op
@@ -800,6 +809,13 @@ impl Browser {
     pub(super) fn op_done(&mut self, token: usize) {
         let alone = self.inflight.remove(&token).is_some_and(|(_, alone)| alone);
         let making = self.busy.remove(&token).unwrap_or(false);
+        // Cut files that have been moved can't be pasted again. If the move was called off,
+        // they're all still there, and still cut.
+        if let Some((_, number)) = self.cut_pasted.take_if(|(t, _)| *t == token) {
+            if self.cut.iter().take(20).any(|p| !p.exists()) {
+                shell::clear_clip(self.hwnd, number);
+            }
+        }
         self.copies.remove(&token);
         self.going.remove(&token);
         if !self.busy.values().any(|&making| making) {
