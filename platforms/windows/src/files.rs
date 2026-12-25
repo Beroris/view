@@ -4148,7 +4148,8 @@ impl Browser {
                 }
             }
             WM_SYSKEYDOWN => {
-                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), true) {
+                // F10 comes this way without Alt too, and bit 29 says whether Alt was down.
+                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), wp.0 as u16 != VK_F10.0 || lp.0 & (1 << 29) != 0) {
                     return None;
                 }
             }
