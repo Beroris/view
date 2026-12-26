@@ -145,7 +145,7 @@ mod tests {
         let (busy, free) = (dir.join("inner\\busy.txt"), dir.join("free.txt"));
         std::fs::write(&free, "x").unwrap();
         // Shared for reading only, as an editor holds a document.
-        let open = std::fs::OpenOptions::new().write(true).create(true).share_mode(1).open(&busy).unwrap();
+        let open = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(1).open(&busy).unwrap();
         let (left, note) = without(vec![busy.clone(), free.clone()], "deleted");
         assert_eq!(left, [free.clone()]);
         let note = note.unwrap();
