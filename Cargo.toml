@@ -115,6 +115,13 @@ opt-level = 3
 [profile.release.package.rayon-core]
 opt-level = 3
 
+# For trying things out: quick to build again, but bigger and slower. Never released.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
 [profile.dev]
 opt-level = 1
 
