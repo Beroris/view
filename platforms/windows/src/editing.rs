@@ -263,6 +263,13 @@ impl TextEditor {
         match msg {
             WM_IME_STARTCOMPOSITION => self.composing.set(true),
             WM_IME_ENDCOMPOSITION => self.composing.set(false),
+            // Chinese and Japanese letters that another program types, such as one for dictation.
+            // RichEdit shows them as empty boxes: it looks for a font that has them only when
+            // text is put in or a keyboard for the language is on.
+            WM_CHAR if !self.composing.get() && (0x2E80..0xA000).contains(&wp.0) => {
+                self.insert(&to_text(&[wp.0 as u16]));
+                return Some(LRESULT(0));
+            }
             _ => {}
         }
         self.services.send(msg, wp, lp)
@@ -1021,5 +1028,40 @@ impl Drop for Keeper {
             drop(line);
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+
+    fn font(ed: &TextEditor, at: usize) -> String {
+        unsafe { ed.services.tom.Range(at as i32, at as i32 + 1).and_then(|r| r.GetFont()).and_then(|f| f.GetName()) }.unwrap().to_string()
+    }
+
+    #[test]
+    fn letters_the_page_font_lacks_get_one_that_has_them() {
+        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED, 0, 0, 800, 600, None, None, None, None) }.unwrap();
+        let (text, palette) = (Text::new().unwrap(), crate::theme::palette(&Default::default()));
+        let area = rect(0.0, 0.0, 800.0, 600.0);
+        let ed = TextEditor::new(window, &text, &palette, 1.0, area, "a\u{3042}", (Look::None, false), true).unwrap();
+        // Read from a file.
+        assert_ne!(font(&ed, 1), font(&ed, 0));
+        // At another size.
+        ed.place(&text, &palette, 1.5, area);
+        assert_ne!(font(&ed, 1), font(&ed, 0));
+        // Pasted, then typed by a program.
+        ed.select((2, 2));
+        ed.insert("\u{65e5}");
+        ed.pass(WM_CHAR, WPARAM(0x3044), LPARAM(1));
+        ed.pass(WM_CHAR, WPARAM(b'b' as usize), LPARAM(1));
+        ed.sync();
+        assert_eq!(ed.text(), "a\u{3042}\u{65e5}\u{3044}b");
+        assert_ne!(font(&ed, 2), font(&ed, 0));
+        assert_ne!(font(&ed, 3), font(&ed, 0));
+        assert_eq!(font(&ed, 4), font(&ed, 0));
+        drop(ed);
+        let _ = unsafe { DestroyWindow(window) };
     }
 }
