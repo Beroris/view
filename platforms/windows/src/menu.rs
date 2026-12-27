@@ -96,6 +96,29 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
         ];
         return crate::popup::show(app, &entries, x, y, app.ui.menu_anchor.is_some());
     }
+    if let Some(edit) = app.peek.as_ref().and_then(|p| p.edit.as_ref()) {
+        use crate::editing::Act;
+        let act = |label, key, act, enabled| item(label, key, Cmd::Text(act), enabled);
+        let picked = edit.editor.has_selection();
+        let entries = vec![
+            act("Undo", "Ctrl+Z", Act::Undo, edit.editor.can_undo()),
+            act("Redo", "Ctrl+Y", Act::Redo, edit.editor.can_redo()),
+            Entry::Separator,
+            act("Cut", "Ctrl+X", Act::Cut, picked),
+            act("Copy", "Ctrl+C", Act::Copy, picked),
+            act("Paste", "Ctrl+V", Act::Paste, true),
+            act("Select all", "Ctrl+A", Act::SelectAll, true),
+            Entry::Separator,
+            act("Find…", "Ctrl+F", Act::Find, true),
+            act("Replace…", "Ctrl+H", Act::Replace, true),
+            act("Go to line…", "Ctrl+G", Act::Line, true),
+            check("Wrap long lines", "", Cmd::Text(Act::Wrap), s.text_wrap),
+            Entry::Separator,
+            act("Save", "Ctrl+S", Act::Save, edit.changed),
+            act("Done", "", Act::Done, true),
+        ];
+        return crate::popup::show(app, &entries, x, y, false);
+    }
     let has = app.shown.as_ref().is_some_and(|x| x.picture.is_some());
     let file = app.folder.current().is_some();
     let fitted = app.vp.is_fitted();
@@ -216,7 +239,7 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
     }
     if video {
         entries.push(item("Trim…", "E", Cmd::Edit, true));
-    } else if editable {
+    } else if editable || app.can_edit_text() {
         entries.push(item("Edit…", "E", Cmd::Edit, true));
     }
     if has && app.peek.is_none() {

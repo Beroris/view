@@ -21,12 +21,18 @@ pub struct Copy {
     pub text: String,
     pub form: Form,
     pub owner: Owner,
+    /// Which bytes of the file the text was made from: `Draft::mark`.
+    pub was: u64,
+}
+
+/// FNV-1a: only has to be the same from one version of View to the next.
+pub(crate) fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Where the copy for `path` goes. Paths that differ only in capitals are one file on Windows.
 fn place(folder: &Path, path: &str, owner: Owner) -> PathBuf {
-    // FNV-1a: only has to be the same from one version of View to the next.
-    let hash = path.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let hash = hash(path.to_lowercase().bytes());
     folder.join(format!("{hash:016x}-{}.json", owner.process))
 }
 
@@ -89,7 +95,7 @@ mod tests {
     }
 
     fn copy(text: &str, owner: Owner) -> Copy {
-        Copy { path: r"C:\Notes\a.txt".into(), text: text.into(), form: decode(b"caf\xe9\r\n").form, owner }
+        Copy { path: r"C:\Notes\a.txt".into(), text: text.into(), form: decode(b"caf\xe9\r\n").form, owner, was: 5 }
     }
 
     #[test]

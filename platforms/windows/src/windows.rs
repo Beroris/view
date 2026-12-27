@@ -4,6 +4,7 @@ mod app;
 mod cmd;
 mod copying;
 mod doc;
+mod editing;
 mod editor;
 mod explorer;
 mod fileops;
@@ -22,7 +23,7 @@ mod ocr;
 mod pasted;
 mod pdf;
 mod pick;
-#[allow(dead_code)] // Until the editor is in.
+mod rich;
 mod saving;
 mod popup;
 mod shell;

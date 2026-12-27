@@ -38,6 +38,8 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
+#[path = "text_edit.rs"]
+mod text_edit;
 #[path = "tools.rs"]
 mod tools;
 
@@ -72,6 +74,8 @@ const TIMER_SPEED: usize = 10;
 const TIMER_SPEEDS: usize = 11;
 /// A few seconds after the window opens: look for a new version, if it's time to.
 const TIMER_UPDATE: usize = 12;
+/// Keeps a recovery copy of the text being edited.
+const TIMER_KEEP: usize = 13;
 /// Where the words read off a photo are left: the photo, how it was turned, and the words.
 type OcrSlot = Arc<Mutex<Option<(PathBuf, Orient, Option<view_core::pdftext::PageText>)>>>;
 
@@ -192,6 +196,8 @@ enum Drag {
     Text,
     /// Placing the caret or selecting in the find or page box.
     Field,
+    /// The same in the bar for editing text.
+    EditField(u8),
     /// Dragging a table in the preview about, from this point.
     Scroll { x: i32, y: i32 },
     /// Moving the preview, held this far from its top-left corner (in screen pixels).
@@ -379,6 +385,10 @@ pub struct Peek {
     places: HashMap<PathBuf, (f32, f32)>,
     /// The find or page box over a document, while it's open.
     pub bar: Option<Bar>,
+    /// The kind of text file it is, if it is one.
+    pub text: Option<view_core::kind::TextKind>,
+    /// The file is being edited, in a window of its own. `doc` is put away meanwhile.
+    pub edit: Option<crate::editing::Editing>,
     /// Where its middle was dragged to, on screen, while it stays open; the next file shows
     /// there too. Forgotten when it closes.
     moved: Option<(i32, i32)>,
@@ -449,6 +459,14 @@ pub struct Card {
     pub loading: bool,
     /// For a folder: some of the pictures in it.
     pub pictures: Vec<Texture>,
+}
+
+/// The scaling Windows has set for the screen a window is on, as dots per inch. A build made with
+/// `VIEW_TEST_SCALE` set takes a percentage from that variable instead, to be tried at other
+/// scalings without changing Windows' settings.
+pub fn window_dpi(hwnd: HWND) -> u32 {
+    let test = option_env!("VIEW_TEST_SCALE").and_then(|_| std::env::var("VIEW_TEST_SCALE").ok()?.parse::<u32>().ok());
+    test.map_or_else(|| unsafe { GetDpiForWindow(hwnd) }, |percent| percent * 96 / 100).clamp(96, 480)
 }
 
 pub fn scale(dpi: u32) -> f32 {
@@ -1737,6 +1755,9 @@ impl App {
         if (self.editor.is_some() || self.trim.is_some()) && !cmd.while_editing() {
             return;
         }
+        if self.editing_text() && !matches!(cmd, Cmd::Text(_) | Cmd::Close | Cmd::Minimize | Cmd::Maximize | Cmd::Fullscreen | Cmd::About) {
+            return;
+        }
         // A PDF zooms its pages, not a picture.
         if matches!(cmd, Cmd::ZoomIn | Cmd::ZoomOut | Cmd::Fit | Cmd::FitOrActual) && self.pdf_zoom(cmd) {
             return;
@@ -1764,7 +1785,9 @@ impl App {
                 self.strip_at = self.folder.index as f32;
                 self.changed();
             }
+            Cmd::Edit if self.can_edit_text() => self.start_text_edit(None),
             Cmd::Edit => self.start_edit(),
+            Cmd::Text(act) => self.text_act(act),
             Cmd::EditSave | Cmd::EditSaveCopy | Cmd::EditCancel | Cmd::EditReset | Cmd::EditAspect(_) | Cmd::EditTurn(_) | Cmd::TrimSound | Cmd::TrimMark(_) | Cmd::TrimSplit | Cmd::TrimDelete | Cmd::TrimPartSound => self.edit_command(cmd),
             Cmd::Open => {
                 let exts = self.extensions.lock().unwrap().clone();
@@ -2254,6 +2277,7 @@ impl App {
         self.show_cursor(true);
         // The controls under the mouse are behind the dialog now.
         self.ui.hover = None;
+        self.text_refocus();
         self.invalidate();
     }
 
@@ -2271,8 +2295,11 @@ impl App {
                 self.recycle(&path);
             }
             (ui::Ask::Discard, Some(0)) => self.edit_cancel(true),
+            (ui::Ask::Text(question), button) => self.answer_text(question, button),
+            (ui::Ask::Recover(copy), button) => self.answer_recovery(*copy, button),
             _ => {}
         }
+        self.text_refocus();
     }
 
     /// Keys while a dialog is up. Everything is swallowed, so nothing happens behind it.
@@ -3002,7 +3029,7 @@ impl App {
                     }
                 }
             }
-            Some(Drag::Scroll { .. }) | Some(Drag::Pan { .. }) | Some(Drag::Volume) | Some(Drag::Field) | Some(Drag::Move { .. }) | Some(Drag::Out { .. }) => {}
+            Some(Drag::Scroll { .. }) | Some(Drag::Pan { .. }) | Some(Drag::Volume) | Some(Drag::Field | Drag::EditField(_)) | Some(Drag::Move { .. }) | Some(Drag::Out { .. }) => {}
             Some(Drag::Thumb { index, .. }) => {
                 if self.ui.hit(x as f32, y as f32) == Some(ui::Hit::Thumb(index as u32)) {
                     self.grid_open(index);
@@ -3747,7 +3774,8 @@ impl App {
 
     /// Show a file from File Explorer. Images open as pictures; anything else as a card.
     pub fn peek_open(&mut self, anchor: HWND, path: PathBuf) {
-        if self.peek.is_none() {
+        // Text being edited isn't put aside for another file.
+        if self.peek.is_none() || self.editing_text() {
             return;
         }
         let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
@@ -3781,6 +3809,9 @@ impl App {
             *self.extensions.lock().unwrap() = supported_extensions();
         }
         let kind = self.kind_of(&path);
+        if let Some(peek) = &mut self.peek {
+            peek.text = if let Kind::Text(text) = kind { Some(text) } else { None };
+        }
         // Whether the window can take its size now, or waits to learn the picture's.
         let mut waits = false;
         match kind {
@@ -3848,6 +3879,7 @@ impl App {
         }
         self.selection_changed();
         self.set_title();
+        self.offer_recovery();
         self.invalidate();
     }
 
@@ -4410,6 +4442,7 @@ impl App {
             VK_W if ctrl => return self.run(Cmd::Close),
             VK_C if ctrl => return self.run(Cmd::CopyText),
             VK_I if !ctrl => return self.run(Cmd::Info),
+            VK_E if !ctrl => return self.run(Cmd::Edit),
             VK_F1 => return self.run(Cmd::About),
             VK_OEM_PLUS | VK_ADD => return self.run(Cmd::ZoomIn),
             VK_OEM_MINUS | VK_SUBTRACT => return self.run(Cmd::ZoomOut),
@@ -4452,6 +4485,11 @@ impl App {
 
     /// Messages only the preview gets.
     fn handle_peek(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.editing_text() {
+            if let Some(r) = self.handle_text(msg, wp, lp) {
+                return Some(r);
+            }
+        }
         match msg {
             WM_NCCALCSIZE if wp.0 != 0 => {
                 // All of it is View's to draw in. Maximised, Windows hangs the frame past the
@@ -4472,7 +4510,7 @@ impl App {
             WM_MOUSEACTIVATE if !self.is_standalone() => Some(LRESULT(MA_NOACTIVATE as isize)),
             // The pane moved to another screen along with the browser it's in.
             WM_DPICHANGED_AFTERPARENT => {
-                self.dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+                self.dpi = window_dpi(self.hwnd);
                 self.text.reset();
                 self.relayout();
                 Some(LRESULT(0))
@@ -4986,7 +5024,7 @@ pub fn create(start: Start) -> Option<HWND> {
     }
     style_frame(hwnd, &palette);
     unsafe { DragAcceptFiles(hwnd, true) };
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let dpi = window_dpi(hwnd);
 
     let settings = start.settings;
     let cache_budget = if settings.cache_mb > 0 { (settings.cache_mb as usize) << 20 } else { view_core::cache::default_budget(util::total_memory()) };
@@ -5043,6 +5081,8 @@ pub fn create(start: Start) -> Option<HWND> {
             thumbnail: Arc::new(Mutex::new(None)),
             places: HashMap::new(),
             bar: None,
+            text: None,
+            edit: None,
             moved: None,
             mode: if start.standalone { PeekMode::Window } else { PeekMode::Popup },
             font: None,

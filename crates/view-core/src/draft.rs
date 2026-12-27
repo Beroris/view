@@ -1,6 +1,7 @@
 //! A text file that's open for editing: what it held when it was read, whether another program
 //! has changed it since, and the bytes a save should write.
 
+use crate::recovery::hash;
 use crate::text_form::{Decoded, Unencodable, decode};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,10 @@ pub struct Draft {
     saved: Decoded,
     /// None when it isn't known, and then the file is read again to compare.
     stamp: Option<Stamp>,
+    /// Which bytes the file held when it was read or saved.
+    mark: u64,
+    /// The text being edited was made from other bytes than the file held.
+    outdated: bool,
 }
 
 /// A file's bytes, and its stamp if nothing wrote to it while it was being read.
@@ -72,7 +77,7 @@ impl Draft {
         if !saved.can_edit() || saved.save(&saved.text).ok().as_deref() != Some(&bytes[..]) {
             return Err(ReadOnly::NotPlainText);
         }
-        Ok(Draft { path: path.to_path_buf(), saved, stamp })
+        Ok(Draft { path: path.to_path_buf(), saved, stamp, mark: hash(bytes), outdated: false })
     }
 
     pub fn path(&self) -> &Path {
@@ -82,6 +87,17 @@ impl Draft {
     /// The text as last read or saved, and how it's written.
     pub fn saved(&self) -> &Decoded {
         &self.saved
+    }
+
+    /// Which bytes the file held, for a recovery copy to say what it was made from.
+    pub fn mark(&self) -> u64 {
+        self.mark
+    }
+
+    /// The text comes from a recovery copy made when the file had this mark. If the file has
+    /// been written to since, it counts as changed until it's saved from here.
+    pub fn based_on(&mut self, mark: u64) {
+        self.outdated = mark != self.mark;
     }
 
     pub fn is_changed(&self, now: &str) -> bool {
@@ -100,6 +116,9 @@ impl Draft {
             Err(e) if e.kind() == ErrorKind::NotFound => return OnDisk::Gone,
             Err(e) => return OnDisk::Unreadable(e),
         };
+        if self.outdated {
+            return OnDisk::Changed;
+        }
         if self.stamp.is_some() && Stamp::of(&meta) == self.stamp {
             return OnDisk::Same;
         }
@@ -120,6 +139,8 @@ impl Draft {
             Ok(Some((there, stamp))) if there == bytes => {
                 self.saved = self.saved.again(bytes);
                 self.stamp = stamp;
+                self.mark = hash(there);
+                self.outdated = false;
                 true
             }
             _ => false,
@@ -203,6 +224,26 @@ mod tests {
         let path = file("empty", b"");
         let draft = Draft::open(&path, 100).unwrap();
         assert_eq!(draft.bytes("a\nb").unwrap(), b"a\r\nb");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recovered_text_doesnt_silently_replace_a_newer_file() {
+        let path = file("recovered", b"old");
+        let mark = Draft::open(&path, 100).unwrap().mark();
+        let mut same = Draft::open(&path, 100).unwrap();
+        same.based_on(mark);
+        assert!(matches!(same.on_disk(), OnDisk::Same));
+        // Written to between the crash and now.
+        std::fs::write(&path, b"new").unwrap();
+        let mut newer = Draft::open(&path, 100).unwrap();
+        newer.based_on(mark);
+        assert!(matches!(newer.on_disk(), OnDisk::Changed));
+        // Saved from here, after asking, it's this text's file again.
+        std::fs::write(&path, b"both").unwrap();
+        assert!(newer.written(b"both"));
+        assert!(matches!(newer.on_disk(), OnDisk::Same));
+        assert_ne!(newer.mark(), mark);
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -35,33 +35,13 @@ fn plain_path(path: &Path) -> String {
 /// that stops partway, leaves the old file whole. The swap keeps the old file's attributes and
 /// permissions. Only where no file can be made beside it, or the swap is refused, such as in a
 /// folder that can't be written to or on some network drives, is the file itself written over.
-pub fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
+pub fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut target = path.to_path_buf();
     // A link stays a link: the file it leads to is the one replaced.
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_symlink()) {
         target = std::fs::canonicalize(&target)?;
     }
     replace(&target, bytes, &Steps { make: &make_beside, write: &|file, bytes| file.write_all(bytes), swap: &swap_in })
-}
-
-/// Why a file wasn't written.
-#[derive(Debug)]
-pub struct NotWritten {
-    error: Error,
-    /// The file itself was written to, so its time changed even if its old text is back.
-    pub touched: bool,
-}
-
-impl From<Error> for NotWritten {
-    fn from(error: Error) -> NotWritten {
-        NotWritten { error, touched: false }
-    }
-}
-
-impl std::fmt::Display for NotWritten {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.error.fmt(f)
-    }
 }
 
 /// When a process started, in Windows' own count. None if it isn't running.
@@ -108,21 +88,18 @@ enum Failure {
     Missing(std::io::Error),
 }
 
-fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), NotWritten> {
+fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
     let Ok((mut file, temp)) = (steps.make)(target) else {
         return write_over(target, bytes, steps).map_err(|failure| match failure {
-            Failure::Untouched(error) | Failure::Missing(error) => error.into(),
-            Failure::Kept(error) => NotWritten { error, touched: true },
-            Failure::Damaged(error) => {
-                NotWritten { error: Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this window open and save a copy somewhere else.")), touched: true }
-            }
+            Failure::Untouched(error) | Failure::Missing(error) | Failure::Kept(error) => error,
+            Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this window open and copy your text to another file.")),
         });
     };
     // A full disk, most often. Writing over the file itself would then lose the old text too.
     if let Err(error) = (steps.write)(&mut file, bytes).and_then(|()| flush(&file)) {
         drop(file);
         let _ = std::fs::remove_file(&temp);
-        return Err(error.into());
+        return Err(error);
     }
     drop(file);
     if (steps.swap)(target, &temp) {
@@ -133,7 +110,7 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), NotWritten>
     let kept = |error: Error| Error::new(error.kind(), format!("{error}\n\nThe new text is in {}", plain_path(&temp)));
     if matches!(target.try_exists(), Ok(false)) {
         // The swap took the old file away and stopped there. The new one is whole: it goes in.
-        return std::fs::rename(&temp, target).map_err(|error| kept(error).into());
+        return std::fs::rename(&temp, target).map_err(kept);
     }
     match write_over(target, bytes, steps) {
         Ok(()) => {
@@ -141,16 +118,11 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), NotWritten>
             Ok(())
         }
         // Looked at again: a network drive may have gone, and the file with it.
-        Err(Failure::Untouched(error)) if matches!(target.try_exists(), Ok(true)) => {
+        Err(Failure::Untouched(error) | Failure::Kept(error)) if matches!(target.try_exists(), Ok(true)) => {
             let _ = std::fs::remove_file(&temp);
-            Err(error.into())
+            Err(error)
         }
-        Err(Failure::Kept(error)) if matches!(target.try_exists(), Ok(true)) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(NotWritten { error, touched: true })
-        }
-        Err(Failure::Untouched(error) | Failure::Missing(error)) => Err(kept(error).into()),
-        Err(Failure::Kept(error) | Failure::Damaged(error)) => Err(NotWritten { error: kept(error), touched: true }),
+        Err(Failure::Untouched(error) | Failure::Missing(error) | Failure::Kept(error) | Failure::Damaged(error)) => Err(kept(error)),
     }
 }
 
@@ -373,8 +345,7 @@ mod tests {
         let mut rights = std::fs::metadata(&path).unwrap().permissions();
         rights.set_readonly(true);
         std::fs::set_permissions(&path, rights.clone()).unwrap();
-        let error = write_replacing(&path, b"new").unwrap_err();
-        assert!(!error.touched);
+        assert!(write_replacing(&path, b"new").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
         assert_eq!(count(&dir), 1);
         #[allow(clippy::permissions_set_readonly_false)]

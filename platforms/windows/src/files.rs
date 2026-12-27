@@ -36,7 +36,6 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -4567,7 +4566,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     let look = view_core::settings::FolderView { view: settings.files.view, sort: settings.files.sort, descending: settings.files.descending, used: 0 };
     let b = Box::new(Browser {
         hwnd,
-        dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
+        dpi: crate::app::window_dpi(hwnd),
         settings,
         closed: Vec::new(),
         look,

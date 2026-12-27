@@ -1,9 +1,11 @@
-//! What a RichEdit without a window needs from the window it's in: somewhere to draw, a caret,
-//! timers, the mouse, language input, and a way for screen readers to find it.
+//! Windows' own text editor, RichEdit, without a window: what it needs from the window it's in is
+//! somewhere to draw, a caret, timers, the mouse, language input, and a way for screen readers to
+//! find it.
 
-use crate::trial::note;
-use std::cell::{Cell, OnceCell};
+use crate::util::trace;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::Gdi::*;
@@ -16,9 +18,12 @@ use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, IUnknownImpl, Interface, PCSTR, Result, implement, s, w};
+use windows::core::{BOOL, ComObject, Error, GUID, HRESULT, IUnknown, IUnknownImpl, Interface, PCSTR, Result, implement, s, w};
 
+/// The caret's blinking.
 pub const BLINK: usize = 0x7001;
+/// RichEdit numbers its timers from nothing, as View does its own: in the window they're from here.
+const TIMERS: usize = 0x8000;
 
 /// What the control has told its host. Only read and set, never held across a call.
 #[derive(Default)]
@@ -30,14 +35,22 @@ pub struct Shared {
     pub caret_size: Cell<(i32, i32)>,
     pub caret_on: Cell<bool>,
     pub blink_on: Cell<bool>,
+    /// The text has changed since this was last taken.
     pub changed: Cell<bool>,
-    pub selection: Cell<COLORREF>,
-    pub selected_text: Cell<COLORREF>,
+    /// View is drawing, or colouring the text: what the control says meanwhile is no news.
+    pub busy: Cell<bool>,
     pub bits: Cell<u32>,
+    /// How the text looks where nothing else is said. The control keeps pointers to these.
+    pub chars: Cell<CHARFORMAT2W>,
+    pub para: Cell<PARAFORMAT2>,
 }
 
 impl Shared {
     fn redraw(&self) {
+        // Asked for while drawing, it would have the window draw for ever.
+        if self.busy.get() {
+            return;
+        }
         let _ = unsafe { InvalidateRect(Some(self.hwnd.get()), None, false) };
     }
 
@@ -51,9 +64,7 @@ impl Shared {
 
 #[implement(ITextHost2)]
 struct Host {
-    shared: &'static Shared,
-    chars: &'static CHARFORMAT2W,
-    para: &'static PARAFORMAT2,
+    shared: Rc<Shared>,
 }
 
 impl ITextHost_Impl for Host_Impl {
@@ -100,10 +111,10 @@ impl ITextHost_Impl for Host_Impl {
         true.into()
     }
     fn TxSetTimer(&self, id: u32, ms: u32) -> BOOL {
-        (unsafe { SetTimer(Some(self.shared.hwnd.get()), id as usize, ms, None) } != 0).into()
+        (unsafe { SetTimer(Some(self.shared.hwnd.get()), TIMERS + id as usize, ms, None) } != 0).into()
     }
     fn TxKillTimer(&self, id: u32) {
-        let _ = unsafe { KillTimer(Some(self.shared.hwnd.get()), id as usize) };
+        let _ = unsafe { KillTimer(Some(self.shared.hwnd.get()), TIMERS + id as usize) };
     }
     fn TxScrollWindowEx(&self, _: i32, _: i32, _: *mut RECT, _: *mut RECT, _: HRGN, _: *mut RECT, _: SCROLL_WINDOW_FLAGS) {
         self.shared.redraw();
@@ -145,18 +156,16 @@ impl ITextHost_Impl for Host_Impl {
         Ok(())
     }
     fn TxGetCharFormat(&self, f: *const *const CHARFORMATW) -> Result<()> {
-        unsafe { *(f as *mut *const CHARFORMATW) = &self.chars.Base };
+        unsafe { *(f as *mut *const CHARFORMATW) = self.shared.chars.as_ptr() as *const CHARFORMATW };
         Ok(())
     }
     fn TxGetParaFormat(&self, f: *const *const PARAFORMAT) -> Result<()> {
-        unsafe { *(f as *mut *const PARAFORMAT) = &self.para.Base };
+        unsafe { *(f as *mut *const PARAFORMAT) = self.shared.para.as_ptr() as *const PARAFORMAT };
         Ok(())
     }
     fn TxGetSysColor(&self, index: SYS_COLOR_INDEX) -> COLORREF {
         match index {
-            COLOR_HIGHLIGHT => self.shared.selection.get(),
-            COLOR_HIGHLIGHTTEXT => self.shared.selected_text.get(),
-            COLOR_WINDOWTEXT => self.chars.Base.crTextColor,
+            COLOR_WINDOWTEXT => self.shared.chars.get().Base.crTextColor,
             _ => COLORREF(unsafe { GetSysColor(index) }),
         }
     }
@@ -169,7 +178,7 @@ impl ITextHost_Impl for Host_Impl {
         Ok(())
     }
     fn TxGetScrollBars(&self, bars: *mut u32) -> Result<()> {
-        unsafe { *bars = WS_VSCROLL.0 | ES_AUTOVSCROLL as u32 | ES_MULTILINE as u32 };
+        unsafe { *bars = WS_VSCROLL.0 | WS_HSCROLL.0 | (ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_MULTILINE) as u32 };
         Ok(())
     }
     fn TxGetPasswordChar(&self) -> Result<i8> {
@@ -194,7 +203,7 @@ impl ITextHost_Impl for Host_Impl {
         Ok(())
     }
     fn TxNotify(&self, code: u32, _: *mut c_void) -> Result<()> {
-        if code == EN_CHANGE {
+        if code == EN_CHANGE && !self.shared.busy.get() {
             self.shared.changed.set(true);
         }
         self.shared.redraw();
@@ -241,7 +250,7 @@ impl ITextHost2_Impl for Host_Impl {
     }
     fn TxGetWindowStyles(&self, style: *mut u32, ex: *mut u32) -> Result<()> {
         unsafe {
-            *style = WS_VISIBLE.0 | WS_VSCROLL.0;
+            *style = WS_VISIBLE.0 | WS_VSCROLL.0 | WS_HSCROLL.0;
             *ex = 0;
         }
         Ok(())
@@ -263,9 +272,7 @@ impl ITextHost2_Impl for Host_Impl {
 /// An interface's id as the library exports it, or as the Windows headers give it. The `windows`
 /// crate knows these interfaces' methods but not their ids.
 unsafe fn id(dll: HMODULE, name: PCSTR, header: u128) -> GUID {
-    let found = unsafe { GetProcAddress(dll, name) };
-    note(&format!("{}: {}", unsafe { name.to_string() }.unwrap_or_default(), if found.is_some() { "exported" } else { "from the header" }));
-    found.map_or(GUID::from_u128(header), |p| unsafe { *(p as *const GUID) })
+    unsafe { GetProcAddress(dll, name) }.map_or(GUID::from_u128(header), |p| unsafe { *(p as *const GUID) })
 }
 
 thread_local! {
@@ -293,13 +300,15 @@ unsafe extern "system" fn host_query(this: *mut c_void, iid: *const GUID, out: *
 pub struct Services {
     services: ITextServices2,
     access: Option<IRicheditWindowlessAccessibility>,
+    /// The text, for changes to it that aren't typed.
+    pub tom: ITextDocument,
     _host: ITextHost2,
-    shared: &'static Shared,
-    root: OnceCell<IRawElementProviderSimple>,
+    shared: Rc<Shared>,
+    root: RefCell<Option<ComObject<Root>>>,
 }
 
 impl Services {
-    pub fn new(shared: &'static Shared, chars: &'static CHARFORMAT2W, para: &'static PARAFORMAT2) -> Result<Services> {
+    pub fn new(shared: Rc<Shared>) -> Result<Services> {
         type Create = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
         unsafe {
             let dll = LoadLibraryW(w!("msftedit.dll"))?;
@@ -308,7 +317,7 @@ impl Services {
             let services2_id = id(dll, s!("IID_ITextServices2"), 0x8D33F741_CF58_11CE_A89D_00AA006CADC5);
             HOST_IDS.set([host_id, host2_id]);
 
-            let host: ITextHost2 = Host { shared, chars, para }.into();
+            let host: ITextHost2 = Host { shared: shared.clone() }.into();
             // The same methods, with an answer to "which interfaces are you?" that uses real ids.
             let slot = host.as_raw() as *mut *const ITextHost2_Vtbl;
             let mut table = std::ptr::read(*slot);
@@ -326,19 +335,45 @@ impl Services {
             let access_id = GUID::from_u128(0x983E572D_20CD_460B_9104_83111592DD10);
             let mut raw = std::ptr::null_mut();
             let answer = unknown.query(&access_id, &mut raw);
-            note(&format!("screen reader interface: {answer:?}"));
+            if answer.is_err() {
+                trace("the text editor has nothing for screen readers");
+            }
             let access = answer.is_ok().then(|| IRicheditWindowlessAccessibility::from_raw(raw));
-            Ok(Services { services, access, _host: host, shared, root: OnceCell::new() })
+            let tom = unknown.cast()?;
+            Ok(Services { services, access, tom, _host: host, shared, root: RefCell::new(None) })
         }
     }
 
     pub fn activate(&self) {
         let mut body = self.shared.body.get();
-        note(&format!("active: {:?}, {:?}", unsafe { self.services.OnTxInPlaceActivate(&mut body) }.is_ok(), unsafe { self.services.OnTxUIActivate() }.is_ok()));
+        unsafe {
+            let _ = self.services.OnTxInPlaceActivate(&mut body);
+            let _ = self.services.OnTxUIActivate();
+        }
     }
 
     pub fn moved(&self) {
         let _ = unsafe { self.services.OnTxPropertyBitsChange(TXTBIT_CLIENTRECTCHANGE, TXTBIT_CLIENTRECTCHANGE) };
+    }
+
+    pub fn set_bit(&self, bit: u32, on: bool) {
+        let bits = self.shared.bits.get();
+        self.shared.bits.set(if on { bits | bit } else { bits & !bit });
+        let _ = unsafe { self.services.OnTxPropertyBitsChange(bit, if on { bit } else { 0 }) };
+    }
+
+    /// A timer of the window's, if it's the control's. True if it was.
+    pub fn timer(&self, id: usize) -> bool {
+        if id == BLINK {
+            self.shared.blink_on.set(!self.shared.blink_on.get());
+            self.shared.redraw();
+            return true;
+        }
+        if !(TIMERS..TIMERS * 2).contains(&id) {
+            return false;
+        }
+        self.send(WM_TIMER, WPARAM(id - TIMERS), LPARAM(0));
+        true
     }
 
     /// The answer, or `None` when the control leaves the message to the window.
@@ -358,18 +393,43 @@ impl Services {
     /// What screen readers get when they ask the window what's in it.
     /// The same one every time: a focus question asked of a new one gets a blank answer.
     pub fn provider(&self) -> Option<IRawElementProviderSimple> {
-        if self.root.get().is_none() {
+        let mut root = self.root.borrow_mut();
+        if root.is_none() {
             let access = self.access.clone()?;
-            let _ = self.root.set(Root { hwnd: self.shared.hwnd.get(), access, editor: OnceCell::new() }.into());
+            *root = Some(ComObject::new(Root { hwnd: self.shared.hwnd.get(), access, editor: RefCell::new(None) }));
         }
-        self.root.get().cloned()
+        root.as_ref().map(|r| r.to_interface())
     }
 
     /// Tell screen readers the keyboard is in the text now.
     pub fn focused(&self) {
+        if !unsafe { UiaClientsAreListening() }.as_bool() {
+            return;
+        }
         let root = self.provider().and_then(|p| p.cast::<IRawElementProviderFragmentRoot>().ok());
         if let Some(editor) = root.and_then(|r| unsafe { r.GetFocus() }.ok()).and_then(|e| e.cast::<IRawElementProviderSimple>().ok()) {
             let _ = unsafe { UiaRaiseAutomationEvent(&editor, UIA_AutomationFocusChangedEventId) };
+        }
+    }
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.services.OnTxUIDeactivate();
+            let _ = self.services.OnTxInPlaceDeactivate();
+            let _ = KillTimer(Some(self.shared.hwnd.get()), BLINK);
+        }
+        // The window's part and the editor's hold on to each other, and a screen reader may be
+        // holding either.
+        if let Some(root) = self.root.take() {
+            let editor = root.editor.take().and_then(|e| e.cast::<IRawElementProviderSimple>().ok());
+            unsafe {
+                if let Some(editor) = editor {
+                    let _ = UiaDisconnectProvider(&editor);
+                }
+                let _ = UiaDisconnectProvider(&root.to_interface::<IRawElementProviderSimple>());
+            }
         }
     }
 }
@@ -379,21 +439,18 @@ impl Services {
 struct Root {
     hwnd: HWND,
     access: IRicheditWindowlessAccessibility,
-    editor: OnceCell<IRawElementProviderFragment>,
+    editor: RefCell<Option<IRawElementProviderFragment>>,
 }
 
 impl Root_Impl {
     fn editor(&self) -> Result<IRawElementProviderFragment> {
-        if let Some(editor) = self.editor.get() {
+        if let Some(editor) = self.editor.borrow().as_ref() {
             return Ok(editor.clone());
         }
         let site: IRawElementProviderWindowlessSite = self.to_object().to_interface();
-        let made: Result<IRawElementProviderFragment> = unsafe { self.access.CreateProvider(&site) }.and_then(|p| p.cast());
-        match &made {
-            Ok(editor) => drop(self.editor.set(editor.clone())),
-            Err(e) => note(&format!("screen reader provider: {e:?}")),
-        }
-        made
+        let made: IRawElementProviderFragment = unsafe { self.access.CreateProvider(&site) }.and_then(|p| p.cast())?;
+        *self.editor.borrow_mut() = Some(made.clone());
+        Ok(made)
     }
 }
 
