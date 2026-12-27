@@ -449,13 +449,6 @@ pub fn run() {
     if let Some((a, b)) = given("select=").and_then(|v| v.split_once(',')) {
         app.select(a.parse().unwrap_or(0), b.parse().unwrap_or(0));
     }
-    // Ways to keep RichEdit from drawing the selection, which View draws.
-    match given("hide=") {
-        Some("view") => shared.view.set(-1),
-        Some("message") => drop(app.send(EM_HIDESELECTION, 1, 0)),
-        Some("style") => drop(app.send(EM_HIDESELECTION, 1, 1)),
-        _ => {}
-    }
     let mut m = MSG::default();
     while unsafe { GetMessageW(&mut m, None, 0, 0) }.as_bool() {
         unsafe {
@@ -534,6 +527,9 @@ extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             let answer = services.send(msg, wp, lp);
             if msg == WM_SETFOCUS {
+                // View draws the selection. RichEdit shows its own again each time it gets the
+                // keyboard.
+                services.send(EM_HIDESELECTION, WPARAM(1), LPARAM(0));
                 services.focused();
             }
             if matches!(msg, WM_KEYFIRST..=WM_KEYLAST) && app.shared.changed.get() {
