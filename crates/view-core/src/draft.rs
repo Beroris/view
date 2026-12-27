@@ -1,0 +1,208 @@
+//! A text file that's open for editing: what it held when it was read, whether another program
+//! has changed it since, and the bytes a save should write.
+
+use crate::text_form::{Decoded, Unencodable, decode};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Why a file can be looked at but not edited.
+#[derive(Debug)]
+pub enum ReadOnly {
+    /// It's over the size it was asked to stay under.
+    TooBig,
+    /// Reading it as text loses something, so saving it would too.
+    NotPlainText,
+    Unreadable(std::io::Error),
+}
+
+/// The file on the disk, next to what was last read from it or saved to it.
+#[derive(Debug)]
+pub enum OnDisk {
+    Same,
+    Changed,
+    Gone,
+    Unreadable(std::io::Error),
+}
+
+/// A file's size and time, which say cheaply that nothing has written to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    length: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Option<Stamp> {
+        Some(Stamp { length: meta.len(), modified: meta.modified().ok()? })
+    }
+}
+
+#[derive(Debug)]
+pub struct Draft {
+    path: PathBuf,
+    saved: Decoded,
+    /// None when it isn't known, and then the file is read again to compare.
+    stamp: Option<Stamp>,
+}
+
+/// A file's bytes, and its stamp if nothing wrote to it while it was being read.
+fn read(path: &Path, most: u64) -> std::io::Result<Option<(Vec<u8>, Option<Stamp>)>> {
+    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    if before.len() > most {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    // One more than allowed, to notice a file that's still growing.
+    (&mut file).take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Ok(None);
+    }
+    let stamp = Stamp::of(&before).filter(|s| s.length == bytes.len() as u64 && file.metadata().ok().and_then(|m| Stamp::of(&m)) == Some(*s));
+    Ok(Some((bytes, stamp)))
+}
+
+impl Draft {
+    /// Read `path` to edit it, if it's `most` bytes or less and can be written back exactly.
+    pub fn open(path: &Path, most: u64) -> Result<Draft, ReadOnly> {
+        let (bytes, stamp) = read(path, most).map_err(ReadOnly::Unreadable)?.ok_or(ReadOnly::TooBig)?;
+        let saved = decode(&bytes);
+        // Tried, not trusted: what comes back out has to be what went in.
+        if !saved.can_edit() || saved.save(&saved.text).ok().as_deref() != Some(&bytes[..]) {
+            return Err(ReadOnly::NotPlainText);
+        }
+        Ok(Draft { path: path.to_path_buf(), saved, stamp })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The text as last read or saved, and how it's written.
+    pub fn saved(&self) -> &Decoded {
+        &self.saved
+    }
+
+    pub fn is_changed(&self, now: &str) -> bool {
+        self.saved.text != now
+    }
+
+    /// The bytes to write once the text has become `now`.
+    pub fn bytes(&self, now: &str) -> Result<Vec<u8>, Unencodable> {
+        self.saved.save(now)
+    }
+
+    /// Whether another program has written to the file or deleted it. To ask before every save.
+    pub fn on_disk(&self) -> OnDisk {
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return OnDisk::Gone,
+            Err(e) => return OnDisk::Unreadable(e),
+        };
+        if self.stamp.is_some() && Stamp::of(&meta) == self.stamp {
+            return OnDisk::Same;
+        }
+        // A new time alone isn't a change: copying and syncing programs set it.
+        let Ok(ours) = self.saved.save(&self.saved.text) else { return OnDisk::Changed };
+        match read(&self.path, ours.len() as u64) {
+            Ok(Some((theirs, _))) if theirs == ours => OnDisk::Same,
+            Ok(_) => OnDisk::Changed,
+            Err(e) if e.kind() == ErrorKind::NotFound => OnDisk::Gone,
+            Err(e) => OnDisk::Unreadable(e),
+        }
+    }
+
+    /// Take `bytes`, which were just written, as what the file holds. It's read back, so false
+    /// means the disk doesn't have them and the text still counts as unsaved.
+    pub fn written(&mut self, bytes: &[u8]) -> bool {
+        match read(&self.path, bytes.len() as u64) {
+            Ok(Some((there, stamp))) if there == bytes => {
+                self.saved = self.saved.again(bytes);
+                self.stamp = stamp;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("view-draft-{name}-{}.txt", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn set_time(path: &Path, seconds: u64) {
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn saving_twice_keeps_the_files_own_form() {
+        // Windows-1252 with mixed endings. Without its one accent the file would pass for UTF-8.
+        let path = file("twice", b"caf\xe9\r\none\ntwo\r\n");
+        let mut draft = Draft::open(&path, 100).unwrap();
+        for (now, expected) in [("cafe\none\ntwo\n", &b"cafe\r\none\ntwo\r\n"[..]), ("caf\u{e9}\none\ntwo\n", b"caf\xe9\r\none\ntwo\r\n")] {
+            assert!(draft.is_changed(now));
+            let bytes = draft.bytes(now).unwrap();
+            assert_eq!(bytes, expected);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(draft.written(&bytes));
+            assert!(!draft.is_changed(now));
+            assert!(matches!(draft.on_disk(), OnDisk::Same));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn another_programs_change_is_noticed() {
+        let path = file("changed", b"mine");
+        let draft = Draft::open(&path, 100).unwrap();
+        assert!(matches!(draft.on_disk(), OnDisk::Same));
+        // The same words with a new time are no change. Other words are, at the same length.
+        set_time(&path, 1_000_000);
+        assert!(matches!(draft.on_disk(), OnDisk::Same));
+        std::fs::write(&path, b"ours").unwrap();
+        set_time(&path, 2_000_000);
+        assert!(matches!(draft.on_disk(), OnDisk::Changed));
+        std::fs::write(&path, b"mine and more").unwrap();
+        assert!(matches!(draft.on_disk(), OnDisk::Changed));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(draft.on_disk(), OnDisk::Gone));
+    }
+
+    #[test]
+    fn a_save_that_didnt_arrive_isnt_believed() {
+        let path = file("lost", b"old");
+        let mut draft = Draft::open(&path, 100).unwrap();
+        assert!(!draft.written(b"new"));
+        assert!(draft.is_changed("new"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!draft.written(b"new"));
+    }
+
+    #[test]
+    fn what_cant_be_written_back_stays_read_only() {
+        let path = file("readonly", b"PK\x03\x04\0\0text");
+        assert!(matches!(Draft::open(&path, 100), Err(ReadOnly::NotPlainText)));
+        assert!(matches!(Draft::open(&path, 5), Err(ReadOnly::TooBig)));
+        // Half a character at the end of UTF-16.
+        std::fs::write(&path, b"\xff\xfea\0b").unwrap();
+        assert!(matches!(Draft::open(&path, 100), Err(ReadOnly::NotPlainText)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(Draft::open(&path, 100), Err(ReadOnly::Unreadable(_))));
+    }
+
+    #[test]
+    fn an_empty_file_can_be_written_in() {
+        let path = file("empty", b"");
+        let draft = Draft::open(&path, 100).unwrap();
+        assert_eq!(draft.bytes("a\nb").unwrap(), b"a\r\nb");
+        std::fs::remove_file(path).unwrap();
+    }
+}

@@ -85,6 +85,24 @@ impl Decoded {
         !self.lossy && !self.looks_binary
     }
 
+    /// What `bytes`, just saved from this, hold. The encoding is the one they were written in:
+    /// guessing it again could go another way now that the words are different.
+    pub fn again(&self, bytes: &[u8]) -> Decoded {
+        let mark: &[u8] = match self.form.encoding {
+            Encoding::Utf8Bom => &[0xEF, 0xBB, 0xBF],
+            Encoding::Utf16Le => &[0xFF, 0xFE],
+            Encoding::Utf16Be => &[0xFE, 0xFF],
+            Encoding::Utf8 | Encoding::Windows1252 => &[],
+        };
+        let body = bytes.strip_prefix(mark).unwrap_or(bytes);
+        let mut read = decode_as(body, self.form.encoding, body.len() < bytes.len());
+        // With no lines left to go by, new ones still get the ending the file had.
+        if !read.text.contains('\n') {
+            read.form.line_ending = self.form.line_ending;
+        }
+        read
+    }
+
     /// The bytes to save once the text has become `now`.
     ///
     /// In a file that mixes line endings, the lines before the first change and after the last
@@ -270,7 +288,13 @@ fn encode_as_is(text: &str, form: Form) -> Result<Vec<u8>, char> {
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
             let little = form.encoding == Encoding::Utf16Le;
-            let mark = form.mark.then_some(0xFEFF);
+            // A file without the mark is known by its pattern of zeros. New words can take that
+            // away, and the file would open as nonsense next time, so then it does get the mark.
+            let known = form.mark || {
+                let start: Vec<u8> = text.encode_utf16().take(2048).flat_map(|u| if little { u.to_le_bytes() } else { u.to_be_bytes() }).collect();
+                start.is_empty() || (guess_utf16(&start) == Some(form.encoding) && !start.starts_with(&[0xEF, 0xBB, 0xBF]))
+            };
+            let mark = (form.mark || !known).then_some(0xFEFF);
             for unit in mark.into_iter().chain(text.encode_utf16()) {
                 out.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
             }
@@ -378,6 +402,20 @@ mod tests {
     #[test]
     fn every_byte_of_windows_1252_comes_back() {
         round_trip(&(1..=255).filter(|b| *b != b'\r' && *b != b'\n').collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn utf16_gains_a_mark_only_when_it_couldnt_be_told_without() {
+        let was = decode(b"p\0l\0a\0i\0n\0");
+        assert_eq!((was.form.encoding, was.form.mark), (Encoding::Utf16Le, false));
+        assert_eq!(was.save("still").unwrap(), b"s\0t\0i\0l\0l\0");
+        assert_eq!(was.save("").unwrap(), b"");
+        for now in ["\u{65E5}\u{672C}\u{8A9E}", "a"] {
+            let bytes = was.save(now).unwrap();
+            assert!(bytes.starts_with(&[0xFF, 0xFE]));
+            assert_eq!(decode(&bytes).text, now);
+            assert_eq!(was.again(&bytes), decode(&bytes));
+        }
     }
 
     #[test]

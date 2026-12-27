@@ -6,7 +6,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW};
-use windows::core::PCWSTR;
+use view_core::recovery::Owner;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::core::{Owned, PCWSTR};
 
 /// Waits until a file's content is on the disk. Some network and virtual drives have no way to
 /// ask for that, which is no reason not to save there.
@@ -59,6 +62,31 @@ impl std::fmt::Display for NotWritten {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         self.error.fmt(f)
     }
+}
+
+/// When a process started, in Windows' own count. None if it isn't running.
+fn started(process: u32) -> Option<u64> {
+    unsafe {
+        let handle = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, process).ok()?);
+        // A process that has ended can still be opened while something else holds on to it.
+        if WaitForSingleObject(*handle, 0) == WAIT_OBJECT_0 {
+            return None;
+        }
+        let (mut created, mut exit, mut kernel, mut user) = Default::default();
+        GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
+        Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+    }
+}
+
+/// This View, as the owner of the recovery copies it makes.
+pub fn this_process() -> Owner {
+    let process = std::process::id();
+    Owner { process, started: started(process).unwrap_or(0) }
+}
+
+/// Whether the View that made a recovery copy is still running, and may still be editing.
+pub fn is_running(owner: Owner) -> bool {
+    started(owner.process) == Some(owner.started)
 }
 
 /// The steps that can fail, so tests can make them.
@@ -189,6 +217,17 @@ fn put(file: &mut File, length: usize, bytes: &[u8], steps: &Steps) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_known_from_one_that_had_its_number() {
+        let me = this_process();
+        assert!(me.started > 0 && is_running(me));
+        assert!(!is_running(Owner { started: me.started - 1, ..me }));
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        // The handle in `child` keeps the number from being used again.
+        assert_eq!(started(child.id()), None);
+    }
 
     /// A folder of its own for one test, cleared first.
     fn folder(name: &str) -> std::path::PathBuf {

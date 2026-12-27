@@ -29,6 +29,7 @@
 pub mod archive;
 pub mod cache;
 pub mod decode;
+pub mod draft;
 pub mod folder;
 pub mod field;
 pub mod find;
