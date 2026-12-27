@@ -156,6 +156,8 @@ pub struct TextEditor {
     /// The part of the text that has its colours.
     coloured: Cell<Range>,
     composing: Cell<bool>,
+    /// The text has changed and the window hasn't been told, by [`TextEditor::sync`].
+    untold: Cell<bool>,
     focus: Cell<bool>,
     /// The mouse is held down in the text.
     pub held: Cell<bool>,
@@ -210,6 +212,7 @@ impl TextEditor {
             stale: Cell::new(true),
             coloured: Cell::new((0, 0)),
             composing: Cell::new(false),
+            untold: Cell::new(false),
             focus: Cell::new(false),
             held: Cell::new(false),
             thumb: Cell::new(None),
@@ -250,6 +253,7 @@ impl TextEditor {
         self.send(EM_EMPTYUNDOBUFFER, 0, 0);
         self.select((0, 0));
         self.shared.changed.set(false);
+        self.untold.set(false);
         self.find_again();
         held
     }
@@ -454,20 +458,28 @@ impl TextEditor {
         units
     }
 
-    /// Take in what's been typed since the last time. True if anything was.
+    /// Take in what's been typed. True if the text has changed in any way since this last said so.
     pub fn sync(&self) -> bool {
+        self.take_in();
+        self.untold.take()
+    }
+
+    /// Read the text again if the control changed it. The editor does this for itself, so it must
+    /// not use up the answer the window is waiting for: that's how the window knows there's
+    /// something to save.
+    fn take_in(&self) {
         if !self.shared.changed.take() {
-            return false;
+            return;
         }
         let now = self.read();
         if now == *self.text.borrow() {
-            return false;
+            return;
         }
         *self.starts.borrow_mut() = line_starts(&now);
         *self.text.borrow_mut() = now;
         self.stale.set(true);
+        self.untold.set(true);
         self.find_again();
-        true
     }
 
     pub fn is(&self, units: &[u16]) -> bool {
@@ -487,12 +499,12 @@ impl TextEditor {
         self.put((from as i32, to as i32), units);
         self.shared.changed.set(true);
         self.select((from + units.len(), from + units.len()));
-        self.sync();
+        self.take_in();
     }
 
     /// Put `text` in place of the selection.
     pub fn insert(&self, text: &str) {
-        self.sync();
+        self.take_in();
         self.replace(self.selection(), &to_units(&text.replace("\r\n", "\n")));
         self.reveal(false);
     }
@@ -1040,12 +1052,50 @@ mod tests {
         unsafe { ed.services.tom.Range(at as i32, at as i32 + 1).and_then(|r| r.GetFont()).and_then(|f| f.GetName()) }.unwrap().to_string()
     }
 
+    /// An editor holding `contents`, and what it needs to be kept with.
+    fn editor(contents: &str) -> (TextEditor, Text, HWND) {
+        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED, 0, 0, 800, 600, None, None, None, None) }.unwrap();
+        let text = Text::new().unwrap();
+        let ed = TextEditor::new(window, &text, &crate::theme::palette(&Default::default()), 1.0, rect(0.0, 0.0, 800.0, 600.0), contents, (Look::None, false), true).unwrap();
+        (ed, text, window)
+    }
+
+    #[test]
+    fn the_window_hears_of_every_kind_of_change() {
+        let (ed, _text, window) = editor("cat dog cat");
+        assert!(!ed.sync(), "just opened");
+        let heard = |what: &str, change: &dyn Fn()| {
+            change();
+            assert!(ed.sync(), "{what}");
+            assert!(!ed.sync(), "{what}, told twice");
+        };
+        heard("a typed letter", &|| { ed.pass(WM_CHAR, WPARAM(b'x' as usize), LPARAM(1)); });
+        heard("a typed Japanese letter", &|| { ed.pass(WM_CHAR, WPARAM(0x3042), LPARAM(1)); });
+        heard("Enter", &|| ed.insert("\n"));
+        heard("Tab", &|| ed.insert("\t"));
+        heard("a paste", &|| ed.insert("more"));
+        ed.select((0, 2));
+        heard("a cut", &|| ed.insert(""));
+        heard("undo", &|| ed.undo(false));
+        heard("redo", &|| ed.undo(true));
+        ed.find("cat", false);
+        heard("replace all", &|| assert!(ed.replace_all("cow") > 0));
+        ed.find("cow", false);
+        ed.find_from_here();
+        ed.find_step(true);
+        heard("replace one", &|| ed.replace_one("hen"));
+        heard("text brought back", &|| ed.insert_all("other"));
+        ed.select_all();
+        assert!(!ed.sync(), "selecting changes nothing");
+        assert!(ed.load("new") && !ed.sync(), "read from the file again");
+        drop(ed);
+        let _ = unsafe { DestroyWindow(window) };
+    }
+
     #[test]
     fn letters_the_page_font_lacks_get_one_that_has_them() {
-        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED, 0, 0, 800, 600, None, None, None, None) }.unwrap();
-        let (text, palette) = (Text::new().unwrap(), crate::theme::palette(&Default::default()));
-        let area = rect(0.0, 0.0, 800.0, 600.0);
-        let ed = TextEditor::new(window, &text, &palette, 1.0, area, "a\u{3042}", (Look::None, false), true).unwrap();
+        let (ed, text, window) = editor("a\u{3042}");
+        let (palette, area) = (crate::theme::palette(&Default::default()), rect(0.0, 0.0, 800.0, 600.0));
         // Read from a file.
         assert_ne!(font(&ed, 1), font(&ed, 0));
         // At another size.
