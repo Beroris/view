@@ -82,7 +82,7 @@ impl App {
         if let Some(peek) = &mut self.peek {
             peek.doc = None;
             peek.bar = None;
-            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
+            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, adrift: false, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
         }
         self.selection_changed();
         self.text_title();
@@ -164,7 +164,7 @@ impl App {
             }
             self.dialog = None;
         }
-        self.text_sync();
+        self.settle_text();
         let Some(edit) = self.text_edit() else { return };
         (edit.goal, edit.after) = (goal, after);
         let step = goal.begin(edit.changed, || edit.draft.on_disk());
@@ -218,6 +218,7 @@ impl App {
     /// Write the text to its file. True once the file has it.
     fn write_text(&mut self) -> bool {
         let Some(edit) = self.text_edit() else { return false };
+        edit.editor.settle();
         let form = edit.draft.saved().form;
         let trouble = match edit.draft.bytes(&edit.editor.text()) {
             Err(e) => Some(format!("\u{201C}{}\u{201D} on line {} can't be written in this file's encoding, {}. Take it out and save again, or copy your text to another file.", e.character, e.line, form.encoding.name())),
@@ -234,11 +235,19 @@ impl App {
             },
         };
         if let Some(body) = trouble {
+            // The file may be gone or half written, and the text here the only whole one, even if
+            // nobody edited it or every edit is undone.
+            edit.adrift = !matches!(edit.draft.on_disk(), OnDisk::Same);
+            if edit.adrift {
+                edit.changed = true;
+                self.keep_copy();
+                self.text_title();
+            }
             self.show_dialog(ui::Dialog::notice("View couldn't save this file", body));
             return false;
         }
         edit.saved = edit.editor.units();
-        edit.changed = false;
+        (edit.changed, edit.adrift) = (false, false);
         self.drop_copy();
         self.text_title();
         true
@@ -272,7 +281,7 @@ impl App {
         if !edit.editor.sync() {
             return;
         }
-        let was = std::mem::replace(&mut edit.changed, !edit.editor.is(&edit.saved));
+        let was = std::mem::replace(&mut edit.changed, edit.adrift || !edit.editor.is(&edit.saved));
         if edit.changed && !std::mem::replace(&mut edit.keep_soon, true) {
             // Not put off by more typing: a copy is never further behind than this.
             let wait = if edit.saved.len() > 1 << 20 { 5000 } else { 1500 };
@@ -286,6 +295,14 @@ impl App {
             self.text_title();
         }
         self.invalidate();
+    }
+
+    /// Take in all that's on the page, before deciding what happens to it.
+    fn settle_text(&mut self) {
+        if let Some(edit) = self.text_edit() {
+            edit.editor.settle();
+        }
+        self.text_sync();
     }
 
     /// The name in the taskbar, with a mark while there's something to save.
@@ -637,7 +654,7 @@ impl App {
                 self.text_char(wp, lp);
                 done
             }
-            WM_IME_SETCONTEXT..=WM_IME_KEYUP | WM_IME_STARTCOMPOSITION..=WM_IME_COMPOSITION | WM_INPUTLANGCHANGE if editor.has_focus() => editor.pass(msg, wp, lp),
+            WM_IME_SETCONTEXT..=WM_IME_KEYUP | WM_IME_STARTCOMPOSITION..=WM_IME_COMPOSITION | WM_INPUTLANGCHANGE if editor.has_focus() || editor.is_composing() => editor.pass(msg, wp, lp),
             WM_SETFOCUS => {
                 self.text_reload();
                 self.text_refocus();
@@ -784,7 +801,7 @@ impl App {
             // Windows is shutting down. A copy is safe on the disk either way, and Windows shows
             // why it's being held up, with a button to go on regardless.
             WM_QUERYENDSESSION => {
-                self.text_sync();
+                self.settle_text();
                 if !self.text_edit()?.changed {
                     return Some(LRESULT(1));
                 }
@@ -797,6 +814,7 @@ impl App {
             }
             WM_ENDSESSION => {
                 if wp.0 != 0 {
+                    self.settle_text();
                     self.keep_copy();
                     self.text_edit()?.keeper.finish();
                 }

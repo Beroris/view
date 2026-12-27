@@ -464,6 +464,20 @@ impl TextEditor {
         self.untold.take()
     }
 
+    /// Whether a word is being put together with an input method, as for Japanese.
+    pub fn is_composing(&self) -> bool {
+        self.composing.get()
+    }
+
+    /// Take in a word that's still being put together too. The control says nothing of it until
+    /// it's finished, but it's on the page.
+    pub fn settle(&self) {
+        if self.composing.get() {
+            self.shared.changed.set(true);
+        }
+        self.take_in();
+    }
+
     /// Read the text again if the control changed it. The editor does this for itself, so it must
     /// not use up the answer the window is waiting for: that's how the window knows there's
     /// something to save.
@@ -943,6 +957,8 @@ pub struct Editing {
     /// The text as it was last saved, as the editor counts it.
     pub saved: Vec<u16>,
     pub changed: bool,
+    /// A save failed, and the file isn't what it was: this text may be the only whole one.
+    pub adrift: bool,
     pub goal: Goal,
     pub after: After,
     pub keeper: Keeper,
@@ -1085,6 +1101,14 @@ mod tests {
         ed.find_step(true);
         heard("replace one", &|| ed.replace_one("hen"));
         heard("text brought back", &|| ed.insert_all("other"));
+        // A word an input method hasn't finished: it's there, and nothing was said.
+        ed.pass(WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        ed.quietly(|| ed.put((0, 0), &to_units("\u{306b}")));
+        assert!(!ed.sync(), "not said yet");
+        heard("an unfinished word", &|| ed.settle());
+        assert!(ed.text().starts_with('\u{306b}'));
+        ed.pass(WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(!ed.is_composing());
         ed.select_all();
         assert!(!ed.sync(), "selecting changes nothing");
         assert!(ed.load("new") && !ed.sync(), "read from the file again");
