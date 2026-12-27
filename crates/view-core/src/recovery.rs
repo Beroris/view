@@ -64,12 +64,13 @@ pub fn forget(folder: &Path, path: &str, owner: Owner) -> std::io::Result<()> {
 }
 
 /// The newest copy for `path` that was left behind: by a process that isn't running any more.
+/// One that was whole but hadn't taken the last one's place yet counts too.
 pub fn left_behind(folder: &Path, path: &str, running: impl Fn(Owner) -> bool) -> Option<Copy> {
     let start = place(folder, path, Owner { process: 0, started: 0 }).file_name()?.to_str()?.split('-').next()?.to_string();
     let mut found: Vec<(std::time::SystemTime, Copy)> = std::fs::read_dir(folder)
         .ok()?
         .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&start) && n.ends_with(".json")))
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&start) && (n.ends_with(".json") || n.ends_with(".part"))))
         .filter_map(|e| {
             let copy: Copy = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
             Some((e.metadata().ok()?.modified().ok()?, copy))
@@ -132,6 +133,19 @@ mod tests {
         std::fs::write(place(&dir, r"C:\Notes\a.txt", OTHER), b"{\"path\":\"C:").unwrap();
         assert_eq!(left_behind(&dir, r"C:\Notes\a.txt", |_| false).unwrap().text, "whole");
         assert_eq!(left_behind(&dir.join("none"), r"C:\Notes\a.txt", |_| false), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_hadnt_taken_its_place_is_found() {
+        let dir = folder("part");
+        let one = copy("whole", ME);
+        one.keep(&dir).unwrap();
+        let target = place(&dir, &one.path, ME);
+        std::fs::rename(&target, target.with_extension("part")).unwrap();
+        assert_eq!(left_behind(&dir, &one.path, |_| false).unwrap().text, "whole");
+        forget(&dir, &one.path, ME).unwrap();
+        assert!(left_behind(&dir, &one.path, |_| false).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

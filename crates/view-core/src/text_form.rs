@@ -143,7 +143,10 @@ fn match_lines(was: &[&str], now: &[&str], was_at: usize, now_at: usize, from: &
     if was.is_empty() || now.is_empty() {
         return;
     }
-    let pairs = if depth < 50 { lines_in_both(was, now) } else { Vec::new() };
+    let mut pairs = if depth < 50 { lines_in_both(was, now) } else { Vec::new() };
+    if pairs.is_empty() && was.len().saturating_mul(now.len()) <= 1 << 20 {
+        pairs = common_lines(was, now);
+    }
     if pairs.is_empty() {
         // Nothing to go by but their number: as many as there were are the same ones, reworded.
         if was.len() == now.len() {
@@ -160,6 +163,32 @@ fn match_lines(was: &[&str], now: &[&str], was_at: usize, now_at: usize, from: &
         (w, n) = (pw + 1, pn + 1);
     }
     match_lines(&was[w..], &now[n..], was_at + w, now_at + n, from, depth + 1);
+}
+
+/// The most lines the two have in common, in order, however often each is there: blank lines and
+/// closing brackets, mostly. It takes time and room for every line of one with every one of the
+/// other, so it's for short stretches.
+fn common_lines(was: &[&str], now: &[&str]) -> Vec<(usize, usize)> {
+    let wide = now.len() + 1;
+    // How many there are from line `w` of the one and line `n` of the other on.
+    let mut most = vec![0u32; (was.len() + 1) * wide];
+    for w in (0..was.len()).rev() {
+        for n in (0..now.len()).rev() {
+            most[w * wide + n] = if was[w] == now[n] { most[(w + 1) * wide + n + 1] + 1 } else { most[(w + 1) * wide + n].max(most[w * wide + n + 1]) };
+        }
+    }
+    let (mut w, mut n, mut out) = (0, 0, Vec::new());
+    while w < was.len() && n < now.len() {
+        if was[w] == now[n] {
+            out.push((w, n));
+            (w, n) = (w + 1, n + 1);
+        } else if most[(w + 1) * wide + n] >= most[w * wide + n + 1] {
+            w += 1;
+        } else {
+            n += 1;
+        }
+    }
+    out
 }
 
 /// The lines that are in each of the two just once, as the most pairs that are in the same order
@@ -446,6 +475,9 @@ mod tests {
         assert_eq!(d.save("a\nB\nc\nd\ne\n").unwrap(), b"a\r\nB\nc\r\nd\re\r\n");
         assert_eq!(d.save("top\na\nb\nc\nd\nE\n").unwrap(), b"top\r\na\r\nb\nc\r\nd\rE\r\n");
         assert_eq!(d.save("top\na\nd\nmore\ne\nend").unwrap(), b"top\r\na\r\nd\rmore\r\ne\r\nend");
+        // Lines that are there more than once, between two changes.
+        let blank = decode(b"top\r\n\n\n\nend\r\nz\r\ny\r\nx\r\n");
+        assert_eq!(blank.save("TOP\n\n\n\nnew\nEND\nz\ny\nx\n").unwrap(), b"TOP\r\n\n\n\nnew\r\nEND\r\nz\r\ny\r\nx\r\n");
         // Two lines that swapped places: one is matched, and nothing is lost.
         assert_eq!(decode(&d.save("a\nd\nb\nc\ne\n").unwrap()).text, "a\nd\nb\nc\ne\n");
         // The same line over and over: no ending is counted twice.

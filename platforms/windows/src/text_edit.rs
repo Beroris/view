@@ -42,14 +42,16 @@ impl App {
 
     /// Edit the text file that's showing. With `copy`, carry on with text that was left unsaved.
     pub(super) fn start_text_edit(&mut self, copy: Option<recovery::Copy>) {
-        if !self.can_edit_text() {
+        // Recovered text can be edited even if its file can't be read any more.
+        if !self.can_edit_text() && (copy.is_none() || !self.is_standalone() || self.editing_text()) {
             return;
         }
         let Some(path) = self.folder.current().map(|e| e.path.clone()) else { return };
-        let Some(kind) = self.peek.as_ref().and_then(|p| p.text) else { return };
-        let mut draft = match Draft::open(&path, MOST) {
-            Ok(draft) => draft,
-            Err(why) => {
+        let Some(kind) = self.peek.as_mut().map(|p| *p.text.get_or_insert(view_core::kind::TextKind::Plain)) else { return };
+        let mut draft = match (Draft::open(&path, MOST), &copy) {
+            (Ok(draft), _) => draft,
+            (Err(_), Some(copy)) => Draft::recovered(copy),
+            (Err(why), None) => {
                 let body = match why {
                     ReadOnly::TooBig => format!("Files bigger than {} can be read here but not edited.", view_core::human_bytes(MOST)),
                     ReadOnly::NotPlainText => "Some of it isn't plain text, and saving it would change those parts. You can still read it here.".into(),
@@ -80,7 +82,7 @@ impl App {
         if let Some(peek) = &mut self.peek {
             peek.doc = None;
             peek.bar = None;
-            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: false });
+            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
         }
         self.selection_changed();
         self.text_title();
@@ -92,7 +94,7 @@ impl App {
 
     /// Offer the text a View that stopped had for this file, if it left any.
     pub(super) fn offer_recovery(&mut self) {
-        if !self.can_edit_text() {
+        if !self.is_standalone() || self.editing_text() {
             return;
         }
         let Some(entry) = self.folder.current() else { return };
@@ -125,6 +127,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_KEEP);
             let _ = ShutdownBlockReasonDestroy(self.hwnd);
+            let _ = RemovePropW(self.hwnd, ASKING);
         }
         let Some(peek) = &mut self.peek else { return };
         let Some(mut edit) = peek.edit.take() else { return };
@@ -172,13 +175,14 @@ impl App {
     }
 
     pub(super) fn answer_text(&mut self, question: Question, button: Option<usize>) {
-        unsafe {
-            let _ = ShutdownBlockReasonDestroy(self.hwnd);
-            let _ = RemovePropW(self.hwnd, ASKING);
-        }
+        let _ = unsafe { ShutdownBlockReasonDestroy(self.hwnd) };
         let Some(edit) = self.text_edit() else { return };
         let step = edit.goal.answered(question, button, || edit.draft.on_disk());
         self.text_step(step);
+        // Not before: saving takes a while, and there may be another question.
+        if !self.dialog.as_ref().is_some_and(|d| matches!(d.ask, ui::Ask::Text(_))) {
+            let _ = unsafe { RemovePropW(self.hwnd, ASKING) };
+        }
     }
 
     fn text_step(&mut self, step: Step) {
@@ -221,7 +225,8 @@ impl App {
                 // The file itself is about to be written over, so the text has to be somewhere
                 // else first, in case the PC stops halfway.
                 edit.keeper.keep(edit.editor.text(), &edit.draft, None);
-                edit.keeper.finish();
+                // Not over the only whole copy there is.
+                if edit.keeper.finish() { Ok(()) } else { Err(std::io::Error::other("View can't make a second file in this folder, and couldn't keep a recovery copy either, so it left the file as it was.")) }
             }) {
                 Err(e) => Some(format!("{e}\n\nYour text is still here.")),
                 Ok(()) if !edit.draft.written(&bytes) => Some("What's in the file now isn't what View just wrote. Another program may be using it. Your text is still here.".into()),
@@ -514,10 +519,10 @@ impl App {
         let repeat = lp.0 & (1 << 30) != 0;
         let asking = self.dialog.is_some();
         if let Some(edit) = self.text_edit() {
-            if repeat && edit.deaf && !asking {
+            if repeat && edit.deaf == Some(key.0) && !asking {
                 return;
             }
-            edit.deaf = asking;
+            edit.deaf = asking.then_some(key.0);
         }
         if asking {
             return self.dialog_key(key, shift);
@@ -576,7 +581,7 @@ impl App {
         if self.dialog.is_some() || !typed {
             return;
         }
-        let Some(edit) = self.text_edit().filter(|e| !e.deaf) else { return };
+        let Some(edit) = self.text_edit().filter(|e| e.deaf.is_none()) else { return };
         if edit.bar.as_ref().is_none_or(|b| !b.active) {
             edit.editor.clone().pass(WM_CHAR, wp, lp);
             return;
@@ -620,8 +625,8 @@ impl App {
                 done
             }
             WM_KEYUP => {
-                if let Some(edit) = self.text_edit() {
-                    edit.deaf = false;
+                if let Some(edit) = self.text_edit().filter(|e| e.deaf == Some(wp.0 as u16)) {
+                    edit.deaf = None;
                 }
                 if !asking {
                     editor.pass(msg, wp, lp);
@@ -640,6 +645,9 @@ impl App {
             }
             WM_KILLFOCUS => {
                 editor.set_focus(false);
+                if let Some(edit) = self.text_edit() {
+                    edit.deaf = None;
+                }
                 self.invalidate();
                 done
             }

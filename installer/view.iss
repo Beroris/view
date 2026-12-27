@@ -123,16 +123,21 @@ Type: dirifempty; Name: "{localappdata}\{#AppName}"
 
 [Code]
 { Asks every open View window to close, so the exe can be replaced or removed, then waits until
-  the last View process has gone. }
-procedure QuitView();
+  the last View process has gone. False if a file window is staying open, such as one with text
+  that isn't saved. }
+function QuitView(): Boolean;
 var
   Code: Integer;
   I: Integer;
   Exe: String;
 begin
+  Result := True;
   Exe := ExpandConstant('{app}\{#AppExe}');
-  if FileExists(Exe) then
-    Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if FileExists(Exe) and Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 3) then
+  begin
+    Result := False;
+    Exit;
+  end;
   { Every running View holds this, so it's gone when the last one is. }
   for I := 1 to 50 do
   begin
@@ -179,8 +184,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  QuitView();
   Result := '';
+  if not QuitView() then
+    Result := 'A file is still open in View. Save it or close its window, then try again.';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

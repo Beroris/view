@@ -51,7 +51,10 @@ fn main() {
     trace("start");
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--quit") {
-        quit_all();
+        // Setup goes by this: 3 means someone has said to keep a window open.
+        if !quit_all() {
+            std::process::exit(3);
+        }
         return;
     }
     // From the installer: tell Windows about the file types View opens, or forget them again.
@@ -230,27 +233,32 @@ fn main() {
 /// Close every View window, the Space preview and the helpers, and wait (up to a few seconds)
 /// for them to go. A file browser with a copy, say, to finish is given as long as that takes,
 /// up to half an hour, and so is a question about text that isn't saved: whoever asked is about
-/// to replace or remove View, which can't be done under it.
-fn quit_all() {
+/// to replace or remove View, which can't be done under it. False if a window with a file in it is still open.
+fn quit_all() -> bool {
     let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS, folderwatch::CLASS];
     let mut asked: Vec<HWND> = Vec::new();
-    for i in 0..18_000 {
+    // How many turns it's been since anything was asked or being worked on.
+    let mut idle = 0;
+    for _ in 0..18_000 {
         let found: Vec<(&str, HWND)> = classes.iter().flat_map(|class| windows_of(class).into_iter().map(|w| (*class, w))).collect();
         if found.is_empty() {
-            return;
+            return true;
         }
-        let asking = found.iter().any(|(_, w)| !unsafe { GetPropW(*w, app::ASKING) }.is_invalid());
-        if i >= 50 && !asking && !files::any_finishing() {
-            return;
+        let asking = |w: HWND| !unsafe { GetPropW(w, app::ASKING) }.is_invalid();
+        idle = if files::any_finishing() || found.iter().any(|(_, w)| asking(*w)) { 0 } else { idle + 1 };
+        if idle > 50 {
+            break;
         }
         for (class, hwnd) in found {
             // A window with a file in it is asked once: it may have a question to put, and
-            // asking again would bring that back after every answer.
+            // asking again would bring that back after every answer. One that has a question up
+            // already is asked after that's answered.
             if class == app::FILE_CLASS {
-                if asked.contains(&hwnd) {
+                if asked.contains(&hwnd) || asking(hwnd) {
                     continue;
                 }
                 asked.push(hwnd);
+                idle = 0;
             }
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -258,6 +266,7 @@ fn quit_all() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    windows_of(app::FILE_CLASS).is_empty()
 }
 
 fn windows_of(class: &str) -> Vec<HWND> {

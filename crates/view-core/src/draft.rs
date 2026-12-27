@@ -80,6 +80,13 @@ impl Draft {
         Ok(Draft { path: path.to_path_buf(), saved, stamp, mark: hash(bytes), outdated: false })
     }
 
+    /// For recovered text whose file can't be edited as it is now, such as one that was only
+    /// half written when the PC stopped. Saving over it asks first.
+    pub fn recovered(copy: &crate::recovery::Copy) -> Draft {
+        let saved = Decoded { text: String::new(), form: copy.form, endings: None, looks_binary: false, lossy: false };
+        Draft { path: PathBuf::from(&copy.path), saved, stamp: None, mark: copy.was, outdated: true }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -225,6 +232,21 @@ mod tests {
         let path = file("empty", b"");
         let draft = Draft::open(&path, 100).unwrap();
         assert_eq!(draft.bytes("a\nb").unwrap(), b"a\r\nb");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn text_is_recovered_when_its_file_was_left_half_written() {
+        let path = file("half", b"caf\xe9\r\nmo\0\0\0\0");
+        assert!(matches!(Draft::open(&path, 100), Err(ReadOnly::NotPlainText)));
+        let copy = crate::recovery::Copy { path: path.to_string_lossy().into(), text: "caf\u{e9}\nmore".into(), form: crate::text_form::decode(b"caf\xe9\r\n").form, owner: crate::recovery::Owner { process: 1, started: 1 }, was: 7 };
+        let mut draft = Draft::recovered(&copy);
+        assert_eq!(draft.mark(), 7);
+        assert!(matches!(draft.on_disk(), OnDisk::Changed));
+        let bytes = draft.bytes(&copy.text).unwrap();
+        assert_eq!(bytes, b"caf\xe9\r\nmore");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(draft.written(&bytes) && matches!(draft.on_disk(), OnDisk::Same));
         std::fs::remove_file(path).unwrap();
     }
 

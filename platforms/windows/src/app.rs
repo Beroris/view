@@ -4735,7 +4735,7 @@ impl App {
                 self.standalone_key(wp.0 as u16, lp.0);
                 // If that began editing, the key isn't the first thing typed.
                 if let Some(edit) = self.peek.as_mut().and_then(|p| p.edit.as_mut()) {
-                    edit.deaf = true;
+                    edit.deaf = Some(wp.0 as u16);
                 }
                 Some(LRESULT(0))
             }

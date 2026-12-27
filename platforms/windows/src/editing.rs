@@ -934,9 +934,9 @@ pub struct Editing {
     pub bar: Option<EditBar>,
     /// The first half of a character typed in the bar.
     pub high: Option<u16>,
-    /// The key that's down did something else, such as starting this or answering a question, so
-    /// the letter it makes and its repeats aren't typing.
-    pub deaf: bool,
+    /// A key that's down and did something else, such as starting this or answering a question,
+    /// so the letter it makes and its repeats aren't typing.
+    pub deaf: Option<u16>,
 }
 
 enum Job {
@@ -1004,14 +1004,14 @@ impl Keeper {
         }
     }
 
-    /// Wait for the copy to be on the disk.
-    pub fn finish(&mut self) {
+    /// Wait for the copy to be on the disk. False if it isn't, or not in time.
+    pub fn finish(&mut self) -> bool {
         if self.line.is_none() {
-            return;
+            return false;
         }
         let (done, wait) = channel();
         self.send(Job::Wait(done));
-        let _ = wait.recv_timeout(std::time::Duration::from_secs(4));
+        wait.recv_timeout(std::time::Duration::from_secs(4)).is_ok() && !self.trouble.load(Ordering::Relaxed)
     }
 }
 
