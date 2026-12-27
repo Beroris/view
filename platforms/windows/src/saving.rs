@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW};
+use view_core::draft::in_words;
 use view_core::recovery::Owner;
 use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -135,7 +136,7 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps, in_place: &mut dyn FnMut(
         in_place()?;
         return write_over(target, bytes, steps).map_err(|failure| match failure {
             Failure::Untouched(error) | Failure::Missing(error) | Failure::Kept(error) => error,
-            Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this window open and copy your text to another file.")),
+            Failure::Damaged(error) => Error::new(error.kind(), format!("{}\n\nThe file on disk is now damaged. Keep this window open and copy your text to another file.", in_words(&error))),
         });
     };
     // A full disk, most often. Writing over the file itself would then lose the old text too.
@@ -150,7 +151,7 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps, in_place: &mut dyn FnMut(
     }
     // From here the copy is the only whole one if anything else goes wrong, so it's removed only
     // once the target is known to be whole.
-    let kept = |error: Error| Error::new(error.kind(), format!("{error}\n\nThe new text is in {}", plain_path(&temp)));
+    let kept = |error: Error| Error::new(error.kind(), format!("{}\n\nThe new text is in {}", in_words(&error), plain_path(&temp)));
     if matches!(target.try_exists(), Ok(false)) {
         // The swap took the old file away and stopped there. The new one is whole: it goes in.
         return std::fs::rename(&temp, target).map_err(kept);

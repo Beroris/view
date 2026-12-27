@@ -156,6 +156,29 @@ impl Draft {
     }
 }
 
+/// What went wrong with a file, in words that say what to do about it. Windows' own words are kept
+/// for anything rarer.
+pub fn in_words(error: &std::io::Error) -> String {
+    // Already said by View itself.
+    if let Some(said) = error.get_ref() {
+        return said.to_string();
+    }
+    #[cfg(windows)]
+    match error.raw_os_error() {
+        // Held open by a program that shares it with nobody, or locked in part.
+        Some(32 | 33) => return "Another program is using the file. Close it there, then try again.".into(),
+        // The network path, name or connection, or the whole drive.
+        Some(3 | 21 | 53 | 55 | 59 | 64 | 67 | 121 | 1167 | 1231) => return "The drive or folder it's in can't be reached.".into(),
+        _ => {}
+    }
+    match error.kind() {
+        ErrorKind::PermissionDenied => "Windows doesn't allow it. The file may be read-only or protected.".into(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "The disk is full. Free some space, then try again.".into(),
+        ErrorKind::ReadOnlyFilesystem => "The disk is write-protected.".into(),
+        _ => error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +295,21 @@ mod tests {
         assert!(matches!(newer.on_disk(), OnDisk::Same));
         assert_ne!(newer.mark(), mark);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn trouble_is_told_in_plain_words() {
+        assert!(in_words(&ErrorKind::PermissionDenied.into()).contains("read-only"));
+        assert!(in_words(&ErrorKind::StorageFull.into()).contains("disk is full"));
+        // Words of View's own come through as they are.
+        assert_eq!(in_words(&std::io::Error::other("View left it as it was.")), "View left it as it was.");
+        // The kind stays when more is said about it, and what's said is what counts.
+        let more = std::io::Error::new(ErrorKind::PermissionDenied, "The new text is in b.txt");
+        assert_eq!(in_words(&more), "The new text is in b.txt");
+        #[cfg(windows)]
+        for (code, words) in [(5, "read-only"), (19, "write-protected"), (32, "Another program"), (39, "disk is full"), (112, "disk is full"), (53, "can't be reached")] {
+            let said = in_words(&std::io::Error::from_raw_os_error(code));
+            assert!(said.contains(words), "{code}: {said}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! What happens when edited text is saved or left: when it's written, when there's something to
 //! ask first, and the words of the question. Nothing here touches the file or the screen.
 
-use crate::draft::OnDisk;
+use crate::draft::{OnDisk, in_words};
 
 /// What was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,12 +55,12 @@ impl Goal {
             (Question::Unsaved, Some(1)) => Step::Leave,
             // Looked at once more: the question may have been up for hours.
             (Question::ChangedOnDisk, Some(0)) => match disk() {
-                OnDisk::Unreadable(e) => Step::Trouble(e.to_string()),
+                OnDisk::Unreadable(e) => Step::Trouble(in_words(&e)),
                 OnDisk::Gone => Step::Ask(Question::Gone),
                 _ => Step::Write,
             },
             (Question::Gone, Some(0)) => match disk() {
-                OnDisk::Unreadable(e) => Step::Trouble(e.to_string()),
+                OnDisk::Unreadable(e) => Step::Trouble(in_words(&e)),
                 OnDisk::Changed => Step::Ask(Question::ChangedOnDisk),
                 _ => Step::Write,
             },
@@ -74,7 +74,7 @@ fn before_writing(disk: OnDisk) -> Step {
         OnDisk::Same => Step::Write,
         OnDisk::Changed => Step::Ask(Question::ChangedOnDisk),
         OnDisk::Gone => Step::Ask(Question::Gone),
-        OnDisk::Unreadable(e) => Step::Trouble(e.to_string()),
+        OnDisk::Unreadable(e) => Step::Trouble(in_words(&e)),
     }
 }
 

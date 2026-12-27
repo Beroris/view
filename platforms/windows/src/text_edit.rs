@@ -55,7 +55,7 @@ impl App {
                 let body = match why {
                     ReadOnly::TooBig => format!("Files bigger than {} can be read here but not edited.", view_core::human_bytes(MOST)),
                     ReadOnly::NotPlainText => "Some of it isn't plain text, and saving it would change those parts. You can still read it here.".into(),
-                    ReadOnly::Unreadable(e) => e.to_string(),
+                    ReadOnly::Unreadable(e) => view_core::draft::in_words(&e),
                 };
                 return self.show_dialog(ui::Dialog::notice("View can't edit this file", body));
             }
@@ -228,7 +228,7 @@ impl App {
                 // Not over the only whole copy there is.
                 if edit.keeper.finish() { Ok(()) } else { Err(std::io::Error::other("View can't make a second file in this folder, and couldn't keep a recovery copy either, so it left the file as it was.")) }
             }) {
-                Err(e) => Some(format!("{e}\n\nYour text is still here.")),
+                Err(e) => Some(format!("{}\n\nYour text is still here.", view_core::draft::in_words(&e))),
                 Ok(()) if !edit.draft.written(&bytes) => Some("What's in the file now isn't what View just wrote. Another program may be using it. Your text is still here.".into()),
                 Ok(()) => None,
             },
