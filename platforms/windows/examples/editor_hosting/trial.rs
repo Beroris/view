@@ -527,6 +527,9 @@ extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = unsafe { SetFocus(Some(hwnd)) };
             }
             let answer = services.send(msg, wp, lp);
+            if msg == WM_SETFOCUS {
+                services.focused();
+            }
             if matches!(msg, WM_KEYFIRST..=WM_KEYLAST) && app.shared.changed.get() {
                 app.count_lines();
             }

@@ -2,7 +2,7 @@
 //! timers, the mouse, language input, and a way for screen readers to find it.
 
 use crate::trial::note;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
@@ -295,6 +295,7 @@ pub struct Services {
     access: Option<IRicheditWindowlessAccessibility>,
     _host: ITextHost2,
     shared: &'static Shared,
+    root: OnceCell<IRawElementProviderSimple>,
 }
 
 impl Services {
@@ -327,7 +328,7 @@ impl Services {
             let answer = unknown.query(&access_id, &mut raw);
             note(&format!("screen reader interface: {answer:?}"));
             let access = answer.is_ok().then(|| IRicheditWindowlessAccessibility::from_raw(raw));
-            Ok(Services { services, access, _host: host, shared })
+            Ok(Services { services, access, _host: host, shared, root: OnceCell::new() })
         }
     }
 
@@ -355,9 +356,21 @@ impl Services {
     }
 
     /// What screen readers get when they ask the window what's in it.
+    /// The same one every time: a focus question asked of a new one gets a blank answer.
     pub fn provider(&self) -> Option<IRawElementProviderSimple> {
-        let access = self.access.clone()?;
-        Some(Root { hwnd: self.shared.hwnd.get(), access }.into())
+        if self.root.get().is_none() {
+            let access = self.access.clone()?;
+            let _ = self.root.set(Root { hwnd: self.shared.hwnd.get(), access, editor: OnceCell::new() }.into());
+        }
+        self.root.get().cloned()
+    }
+
+    /// Tell screen readers the keyboard is in the text now.
+    pub fn focused(&self) {
+        let root = self.provider().and_then(|p| p.cast::<IRawElementProviderFragmentRoot>().ok());
+        if let Some(editor) = root.and_then(|r| unsafe { r.GetFocus() }.ok()).and_then(|e| e.cast::<IRawElementProviderSimple>().ok()) {
+            let _ = unsafe { UiaRaiseAutomationEvent(&editor, UIA_AutomationFocusChangedEventId) };
+        }
     }
 }
 
@@ -366,14 +379,19 @@ impl Services {
 struct Root {
     hwnd: HWND,
     access: IRicheditWindowlessAccessibility,
+    editor: OnceCell<IRawElementProviderFragment>,
 }
 
 impl Root_Impl {
     fn editor(&self) -> Result<IRawElementProviderFragment> {
+        if let Some(editor) = self.editor.get() {
+            return Ok(editor.clone());
+        }
         let site: IRawElementProviderWindowlessSite = self.to_object().to_interface();
-        let made = unsafe { self.access.CreateProvider(&site) }.and_then(|p| p.cast());
-        if let Err(e) = &made {
-            note(&format!("screen reader provider: {e:?}"));
+        let made: Result<IRawElementProviderFragment> = unsafe { self.access.CreateProvider(&site) }.and_then(|p| p.cast());
+        match &made {
+            Ok(editor) => drop(self.editor.set(editor.clone())),
+            Err(e) => note(&format!("screen reader provider: {e:?}")),
         }
         made
     }
