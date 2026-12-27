@@ -13,6 +13,9 @@ use view_core::recovery;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId};
 
+/// Set on a window while it asks about text that isn't saved, for `--quit` to wait for the answer.
+pub const ASKING: PCWSTR = windows::core::w!("View.Asking");
+
 fn held(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetKeyState(key.0 as i32) }) < 0
 }
@@ -77,7 +80,7 @@ impl App {
         if let Some(peek) = &mut self.peek {
             peek.doc = None;
             peek.bar = None;
-            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None });
+            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: false });
         }
         self.selection_changed();
         self.text_title();
@@ -169,7 +172,10 @@ impl App {
     }
 
     pub(super) fn answer_text(&mut self, question: Question, button: Option<usize>) {
-        let _ = unsafe { ShutdownBlockReasonDestroy(self.hwnd) };
+        unsafe {
+            let _ = ShutdownBlockReasonDestroy(self.hwnd);
+            let _ = RemovePropW(self.hwnd, ASKING);
+        }
         let Some(edit) = self.text_edit() else { return };
         let step = edit.goal.answered(question, button, || edit.draft.on_disk());
         self.text_step(step);
@@ -189,6 +195,7 @@ impl App {
             }
             Step::Leave => self.leave_text(after),
             Step::Ask(question) => {
+                let _ = unsafe { SetPropW(self.hwnd, ASKING, Some(HANDLE(1 as *mut _))) };
                 let name = self.folder.current().map(|e| e.name.clone()).unwrap_or_default();
                 self.show_dialog(ui::Dialog {
                     ask: ui::Ask::Text(question),
@@ -210,7 +217,12 @@ impl App {
         let form = edit.draft.saved().form;
         let trouble = match edit.draft.bytes(&edit.editor.text()) {
             Err(e) => Some(format!("\u{201C}{}\u{201D} on line {} can't be written in this file's encoding, {}. Take it out and save again, or copy your text to another file.", e.character, e.line, form.encoding.name())),
-            Ok(bytes) => match saving::write_replacing(edit.draft.path(), &bytes) {
+            Ok(bytes) => match saving::write_replacing(edit.draft.path(), &bytes, &mut || {
+                // The file itself is about to be written over, so the text has to be somewhere
+                // else first, in case the PC stops halfway.
+                edit.keeper.keep(edit.editor.text(), &edit.draft, None);
+                edit.keeper.finish();
+            }) {
                 Err(e) => Some(format!("{e}\n\nYour text is still here.")),
                 Ok(()) if !edit.draft.written(&bytes) => Some("What's in the file now isn't what View just wrote. Another program may be using it. Your text is still here.".into()),
                 Ok(()) => None,
@@ -499,7 +511,15 @@ impl App {
     fn text_key(&mut self, wp: WPARAM, lp: LPARAM) {
         let key = VIRTUAL_KEY(wp.0 as u16);
         let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
-        if self.dialog.is_some() {
+        let repeat = lp.0 & (1 << 30) != 0;
+        let asking = self.dialog.is_some();
+        if let Some(edit) = self.text_edit() {
+            if repeat && edit.deaf && !asking {
+                return;
+            }
+            edit.deaf = asking;
+        }
+        if asking {
             return self.dialog_key(key, shift);
         }
         // Ctrl and Alt together are AltGr, which types.
@@ -556,7 +576,7 @@ impl App {
         if self.dialog.is_some() || !typed {
             return;
         }
-        let Some(edit) = self.text_edit() else { return };
+        let Some(edit) = self.text_edit().filter(|e| !e.deaf) else { return };
         if edit.bar.as_ref().is_none_or(|b| !b.active) {
             edit.editor.clone().pass(WM_CHAR, wp, lp);
             return;
@@ -600,6 +620,9 @@ impl App {
                 done
             }
             WM_KEYUP => {
+                if let Some(edit) = self.text_edit() {
+                    edit.deaf = false;
+                }
                 if !asking {
                     editor.pass(msg, wp, lp);
                 }

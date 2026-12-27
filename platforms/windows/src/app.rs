@@ -40,6 +40,7 @@ use windows::core::PCWSTR;
 
 #[path = "text_edit.rs"]
 mod text_edit;
+pub use text_edit::ASKING;
 #[path = "tools.rs"]
 mod tools;
 
@@ -1786,6 +1787,7 @@ impl App {
                 self.changed();
             }
             Cmd::Edit if self.can_edit_text() => self.start_text_edit(None),
+            Cmd::Edit if self.peek.as_ref().is_some_and(|p| p.standalone && p.text.is_some() && p.doc.as_ref().is_some_and(|d| d.failed().is_some())) => self.say("This file can't be edited"),
             Cmd::Edit => self.start_edit(),
             Cmd::Text(act) => self.text_act(act),
             Cmd::EditSave | Cmd::EditSaveCopy | Cmd::EditCancel | Cmd::EditReset | Cmd::EditAspect(_) | Cmd::EditTurn(_) | Cmd::TrimSound | Cmd::TrimMark(_) | Cmd::TrimSplit | Cmd::TrimDelete | Cmd::TrimPartSound => self.edit_command(cmd),
@@ -2316,6 +2318,8 @@ impl App {
                     self.run(Cmd::CopyText);
                 }
             }
+            // Not N for unsaved text: it could mean "don't save" as well as "no, stay".
+            VK_N if matches!(d.ask, ui::Ask::Text(_) | ui::Ask::Recover(_)) => {}
             VK_ESCAPE | VK_N => self.answer(None),
             VK_DELETE if matches!(d.ask, ui::Ask::Delete(_)) => self.answer(Some(0)),
             VK_SPACE => {
@@ -4729,6 +4733,10 @@ impl App {
             }
             WM_KEYDOWN if self.is_standalone() => {
                 self.standalone_key(wp.0 as u16, lp.0);
+                // If that began editing, the key isn't the first thing typed.
+                if let Some(edit) = self.peek.as_mut().and_then(|p| p.edit.as_mut()) {
+                    edit.deaf = true;
+                }
                 Some(LRESULT(0))
             }
             // Alt going down or up changes the cursor over a page, to the hand and back, without

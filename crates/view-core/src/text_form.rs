@@ -3,6 +3,7 @@
 //! come back out as they went in. From Slate, with the mark and mixed endings kept as well.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// How a file's characters are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,33 +106,89 @@ impl Decoded {
 
     /// The bytes to save once the text has become `now`.
     ///
-    /// In a file that mixes line endings, the lines before the first change and after the last
-    /// keep their own. Those between get the ending most of the file has.
+    /// In a file that mixes line endings, every line that can be matched with one it had keeps
+    /// that one's. New lines get the ending most of the file has.
     pub fn save(&self, now: &str) -> Result<Vec<u8>, Unencodable> {
         let Some(endings) = &self.endings else { return encode(now, self.form) };
         let was: Vec<&str> = self.text.split('\n').collect();
         let lines: Vec<&str> = now.split('\n').collect();
-        let most = was.len().min(lines.len());
-        let before = was.iter().zip(&lines).take_while(|(a, b)| a == b).count();
-        let after = was.iter().rev().zip(lines.iter().rev()).take(most - before).take_while(|(a, b)| a == b).count();
+        let mut from = vec![None; lines.len()];
+        match_lines(&was, &lines, 0, 0, &mut from, 0);
         let mut out = String::with_capacity(now.len() + lines.len());
         for (i, line) in lines.iter().enumerate() {
             out.push_str(line);
-            if i + 1 == lines.len() {
-                break;
+            if i + 1 < lines.len() {
+                out.push_str(from[i].and_then(|w| endings.get(w)).unwrap_or(&self.form.line_ending).as_str());
             }
-            // The endings after the last change are counted from the end of the file.
-            let own = if i < before {
-                endings.get(i)
-            } else if i + after >= lines.len() {
-                endings.get(i + was.len() - lines.len())
-            } else {
-                None
-            };
-            out.push_str(own.unwrap_or(&self.form.line_ending).as_str());
         }
         encode_as_is(&out, self.form).map_err(|c| unencodable(now, c))
     }
+}
+
+/// Works out which of the lines in `was` each line in `now` comes from, and notes it in `from`.
+/// `was_at` and `now_at` are where the two start in the whole text. Lines found once in each are
+/// matched first, in order, and then what's between them is looked at the same way.
+fn match_lines(was: &[&str], now: &[&str], was_at: usize, now_at: usize, from: &mut [Option<usize>], depth: usize) {
+    let most = was.len().min(now.len());
+    let before = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let after = was.iter().rev().zip(now.iter().rev()).take(most - before).take_while(|(a, b)| a == b).count();
+    for i in 0..before {
+        from[now_at + i] = Some(was_at + i);
+    }
+    for i in 1..=after {
+        from[now_at + now.len() - i] = Some(was_at + was.len() - i);
+    }
+    let (was, now) = (&was[before..was.len() - after], &now[before..now.len() - after]);
+    let (was_at, now_at) = (was_at + before, now_at + before);
+    if was.is_empty() || now.is_empty() {
+        return;
+    }
+    let pairs = if depth < 50 { lines_in_both(was, now) } else { Vec::new() };
+    if pairs.is_empty() {
+        // Nothing to go by but their number: as many as there were are the same ones, reworded.
+        if was.len() == now.len() {
+            for i in 0..now.len() {
+                from[now_at + i] = Some(was_at + i);
+            }
+        }
+        return;
+    }
+    let (mut w, mut n) = (0, 0);
+    for (pw, pn) in pairs {
+        from[now_at + pn] = Some(was_at + pw);
+        match_lines(&was[w..pw], &now[n..pn], was_at + w, now_at + n, from, depth + 1);
+        (w, n) = (pw + 1, pn + 1);
+    }
+    match_lines(&was[w..], &now[n..], was_at + w, now_at + n, from, depth + 1);
+}
+
+/// The lines that are in each of the two just once, as the most pairs that are in the same order
+/// in both.
+fn lines_in_both(was: &[&str], now: &[&str]) -> Vec<(usize, usize)> {
+    // How often each line is in the one and in the other, and where it was last.
+    let mut seen: HashMap<&str, (u32, u32, usize)> = HashMap::new();
+    for (i, line) in was.iter().enumerate() {
+        let at = seen.entry(line).or_default();
+        (at.0, at.2) = (at.0 + 1, i);
+    }
+    for line in now {
+        if let Some(at) = seen.get_mut(line) {
+            at.1 += 1;
+        }
+    }
+    let pairs: Vec<(usize, usize)> = now.iter().enumerate().filter_map(|(n, line)| seen.get(line).filter(|at| (at.0, at.1) == (1, 1)).map(|at| (at.2, n))).collect();
+    // The longest run of them that only goes forward in `was`: for each length, the pair that
+    // ends such a run soonest, and for each pair the one before it.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut previous = vec![None; pairs.len()];
+    for (i, pair) in pairs.iter().enumerate() {
+        let length = ends.partition_point(|e| pairs[*e].0 < pair.0);
+        previous[i] = length.checked_sub(1).map(|l| ends[l]);
+        if length == ends.len() { ends.push(i) } else { ends[length] = i }
+    }
+    let mut out: Vec<(usize, usize)> = std::iter::successors(ends.last().copied(), |i| previous[*i]).map(|i| pairs[i]).collect();
+    out.reverse();
+    out
 }
 
 /// Windows-1252's characters for bytes 0x80 to 0x9F. The rest of the code page is Latin-1.
@@ -379,12 +436,18 @@ mod tests {
         round_trip(bytes);
         let d = decode(bytes);
         assert_eq!((d.text.as_str(), d.form.line_ending), ("a\nb\nc\nd\ne\n", LineEnding::Crlf));
-        // Changed, added and taken away in the middle; only what's between gets the usual ending.
+        // Changed, added and taken away in the middle; only a new line gets the usual ending.
         assert_eq!(d.save("a\nb\nC\nd\ne\n").unwrap(), b"a\r\nb\nC\r\nd\re\r\n");
         assert_eq!(d.save("a\nb\nc\nnew\nd\ne\n").unwrap(), b"a\r\nb\nc\r\nnew\r\nd\re\r\n");
         assert_eq!(d.save("a\nd\ne\n").unwrap(), b"a\r\nd\re\r\n");
         assert_eq!(d.save("").unwrap(), b"");
         assert_eq!(d.save("a\nb\nc\nd\ne").unwrap(), b"a\r\nb\nc\r\nd\re");
+        // A line that's reworded keeps its ending, and so do those between two changes.
+        assert_eq!(d.save("a\nB\nc\nd\ne\n").unwrap(), b"a\r\nB\nc\r\nd\re\r\n");
+        assert_eq!(d.save("top\na\nb\nc\nd\nE\n").unwrap(), b"top\r\na\r\nb\nc\r\nd\rE\r\n");
+        assert_eq!(d.save("top\na\nd\nmore\ne\nend").unwrap(), b"top\r\na\r\nd\rmore\r\ne\r\nend");
+        // Two lines that swapped places: one is matched, and nothing is lost.
+        assert_eq!(decode(&d.save("a\nd\nb\nc\ne\n").unwrap()).text, "a\nd\nb\nc\ne\n");
         // The same line over and over: no ending is counted twice.
         let d = decode(b"x\nx\r\nx\r\n");
         assert_eq!(d.save("x\nx\nx\nx\n").unwrap().iter().filter(|b| **b == b'x').count(), 4);

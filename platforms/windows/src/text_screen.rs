@@ -69,7 +69,7 @@ fn status(app: &mut App, gpu: &Gpu, r: D2D_RECT_F, editor: &crate::editing::Text
     if b > a {
         place.push_str(&format!("  ·  {} selected", b - a));
     }
-    let encoding = if form.mark { format!("{} with BOM", form.encoding.name()) } else { form.encoding.name().to_string() };
+    let encoding = if form.mark && form.encoding != view_core::text_form::Encoding::Utf8Bom { format!("{} with BOM", form.encoding.name()) } else { form.encoding.name().to_string() };
     let wrap = if app.settings.text_wrap { "Wrap on" } else { "Wrap off" };
     let mut targets = Vec::new();
     let mut item = |x: f32, text: &str, act: Option<Act>| {

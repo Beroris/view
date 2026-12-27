@@ -200,7 +200,7 @@ begin
   end;
   if (CurUninstallStep = usPostUninstall) and DirExists(ExpandConstant('{userappdata}\{#AppName}')) and not UninstallSilent() then
   begin
-    if MsgBox('Also remove your View settings?' #13#10#13#10 'Keep them if you might install View again.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if MsgBox('Also remove your View settings?' #13#10#13#10 'This also deletes the copies View keeps of text you edited and hadn''t saved. Keep them if you might install View again.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
   end;
 end;

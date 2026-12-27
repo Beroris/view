@@ -492,7 +492,9 @@ impl TextEditor {
 
     /// Swap all of the text for `text`. It can be undone, back to what was there.
     pub fn insert_all(&self, text: &str) {
-        self.replace((0, self.text.borrow().len()), &to_units(text));
+        // Not borrowed any more by the time it's replaced, which changes it.
+        let end = self.text.borrow().len();
+        self.replace((0, end), &to_units(text));
         self.select((0, 0));
     }
 
@@ -932,6 +934,9 @@ pub struct Editing {
     pub bar: Option<EditBar>,
     /// The first half of a character typed in the bar.
     pub high: Option<u16>,
+    /// The key that's down did something else, such as starting this or answering a question, so
+    /// the letter it makes and its repeats aren't typing.
+    pub deaf: bool,
 }
 
 enum Job {
@@ -1001,6 +1006,9 @@ impl Keeper {
 
     /// Wait for the copy to be on the disk.
     pub fn finish(&mut self) {
+        if self.line.is_none() {
+            return;
+        }
         let (done, wait) = channel();
         self.send(Job::Wait(done));
         let _ = wait.recv_timeout(std::time::Duration::from_secs(4));

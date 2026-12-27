@@ -45,7 +45,7 @@ pub struct Draft {
     saved: Decoded,
     /// None when it isn't known, and then the file is read again to compare.
     stamp: Option<Stamp>,
-    /// Which bytes the file held when it was read or saved.
+    /// Which bytes of the file the text was made from. A recovered text keeps the mark it had.
     mark: u64,
     /// The text being edited was made from other bytes than the file held.
     outdated: bool,
@@ -89,7 +89,7 @@ impl Draft {
         &self.saved
     }
 
-    /// Which bytes the file held, for a recovery copy to say what it was made from.
+    /// Which bytes of the file the text was made from, for a recovery copy to say.
     pub fn mark(&self) -> u64 {
         self.mark
     }
@@ -98,6 +98,7 @@ impl Draft {
     /// been written to since, it counts as changed until it's saved from here.
     pub fn based_on(&mut self, mark: u64) {
         self.outdated = mark != self.mark;
+        self.mark = mark;
     }
 
     pub fn is_changed(&self, now: &str) -> bool {
@@ -239,6 +240,10 @@ mod tests {
         let mut newer = Draft::open(&path, 100).unwrap();
         newer.based_on(mark);
         assert!(matches!(newer.on_disk(), OnDisk::Changed));
+        // A second crash: the copy made meanwhile still says what the text was made from.
+        let mut again = Draft::open(&path, 100).unwrap();
+        again.based_on(newer.mark());
+        assert!(matches!(again.on_disk(), OnDisk::Changed));
         // Saved from here, after asking, it's this text's file again.
         std::fs::write(&path, b"both").unwrap();
         assert!(newer.written(b"both"));

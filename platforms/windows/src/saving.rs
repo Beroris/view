@@ -7,7 +7,7 @@ use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW};
 use view_core::recovery::Owner;
-use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::{Owned, PCWSTR};
 
@@ -35,38 +35,59 @@ fn plain_path(path: &Path) -> String {
 /// that stops partway, leaves the old file whole. The swap keeps the old file's attributes and
 /// permissions. Only where no file can be made beside it, or the swap is refused, such as in a
 /// folder that can't be written to or on some network drives, is the file itself written over.
-pub fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// `in_place` is called just before that, to put the new text somewhere safe.
+pub fn write_replacing(path: &Path, bytes: &[u8], in_place: &mut dyn FnMut()) -> std::io::Result<()> {
     let mut target = path.to_path_buf();
     // A link stays a link: the file it leads to is the one replaced.
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_symlink()) {
         target = std::fs::canonicalize(&target)?;
     }
-    replace(&target, bytes, &Steps { make: &make_beside, write: &|file, bytes| file.write_all(bytes), swap: &swap_in })
+    replace(&target, bytes, &Steps { make: &make_beside, write: &|file, bytes| file.write_all(bytes), swap: &swap_in }, in_place)
 }
 
-/// When a process started, in Windows' own count. None if it isn't running.
-fn started(process: u32) -> Option<u64> {
+/// What can be told about a process from its number.
+#[derive(Debug, PartialEq, Eq)]
+enum Process {
+    Gone,
+    /// When it started, in Windows' own count.
+    Started(u64),
+    /// It's there, or may be, but Windows won't say more, as with one run as administrator.
+    Hidden,
+}
+
+fn look_up(process: u32) -> Process {
     unsafe {
-        let handle = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, process).ok()?);
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, process) {
+            Ok(handle) => Owned::new(handle),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Process::Gone,
+            Err(_) => return Process::Hidden,
+        };
         // A process that has ended can still be opened while something else holds on to it.
         if WaitForSingleObject(*handle, 0) == WAIT_OBJECT_0 {
-            return None;
+            return Process::Gone;
         }
         let (mut created, mut exit, mut kernel, mut user) = Default::default();
-        GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
-        Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+        match GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user) {
+            Ok(()) => Process::Started((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64),
+            Err(_) => Process::Hidden,
+        }
     }
 }
 
-/// This View, as the owner of the recovery copies it makes.
+/// This View, as the owner of the recovery copies it makes. It started at 0 if that isn't known.
 pub fn this_process() -> Owner {
     let process = std::process::id();
-    Owner { process, started: started(process).unwrap_or(0) }
+    Owner { process, started: if let Process::Started(when) = look_up(process) { when } else { 0 } }
 }
 
-/// Whether the View that made a recovery copy is still running, and may still be editing.
+/// Whether the View that made a recovery copy is still running, and may still be editing. When
+/// it can't be told, it is: its copy is safe where it is, and mustn't be offered or deleted.
 pub fn is_running(owner: Owner) -> bool {
-    started(owner.process) == Some(owner.started)
+    match look_up(owner.process) {
+        Process::Gone => false,
+        Process::Started(when) => owner.started == 0 || when == owner.started,
+        Process::Hidden => true,
+    }
 }
 
 /// The steps that can fail, so tests can make them.
@@ -88,8 +109,9 @@ enum Failure {
     Missing(std::io::Error),
 }
 
-fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
+fn replace(target: &Path, bytes: &[u8], steps: &Steps, in_place: &mut dyn FnMut()) -> std::io::Result<()> {
     let Ok((mut file, temp)) = (steps.make)(target) else {
+        in_place();
         return write_over(target, bytes, steps).map_err(|failure| match failure {
             Failure::Untouched(error) | Failure::Missing(error) | Failure::Kept(error) => error,
             Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this window open and copy your text to another file.")),
@@ -198,7 +220,9 @@ mod tests {
         let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         child.wait().unwrap();
         // The handle in `child` keeps the number from being used again.
-        assert_eq!(started(child.id()), None);
+        assert_eq!(look_up(child.id()), Process::Gone);
+        // One that isn't known to be gone keeps its copy.
+        assert!(is_running(Owner { started: 0, ..me }));
     }
 
     /// A folder of its own for one test, cleared first.
@@ -240,7 +264,7 @@ mod tests {
         let path = dir.join("a.txt");
         std::fs::write(&path, b"the old text").unwrap();
         let steps = Steps { make: &make_beside, write: &stopping(&[0]), swap: &swap_in };
-        assert!(replace(&path, b"a new text", &steps).is_err());
+        assert!(replace(&path, b"a new text", &steps, &mut || ()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
         assert_eq!(count(&dir), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -252,7 +276,7 @@ mod tests {
         let path = dir.join("a.txt");
         std::fs::write(&path, b"the old text").unwrap();
         let steps = Steps { make: &make_beside, write: &whole, swap: &|target, _| std::fs::remove_file(target).is_err() };
-        replace(&path, b"a new text", &steps).unwrap();
+        replace(&path, b"a new text", &steps, &mut || ()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"a new text");
         assert_eq!(count(&dir), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -265,13 +289,13 @@ mod tests {
         std::fs::write(&path, b"the old text").unwrap();
         // The copy is written; writing over the file fails, and so does putting it back.
         let steps = Steps { make: &make_beside, write: &stopping(&[1, 2]), swap: &|_, _| false };
-        let error = replace(&path, b"a new text", &steps).unwrap_err().to_string();
+        let error = replace(&path, b"a new text", &steps, &mut || ()).unwrap_err().to_string();
         let copy = dir.join(format!(".a.txt.view-{}-0.tmp", std::process::id()));
         assert!(error.contains(&*copy.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
         // Another save that fails doesn't touch it.
         let steps = Steps { make: &make_beside, write: &stopping(&[0]), swap: &swap_in };
-        assert!(replace(&path, b"newer", &steps).is_err());
+        assert!(replace(&path, b"newer", &steps, &mut || ()).is_err());
         assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -291,7 +315,7 @@ mod tests {
             Err(Error::other("the drive has gone"))
         };
         let steps = Steps { make: &make_beside, write: &write, swap: &|_, _| false };
-        let error = replace(&path, b"a new text", &steps).unwrap_err().to_string();
+        let error = replace(&path, b"a new text", &steps, &mut || ()).unwrap_err().to_string();
         let copy = dir.join(format!(".a.txt.view-{}-0.tmp", std::process::id()));
         assert!(error.contains(&*copy.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
@@ -305,7 +329,7 @@ mod tests {
         for (old, new) in [("the old text", "a new text that is longer"), ("the old text, longer", "new")] {
             std::fs::write(&path, old).unwrap();
             let steps = Steps { make: &refused, write: &stopping(&[0]), swap: &swap_in };
-            assert!(replace(&path, new.as_bytes(), &steps).is_err());
+            assert!(replace(&path, new.as_bytes(), &steps, &mut || ()).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -315,10 +339,13 @@ mod tests {
     fn writes_in_place_where_no_copy_can_be_made() {
         let dir = folder("place");
         let path = dir.join("a.txt");
+        // Told each time, before the file is written over.
+        let mut told = 0;
         for text in ["a first, longer text", "short", "", "longer once more"] {
-            replace(&path, text.as_bytes(), &Steps { make: &refused, write: &whole, swap: &swap_in }).unwrap();
+            replace(&path, text.as_bytes(), &Steps { make: &refused, write: &whole, swap: &swap_in }, &mut || told += 1).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
         }
+        assert_eq!(told, 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -330,7 +357,7 @@ mod tests {
         std::fs::write(&path, b"the old text").unwrap();
         // Shared for reading only: neither the swap nor writing over it can work.
         let held = OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
-        assert!(write_replacing(&path, b"new").is_err());
+        assert!(write_replacing(&path, b"new", &mut || ()).is_err());
         drop(held);
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -345,7 +372,7 @@ mod tests {
         let mut rights = std::fs::metadata(&path).unwrap().permissions();
         rights.set_readonly(true);
         std::fs::set_permissions(&path, rights.clone()).unwrap();
-        assert!(write_replacing(&path, b"new").is_err());
+        assert!(write_replacing(&path, b"new", &mut || ()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
         assert_eq!(count(&dir), 1);
         #[allow(clippy::permissions_set_readonly_false)]
@@ -359,9 +386,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("view-saving-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.txt");
-        write_replacing(&path, b"one").unwrap();
+        write_replacing(&path, b"one", &mut || ()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
-        write_replacing(&path, b"two").unwrap();
+        write_replacing(&path, b"two", &mut || ()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         // Nothing is left beside it.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

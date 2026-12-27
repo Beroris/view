@@ -33,7 +33,7 @@ pub(crate) fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
 /// Where the copy for `path` goes. Paths that differ only in capitals are one file on Windows.
 fn place(folder: &Path, path: &str, owner: Owner) -> PathBuf {
     let hash = hash(path.to_lowercase().bytes());
-    folder.join(format!("{hash:016x}-{}.json", owner.process))
+    folder.join(format!("{hash:016x}-{}-{:x}.json", owner.process, owner.started))
 }
 
 impl Copy {
