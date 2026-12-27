@@ -22,6 +22,8 @@ mod ocr;
 mod pasted;
 mod pdf;
 mod pick;
+#[allow(dead_code)] // Until the editor is in.
+mod saving;
 mod popup;
 mod shell;
 mod shellwin;

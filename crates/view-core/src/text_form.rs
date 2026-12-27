@@ -1,0 +1,388 @@
+//! Reading a text file to edit it, and writing it back without changing what wasn't edited: the
+//! encoding, a byte-order mark, every line's own ending and whether the file ends with one all
+//! come back out as they went in. From Slate, with the mark and mixed endings kept as well.
+
+use serde::{Deserialize, Serialize};
+
+/// How a file's characters are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encoding {
+    Utf8,
+    /// UTF-8 with the three-byte mark at the start, as Notepad used to write.
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    /// Windows' Western code page, for older files that aren't valid UTF-8.
+    Windows1252,
+}
+
+impl Encoding {
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 with BOM",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Windows1252 => "Windows-1252",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineEnding {
+    Crlf,
+    Lf,
+    Cr,
+}
+
+impl LineEnding {
+    pub fn name(self) -> &'static str {
+        match self {
+            LineEnding::Crlf => "CRLF",
+            LineEnding::Lf => "LF",
+            LineEnding::Cr => "CR",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Crlf => "\r\n",
+            LineEnding::Lf => "\n",
+            LineEnding::Cr => "\r",
+        }
+    }
+
+    /// What a new file gets: Windows' own.
+    pub const NATIVE: LineEnding = LineEnding::Crlf;
+}
+
+/// How a file is written: everything about it but its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    pub encoding: Encoding,
+    /// Whether UTF-16 starts with its byte-order mark. UTF-8 has an encoding for each.
+    pub mark: bool,
+    /// The ending most of the lines have, which new ones get.
+    pub line_ending: LineEnding,
+}
+
+/// A file's text, with `\n` between lines, and how to write it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decoded {
+    pub text: String,
+    pub form: Form,
+    /// Each line's own ending, when the file mixes them.
+    pub endings: Option<Vec<LineEnding>>,
+    /// Bytes that weren't text: NULs outside UTF-16.
+    pub looks_binary: bool,
+    /// Characters that couldn't be read were replaced, so saving would lose them.
+    pub lossy: bool,
+}
+
+impl Decoded {
+    /// Whether the file can be written back just as it was, so that editing it is safe.
+    pub fn can_edit(&self) -> bool {
+        !self.lossy && !self.looks_binary
+    }
+
+    /// The bytes to save once the text has become `now`.
+    ///
+    /// In a file that mixes line endings, the lines before the first change and after the last
+    /// keep their own. Those between get the ending most of the file has.
+    pub fn save(&self, now: &str) -> Result<Vec<u8>, Unencodable> {
+        let Some(endings) = &self.endings else { return encode(now, self.form) };
+        let was: Vec<&str> = self.text.split('\n').collect();
+        let lines: Vec<&str> = now.split('\n').collect();
+        let most = was.len().min(lines.len());
+        let before = was.iter().zip(&lines).take_while(|(a, b)| a == b).count();
+        let after = was.iter().rev().zip(lines.iter().rev()).take(most - before).take_while(|(a, b)| a == b).count();
+        let mut out = String::with_capacity(now.len() + lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            out.push_str(line);
+            if i + 1 == lines.len() {
+                break;
+            }
+            // The endings after the last change are counted from the end of the file.
+            let own = if i < before {
+                endings.get(i)
+            } else if i + after >= lines.len() {
+                endings.get(i + was.len() - lines.len())
+            } else {
+                None
+            };
+            out.push_str(own.unwrap_or(&self.form.line_ending).as_str());
+        }
+        encode_as_is(&out, self.form).map_err(|c| unencodable(now, c))
+    }
+}
+
+/// Windows-1252's characters for bytes 0x80 to 0x9F. The rest of the code page is Latin-1.
+const CP1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
+];
+
+fn cp1252_char(byte: u8) -> char {
+    match byte {
+        0x80..=0x9F => CP1252_HIGH[(byte - 0x80) as usize],
+        _ => byte as char,
+    }
+}
+
+fn cp1252_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    if code < 0x80 || (0xA0..=0xFF).contains(&code) {
+        return Some(code as u8);
+    }
+    CP1252_HIGH.iter().position(|&h| h == c).map(|i| 0x80 + i as u8)
+}
+
+/// Whether UTF-16 without a mark is likely: many NULs in alternate bytes.
+fn guess_utf16(bytes: &[u8]) -> Option<Encoding> {
+    let sample = &bytes[..bytes.len().min(4096) & !1];
+    if sample.len() < 4 {
+        return None;
+    }
+    let pairs = sample.len() / 2;
+    let even_nul = sample.iter().step_by(2).filter(|b| **b == 0).count();
+    let odd_nul = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+    if odd_nul * 10 > pairs * 4 && even_nul * 10 < pairs {
+        Some(Encoding::Utf16Le)
+    } else if even_nul * 10 > pairs * 4 && odd_nul * 10 < pairs {
+        Some(Encoding::Utf16Be)
+    } else {
+        None
+    }
+}
+
+/// Reads a file's bytes, working out how they're encoded.
+pub fn decode(bytes: &[u8]) -> Decoded {
+    let (encoding, mark, body) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        (Encoding::Utf8Bom, true, rest)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        (Encoding::Utf16Le, true, rest)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        (Encoding::Utf16Be, true, rest)
+    } else if let Some(guess) = guess_utf16(bytes) {
+        (guess, false, bytes)
+    } else if std::str::from_utf8(bytes).is_ok() {
+        (Encoding::Utf8, false, bytes)
+    } else {
+        (Encoding::Windows1252, false, bytes)
+    };
+    decode_as(body, encoding, mark)
+}
+
+fn decode_as(body: &[u8], encoding: Encoding, mark: bool) -> Decoded {
+    let mut lossy = false;
+    let raw: String = match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            match std::str::from_utf8(body) {
+                Ok(text) => text.to_string(),
+                Err(_) => {
+                    lossy = true;
+                    String::from_utf8_lossy(body).into_owned()
+                }
+            }
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            if body.len() % 2 == 1 {
+                lossy = true;
+            }
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|pair| if encoding == Encoding::Utf16Le { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) })
+                .collect();
+            match String::from_utf16(&units) {
+                Ok(text) => text,
+                Err(_) => {
+                    lossy = true;
+                    String::from_utf16_lossy(&units)
+                }
+            }
+        }
+        Encoding::Windows1252 => body.iter().map(|b| cp1252_char(*b)).collect(),
+    };
+    let looks_binary = raw.contains('\0');
+    let endings = endings(&raw);
+    let count = |kind| endings.iter().filter(|e| **e == kind).count();
+    let (crlf, lf, cr) = (count(LineEnding::Crlf), count(LineEnding::Lf), count(LineEnding::Cr));
+    let line_ending = if crlf == 0 && lf == 0 && cr == 0 {
+        LineEnding::NATIVE
+    } else if crlf >= lf && crlf >= cr {
+        LineEnding::Crlf
+    } else if lf >= cr {
+        LineEnding::Lf
+    } else {
+        LineEnding::Cr
+    };
+    let kinds = [crlf, lf, cr].iter().filter(|n| **n > 0).count();
+    let text = if crlf == 0 && cr == 0 { raw } else { raw.replace("\r\n", "\n").replace('\r', "\n") };
+    Decoded { text, form: Form { encoding, mark, line_ending }, endings: (kinds > 1).then_some(endings), looks_binary, lossy }
+}
+
+fn endings(text: &str) -> Vec<LineEnding> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                out.push(LineEnding::Crlf);
+                index += 1;
+            }
+            b'\r' => out.push(LineEnding::Cr),
+            b'\n' => out.push(LineEnding::Lf),
+            _ => {}
+        }
+        index += 1;
+    }
+    out
+}
+
+/// A character that `encoding` can't hold, with where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unencodable {
+    pub character: char,
+    /// The line it's on, counted from 1.
+    pub line: usize,
+}
+
+fn unencodable(text: &str, character: char) -> Unencodable {
+    Unencodable { character, line: text.chars().take_while(|x| *x != character).filter(|x| *x == '\n').count() + 1 }
+}
+
+/// Writes `text` (with `\n` between lines) in `form`.
+pub fn encode(text: &str, form: Form) -> Result<Vec<u8>, Unencodable> {
+    let joined = if form.line_ending == LineEnding::Lf { std::borrow::Cow::Borrowed(text) } else { std::borrow::Cow::Owned(text.replace('\n', form.line_ending.as_str())) };
+    encode_as_is(&joined, form).map_err(|c| unencodable(text, c))
+}
+
+/// The same, with the line endings already in the text. The error is the character that can't be
+/// written.
+fn encode_as_is(text: &str, form: Form) -> Result<Vec<u8>, char> {
+    let mut out = Vec::with_capacity(text.len() + 3);
+    match form.encoding {
+        Encoding::Utf8 => out.extend_from_slice(text.as_bytes()),
+        Encoding::Utf8Bom => {
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(text.as_bytes());
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let little = form.encoding == Encoding::Utf16Le;
+            let mark = form.mark.then_some(0xFEFF);
+            for unit in mark.into_iter().chain(text.encode_utf16()) {
+                out.extend_from_slice(&if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+        }
+        Encoding::Windows1252 => {
+            for c in text.chars() {
+                out.push(cp1252_byte(c).ok_or(c)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(bytes: &[u8]) {
+        let decoded = decode(bytes);
+        assert!(decoded.can_edit());
+        assert_eq!(decoded.save(&decoded.text).unwrap(), bytes, "{decoded:?}");
+    }
+
+    #[test]
+    fn plain_utf8_round_trips_with_each_ending() {
+        round_trip(b"one\ntwo\n");
+        round_trip(b"one\r\ntwo\r\n");
+        round_trip(b"one\rtwo");
+        round_trip("caf\u{e9} \u{1F389}\r\n".as_bytes());
+        round_trip(b"");
+        round_trip(b"no ending at all");
+    }
+
+    #[test]
+    fn marks_are_kept() {
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(b"x\r\ny");
+        assert_eq!(decode(&bom).form.encoding, Encoding::Utf8Bom);
+        round_trip(&bom);
+        let mut le = vec![0xFF, 0xFE];
+        for unit in "h\u{e9}\r\n".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode(&le).text, "h\u{e9}\n");
+        round_trip(&le);
+        let mut be = vec![0xFE, 0xFF];
+        for unit in "ok".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode(&be).form.encoding, Encoding::Utf16Be);
+        round_trip(&be);
+    }
+
+    #[test]
+    fn utf16_without_a_mark_is_recognised() {
+        let bytes: Vec<u8> = "plain ascii text".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let decoded = decode(&bytes);
+        assert_eq!(decoded.form.encoding, Encoding::Utf16Le);
+        assert_eq!(decoded.text, "plain ascii text");
+        // And isn't given one.
+        round_trip(&bytes);
+    }
+
+    #[test]
+    fn invalid_utf8_reads_as_windows_1252_and_writes_back() {
+        let bytes = b"caf\xe9 \x93quoted\x94 \x80";
+        let decoded = decode(bytes);
+        assert_eq!(decoded.form.encoding, Encoding::Windows1252);
+        assert_eq!(decoded.text, "caf\u{e9} \u{201C}quoted\u{201D} \u{20AC}");
+        round_trip(bytes);
+    }
+
+    #[test]
+    fn windows_1252_refuses_what_it_cannot_hold() {
+        let error = decode(b"a\n\xe9").save("a\nb \u{1F389}").unwrap_err();
+        assert_eq!(error, Unencodable { character: '\u{1F389}', line: 2 });
+    }
+
+    #[test]
+    fn lines_that_did_not_change_keep_their_own_endings() {
+        let bytes = b"a\r\nb\nc\r\nd\re\r\n";
+        round_trip(bytes);
+        let d = decode(bytes);
+        assert_eq!((d.text.as_str(), d.form.line_ending), ("a\nb\nc\nd\ne\n", LineEnding::Crlf));
+        // Changed, added and taken away in the middle; only what's between gets the usual ending.
+        assert_eq!(d.save("a\nb\nC\nd\ne\n").unwrap(), b"a\r\nb\nC\r\nd\re\r\n");
+        assert_eq!(d.save("a\nb\nc\nnew\nd\ne\n").unwrap(), b"a\r\nb\nc\r\nnew\r\nd\re\r\n");
+        assert_eq!(d.save("a\nd\ne\n").unwrap(), b"a\r\nd\re\r\n");
+        assert_eq!(d.save("").unwrap(), b"");
+        assert_eq!(d.save("a\nb\nc\nd\ne").unwrap(), b"a\r\nb\nc\r\nd\re");
+        // The same line over and over: no ending is counted twice.
+        let d = decode(b"x\nx\r\nx\r\n");
+        assert_eq!(d.save("x\nx\nx\nx\n").unwrap().iter().filter(|b| **b == b'x').count(), 4);
+        assert_eq!(d.save("x\n").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn what_cannot_be_written_back_is_not_for_editing() {
+        // Half a UTF-16 character, and a pair with its second half missing.
+        assert!(!decode(b"\xff\xfea\0b").can_edit());
+        assert!(!decode(b"\xff\xfea\0\x00\xd8").can_edit());
+        assert!(!decode(b"\x00\x01\x02\x03abc\x00\x00\x00\x10").can_edit());
+    }
+
+    #[test]
+    fn every_byte_of_windows_1252_comes_back() {
+        round_trip(&(1..=255).filter(|b| *b != b'\r' && *b != b'\n').collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn nul_bytes_look_binary() {
+        assert!(decode(b"\x00\x01\x02\x03abc\x00\x00\x00\x10").looks_binary);
+        assert!(!decode(b"text").looks_binary);
+    }
+}
