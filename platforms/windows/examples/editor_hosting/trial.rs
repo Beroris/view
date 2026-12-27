@@ -19,7 +19,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId};
 use windows::Win32::UI::Controls::RichEdit::*;
-use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_LINEINDEX, EM_POSFROMCHAR, EM_SETMARGINS};
+use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINEINDEX, EM_POSFROMCHAR, EM_SETMARGINS};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -158,6 +158,7 @@ impl App {
         let body = self.shared.body.get();
         // Asked before drawing starts: the answers may call back into the window.
         let rows = self.rows(body, page.line);
+        let selected = if self.services.get().is_some() { self.selected(body, &page) } else { Vec::new() };
         let mut gpu = self.gpu.borrow_mut();
         gpu.begin();
         let floating = self.bar && gpu.begin_scene();
@@ -181,6 +182,9 @@ impl App {
 
         if let Some(s) = self.services.get() {
             gpu.clip(rect(body.left as f32 - 2.0, body.top as f32, (body.right - body.left) as f32 + 4.0, (body.bottom - body.top) as f32));
+            for r in selected {
+                gpu.fill(r, p.accent.d2d(0.32));
+            }
             if let Err(e) = s.draw(&gpu.dc) {
                 note(&format!("drawing: {e:?}"));
             }
@@ -219,6 +223,37 @@ impl App {
         if let Some(l) = self.text.format(self.px(13.0), 500, Align::Left, false).and_then(|f| self.text.layout("fn", &f, bw, bh)) {
             gpu.text(&l, r.left + self.px(40.0), r.top + self.px(10.0), p.text.d2d(1.0));
         }
+    }
+
+    /// Where the selection is on screen, one box for each row. View draws it, behind the text,
+    /// because RichEdit turns its colours inside out on a dark page and drops the code's colours.
+    fn selected(&self, body: RECT, page: &Page) -> Vec<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F> {
+        let mut sel = CHARRANGE::default();
+        self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+        let place = |at: i32| {
+            let mut p = POINTL::default();
+            self.send(EM_POSFROMCHAR, &mut p as *mut _ as usize, at as isize);
+            (p.x as f32, p.y as f32)
+        };
+        let end = self.send(WM_GETTEXTLENGTH, 0, 0) as i32;
+        let rows = self.send(EM_GETLINECOUNT, 0, 0);
+        let mut out = Vec::new();
+        for row in self.send(EM_GETFIRSTVISIBLELINE, 0, 0)..rows {
+            let from = self.send(EM_LINEINDEX, row as usize, 0) as i32;
+            let next = if row + 1 < rows { self.send(EM_LINEINDEX, row as usize + 1, 0) as i32 } else { end + 1 };
+            let (_, y) = place(from);
+            if from >= sel.cpMax || y > body.bottom as f32 {
+                break;
+            }
+            if next <= sel.cpMin {
+                continue;
+            }
+            let left = place(sel.cpMin.max(from)).0;
+            // The row's end is on the next row, so it's found from the letter before.
+            let right = if sel.cpMax < next { place(sel.cpMax).0 } else { place((next - 1).min(end)).0 + if next <= end { page.char_w } else { 0.0 } };
+            out.push(rect(left, y, right - left, page.line));
+        }
+        out
     }
 
     /// The numbers of the lines that start on screen, and how far down each is.
@@ -403,6 +438,7 @@ pub fn run() {
     app.fill(&contents, &spans(path, &contents), chars, para);
     if let Some(s) = app.services.get() {
         s.activate();
+        app.send(EM_HIDESELECTION, 1, 0);
     }
     app.shared.changed.set(false);
     app.ready.set(true);
