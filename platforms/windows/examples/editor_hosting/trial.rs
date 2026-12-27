@@ -438,7 +438,6 @@ pub fn run() {
     app.fill(&contents, &spans(path, &contents), chars, para);
     if let Some(s) = app.services.get() {
         s.activate();
-        app.send(EM_HIDESELECTION, 1, 0);
     }
     app.shared.changed.set(false);
     app.ready.set(true);
@@ -449,6 +448,13 @@ pub fn run() {
     }
     if let Some((a, b)) = given("select=").and_then(|v| v.split_once(',')) {
         app.select(a.parse().unwrap_or(0), b.parse().unwrap_or(0));
+    }
+    // Ways to keep RichEdit from drawing the selection, which View draws.
+    match given("hide=") {
+        Some("view") => shared.view.set(-1),
+        Some("message") => drop(app.send(EM_HIDESELECTION, 1, 0)),
+        Some("style") => drop(app.send(EM_HIDESELECTION, 1, 1)),
+        _ => {}
     }
     let mut m = MSG::default();
     while unsafe { GetMessageW(&mut m, None, 0, 0) }.as_bool() {

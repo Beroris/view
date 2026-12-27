@@ -34,6 +34,8 @@ pub struct Shared {
     pub selection: Cell<COLORREF>,
     pub selected_text: Cell<COLORREF>,
     pub bits: Cell<u32>,
+    /// Which of RichEdit's views to draw: 0 with the keyboard, -1 without.
+    pub view: Cell<i32>,
 }
 
 impl Shared {
@@ -352,7 +354,7 @@ impl Services {
     pub fn draw(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let b = self.shared.body.get();
         let mut bounds = RECTL { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
-        unsafe { self.services.TxDrawD2D(dc, &mut bounds, std::ptr::null_mut(), TXTVIEW_ACTIVE.0) }
+        unsafe { self.services.TxDrawD2D(dc, &mut bounds, std::ptr::null_mut(), self.shared.view.get()) }
     }
 
     /// What screen readers get when they ask the window what's in it.
