@@ -326,10 +326,30 @@ fn place_name(dir: &Path) -> String {
 }
 
 /// What an administrator's window doesn't do: anything that would start another program with
-/// its rights, or load other programs' parts into it, and the settings, which are for View as
-/// it's always run. Opening a file is let through, to be done without those rights.
+/// its rights (Windows' own tar, for zips, is one) or load other programs' parts into it, and
+/// what's kept in the settings, which it leaves alone. Opening a file is let through, to be
+/// done without those rights.
 fn not_as_admin(act: Act) -> bool {
-    matches!(act, Act::OpenWith | Act::OpenWithApp(_) | Act::NewWindow | Act::Side(Side::Window | Side::Terminal) | Act::Terminal | Act::Explorer | Act::ShellMenu | Act::Options | Act::Pane)
+    matches!(
+        act,
+        Act::OpenWith
+            | Act::OpenWithApp(_)
+            | Act::NewWindow
+            | Act::Side(Side::Window | Side::Terminal | Side::Explorer | Side::Properties)
+            | Act::Terminal
+            | Act::Explorer
+            | Act::ShellMenu
+            | Act::Properties
+            | Act::Zip
+            | Act::Unzip(_)
+            | Act::Options
+            | Act::Pane
+            | Act::Everywhere
+            | Act::Pin
+            | Act::Unpin(_)
+            | Act::UnpinSelected
+            | Act::ClearRecent
+    )
 }
 
 /// Show a folder in File Explorer, or its own Home or Network for ours.
@@ -1070,13 +1090,13 @@ fn leads_to(dir: &Path) -> Option<Result<PathBuf, String>> {
     }
     match std::fs::canonicalize(&dir) {
         Ok(real) => {
-            // Without the long form's start: a drive with no letter has no other form.
-            let text = real.to_string_lossy();
-            let plain = match text.strip_prefix("\\\\?\\UNC\\") {
-                Some(rest) => format!("\\\\{rest}"),
-                None => text.strip_prefix("\\\\?\\").filter(|rest| rest.get(1..3) == Some(":\\"))?.to_string(),
-            };
-            Some(Ok(PathBuf::from(plain)))
+            // Without the long form's start, unless that would make it another folder's name
+            // (one that ends in a dot, say) or it has no other form (a drive with no letter).
+            let plain = real.to_str().and_then(|text| match text.strip_prefix("\\\\?\\UNC\\") {
+                Some(rest) => Some(PathBuf::from(format!("\\\\{rest}"))),
+                None => text.strip_prefix("\\\\?\\").map(PathBuf::from),
+            });
+            Some(Ok(plain.filter(|plain| std::fs::canonicalize(plain).is_ok_and(|there| there == real)).unwrap_or(real)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err("This folder is a link to one that isn't there any more.".to_string())),
@@ -1492,6 +1512,7 @@ impl Browser {
             }
         }
         self.side_menu = Some(dir);
+        self.pick_prune(&mut entries);
         self.popup(&entries, pt.x, pt.y, false, false);
     }
 
@@ -2740,11 +2761,14 @@ impl Browser {
         if files.is_empty() {
             return;
         }
-        let ok = files.iter().all(|path| match std::env::current_exe() {
-            Ok(exe) if viewer => crate::explorer::open_from_desktop(&exe, Some(path)),
-            _ => crate::explorer::open_from_desktop(path, None),
-        });
-        self.say(if ok { "Opened without administrator rights. If it's refused, copy it to a folder of yours" } else { "Windows couldn't open this without administrator rights" });
+        let mut ok = true;
+        for path in files {
+            ok &= match std::env::current_exe() {
+                Ok(exe) if viewer => crate::explorer::open_from_desktop(&exe, Some(path)),
+                _ => crate::explorer::open_from_desktop(path, None),
+            };
+        }
+        self.say(if ok { "Opened with ordinary rights. If it's refused, copy it out first" } else { "Windows couldn't open this without administrator rights" });
     }
 
     fn start_rename(&mut self) {
@@ -4111,8 +4135,9 @@ impl Browser {
     /// since this one started.
     fn save(&mut self) {
         // A picker is the browser on loan: where it was put and what was changed in it for
-        // one pick aren't the browser's to keep.
-        if self.pick.is_some() {
+        // one pick aren't the browser's to keep. Nor does an administrator's window write over
+        // what an ordinary one has changed since.
+        if self.pick.is_some() || util::admin_window() {
             return;
         }
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -4876,6 +4901,15 @@ mod tests {
         assert_eq!(leads_to(&two), Some(Ok(real.clone())));
         assert_eq!(leads_to(&two.join("")), Some(Ok(real.clone())));
         assert_eq!(leads_to(&real), None);
+        // A name only the long form can say is kept in it.
+        let dot = PathBuf::from(format!("\\\\?\\{}", dir.join("dot.").display()));
+        std::fs::create_dir(&dot).unwrap();
+        let odd = dir.join("odd");
+        std::os::windows::fs::symlink_dir(&dot, &odd).map(|()| {
+            assert_eq!(leads_to(&odd), Some(Ok(dot.clone())));
+            std::fs::remove_dir(&odd).unwrap();
+        }).ok();
+        std::fs::remove_dir(&dot).unwrap();
         // To a folder that's gone, and round in a ring.
         assert!(matches!(leads_to(&link("gone", &dir.join("nowhere"))), Some(Err(_))));
         let ring = link("ring", &dir.join("round"));

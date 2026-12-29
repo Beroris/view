@@ -243,7 +243,8 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     let scroll = b.scroll_shown.clamp(0.0, g.max_scroll()).round();
     let visible = g.visible(scroll);
     b.ensure_icons(visible.clone());
-    if g.grid && !b.virtual_dir() {
+    // Windows has other programs' code draw some of these: not with an administrator's rights.
+    if g.grid && !b.virtual_dir() && !crate::util::admin_window() {
         // What's in view first, then the screenful below it, so it's there by the time it's scrolled to.
         let ahead = visible.start..(visible.end + visible.len()).min(b.rows.len());
         let mut changing = false;
