@@ -246,7 +246,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     // Windows has other programs' code draw some of these: not with an administrator's rights.
     if g.grid && !b.virtual_dir() && !crate::util::admin_window() {
         // What's in view first, then the screenful below it, so it's there by the time it's scrolled to.
-        let ahead = visible.start..(visible.end + visible.len()).min(b.rows.len());
+        let ahead = visible.start..(visible.end + crate::thumbs::Thumbs::room_ahead(visible.len(), visible.len())).min(b.rows.len());
         let mut changing = false;
         for row in ahead.clone() {
             let it = &b.items[b.rows[row]];
@@ -689,7 +689,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let it = &b.items[index];
         let cell = g.cell(row, scroll - rise);
         let selected = b.selected.contains(&index);
-        let fade = if it.hidden { 0.5 } else { 1.0 };
+        let fade = if it.hidden || (!b.cut.is_empty() && b.cut.contains(&it.path.to_string_lossy().to_lowercase())) { 0.5 } else { 1.0 };
         let kind = b.kinds.get(it.kind_key());
         // Its own icon if it has one, its kind's otherwise; either fades in when it turns up.
         let icon = match b.file_icons.get(&it.path).and_then(Option::as_ref) {

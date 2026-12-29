@@ -22,7 +22,15 @@ pub const WM_THUMB: u32 = WM_APP + 9;
 pub const SIZE: u32 = 320;
 /// How much GPU memory thumbnails may take.
 const BUDGET: usize = 160 << 20;
+/// How much the viewer keeps while its grid is closed: a screenful or so, for the filmstrip and
+/// for opening the grid again.
+const RESTING: usize = 40 << 20;
 const THREADS: usize = 2;
+
+/// How many threads make a whole window's worth of thumbnails: half the processor's.
+pub fn grid_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)
+}
 
 enum Slot {
     Ready { texture: Texture, used: u64, born: std::time::Instant },
@@ -69,8 +77,14 @@ pub struct Thumbs {
     renew: HashSet<PathBuf>,
     clock: u64,
     bytes: usize,
-    started: bool,
+    /// How many threads there are, and how many there may be: they're started when there's
+    /// something to make.
+    running: usize,
     threads: usize,
+    /// The most bytes to keep, for now.
+    most: usize,
+    /// The clock when drawing last began: anything used since is in sight, and isn't let go of.
+    drawn_from: u64,
 }
 
 impl Drop for Thumbs {
@@ -82,18 +96,34 @@ impl Drop for Thumbs {
 
 impl Thumbs {
     pub fn new() -> Thumbs {
-        Thumbs::with_threads(THREADS)
+        let mut thumbs = Thumbs::with_threads(THREADS);
+        thumbs.most = RESTING;
+        thumbs
     }
 
     /// With more hands than usual, for a grid that fills a whole window.
     pub fn with_threads(threads: usize) -> Thumbs {
-        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), stamps: HashMap::new(), renew: HashSet::new(), clock: 0, bytes: 0, started: false, threads }
+        Thumbs { shared: Arc::new(Shared::default()), slots: HashMap::new(), stamps: HashMap::new(), renew: HashSet::new(), clock: 0, bytes: 0, running: 0, threads, most: BUDGET, drawn_from: 0 }
+    }
+
+    /// A grid that fills the window has opened: have the hands and the room it wants.
+    pub fn open_up(&mut self) {
+        self.most = BUDGET;
+        self.threads = self.threads.max(grid_threads());
+    }
+
+    /// How many thumbnails to have ready past the ones in sight, where a grid shows `visible` of
+    /// them and would like `ahead`: no more than there's room to keep. Past that, each one made
+    /// would push out another that's then asked for again, for as long as the grid is open.
+    pub fn room_ahead(visible: usize, ahead: usize) -> usize {
+        ahead.min((BUDGET * 3 / 4 / (SIZE as usize * SIZE as usize * 4)).saturating_sub(visible))
     }
 
     /// Ask for these files' thumbnails, most wanted first. Anything asked for before and not
     /// started yet is dropped in favour of this list.
     pub fn want<'a>(&mut self, hwnd: HWND, paths: impl Iterator<Item = &'a Path>) {
         self.shared.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+        self.drawn_from = self.clock;
         {
             let mut queue = self.shared.queue.lock().unwrap();
             let done = self.shared.done.lock().unwrap();
@@ -110,12 +140,10 @@ impl Thumbs {
             *queue = list;
         }
         self.shared.wake.notify_all();
-        if !self.started {
-            self.started = true;
-            for i in 0..self.threads {
-                let shared = self.shared.clone();
-                let _ = std::thread::Builder::new().name(format!("thumbs{i}")).spawn(move || work(shared));
-            }
+        while self.running < self.threads {
+            let shared = self.shared.clone();
+            let _ = std::thread::Builder::new().name(format!("thumbs{}", self.running)).spawn(move || work(shared));
+            self.running += 1;
         }
     }
 
@@ -196,9 +224,17 @@ impl Thumbs {
         any
     }
 
-    /// Let go of the least recently drawn past the budget.
+    /// The grid has closed: stop making what it asked for, and let go of most of what it had.
+    pub fn settle(&mut self) {
+        self.shared.queue.lock().unwrap().clear();
+        self.most = RESTING;
+        self.drawn_from = self.clock;
+        self.trim();
+    }
+
+    /// Past the most to keep, let go of the least recently drawn, but of nothing in sight.
     fn trim(&mut self) {
-        if self.bytes <= BUDGET {
+        if self.bytes <= self.most {
             return;
         }
         let mut ready: Vec<(u64, PathBuf, usize)> = self
@@ -210,8 +246,8 @@ impl Thumbs {
             })
             .collect();
         ready.sort_by_key(|r| r.0);
-        for (_, path, size) in ready {
-            if self.bytes <= BUDGET * 3 / 4 {
+        for (used, path, size) in ready {
+            if self.bytes <= self.most * 3 / 4 || used > self.drawn_from {
                 break;
             }
             self.slots.remove(&path);
@@ -312,6 +348,9 @@ fn quick_size(path: &Path) -> Option<u64> {
     match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
         Some("jpg" | "jpeg" | "jfif") => Some(16 << 20),
         Some("png" | "bmp") => Some(4 << 20),
+        // A phone's photo has a small copy inside, and is quick to decode small without one.
+        // Windows needs a codec from its Store for these, and takes longer with it.
+        Some("heic" | "heif") => Some(16 << 20),
         _ => None,
     }
 }
@@ -324,33 +363,47 @@ fn quicker_here(path: &Path) -> bool {
     crate::fileops::at_hand(path).is_some_and(|size| size <= most) && crate::fileops::quick_disk(path)
 }
 
-/// One thumbnail: a small decode or Windows' own, whichever is quicker, else the other, else
-/// the type's icon.
+/// Whether a file is of a kind that can be see-through.
+fn see_through(path: &Path) -> bool {
+    path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_ascii_lowercase().as_str(), "png" | "apng" | "webp" | "gif" | "avif" | "tif" | "tiff" | "ico" | "cur" | "jxl" | "dds"))
+}
+
+/// One thumbnail, no more than [`SIZE`] either way.
 fn make(wic: Option<&crate::wic::Wic>, path: &Path) -> Option<Bitmap> {
+    make_at(wic, path, SIZE, false)
+}
+
+/// One thumbnail, no more than `side` either way: a small decode or Windows' own, whichever is
+/// quicker, else the other, else the type's icon. For a folder's `card`, one that may be
+/// see-through is View's own if it can be, since Windows' has black there, and View never has a
+/// file that's only in the cloud downloaded to make one.
+pub fn make_at(wic: Option<&crate::wic::Wic>, path: &Path, side: u32, card: bool) -> Option<Bitmap> {
     let shrink = |b: Bitmap| {
-        let (w, h) = view_core::picture::fit_within(b.width, b.height, SIZE, SIZE, u64::MAX);
+        let (w, h) = view_core::picture::fit_within(b.width, b.height, side, side, u64::MAX);
         if (w, h) == (b.width, b.height) { Some(b) } else { view_core::picture::downscale(&b, w, h) }
     };
     let own = || {
-        let req = crate::wic::Request { max_width: SIZE, max_height: SIZE, max_pixels: (SIZE * SIZE) as u64 * 4, slack: 1.0, background: false, still: true, ahead: false };
-        let p = crate::worker::decode(wic, path, req, &AtomicBool::new(false)).ok()?;
+        let req = crate::wic::Request { max_width: side, max_height: side, max_pixels: side as u64 * side as u64 * 4, slack: 1.0, background: true, still: true, ahead: false };
+        // A damaged file that trips a decoder up costs its own thumbnail, not the thread.
+        let decode = || crate::worker::decode(wic, path, req, &AtomicBool::new(false));
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok()?.ok()?;
         let f = &p.frames[0].bitmap;
         let (w, h, data) = view_core::orient::apply(p.orient, f.width, f.height, &f.data);
         shrink(Bitmap { width: w, height: h, data })
     };
-    let here = quicker_here(path);
+    let here = quicker_here(path) || (card && see_through(path) && crate::fileops::at_hand(path).is_some_and(|size| size <= 16 << 20));
     if let Some(b) = here.then(own).flatten() {
         return Some(b);
     }
-    if let Some(b) = crate::shell::art(path, SIZE as i32) {
+    if let Some(b) = crate::shell::art(path, side as i32) {
         return shrink(b);
     }
-    if !here && !crate::app::is_media(path) {
+    if !here && !crate::app::is_media(path) && !(card && crate::fileops::only_cloud(path)) {
         if let Some(b) = own() {
             return Some(b);
         }
     }
-    crate::shell::thumbnail(path, SIZE as i32).and_then(shrink)
+    crate::shell::thumbnail(path, side as i32).and_then(shrink)
 }
 
 #[cfg(test)]
@@ -364,7 +417,8 @@ mod tests {
         assert_eq!(most("a.jfif"), Some(16 << 20));
         assert_eq!(most("a.png"), Some(4 << 20));
         assert_eq!(most("a.bmp"), Some(4 << 20));
-        for name in ["a.gif", "a.webp", "a.heic", "a.mp4", "a.pdf", "jpg", "a"] {
+        assert_eq!(most("a.HEIC"), Some(16 << 20));
+        for name in ["a.gif", "a.webp", "a.avif", "a.mp4", "a.pdf", "jpg", "a"] {
             assert_eq!(most(name), None, "{name}");
         }
     }

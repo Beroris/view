@@ -453,16 +453,16 @@ impl App {
             Theme::System => self.dark,
         };
         let backdrop = match self.settings.backdrop {
-            Backdrop::Theme if dark => 0x0D0D0F,
-            Backdrop::Theme => 0xF0F0F2,
+            Backdrop::Theme if dark => 0x0D0D0D,
+            Backdrop::Theme => 0xF0F0F0,
             Backdrop::Black => 0x000000,
             Backdrop::Grey => 0x808080,
             Backdrop::White => 0xFFFFFF,
         };
         let light = (backdrop >> 16 & 0xFF) + (backdrop >> 8 & 0xFF) + (backdrop & 0xFF) > 384;
         let under = match self.settings.transparency {
-            Transparency::Checkerboard if light => [0xFFFFFF, 0xE4E4E8],
-            Transparency::Checkerboard => [0x2A2A2E, 0x1E1E22],
+            Transparency::Checkerboard if light => [0xFFFFFF, 0xE5E5E5],
+            Transparency::Checkerboard => [0x2B2B2B, 0x1F1F1F],
             Transparency::Backdrop => [backdrop; 2],
             Transparency::White => [0xFFFFFF; 2],
             Transparency::Black => [0x000000; 2],
@@ -473,7 +473,7 @@ impl App {
     fn paint(&mut self, frame: &mut Frame, now: Instant) {
         let ground = self.ground();
         let light = ground.backdrop & 0xFF > 0x90;
-        let (ink, soft) = if light { (0x1A1A1E, 0x6A6A72) } else { (0xF2F2F4, 0x9A9AA2) };
+        let (ink, soft) = if light { (0x191919, 0x6C6C6C) } else { (0xF2F2F2, 0x9C9C9C) };
         let s = self.scale;
         let (fw, fh) = (frame.w as f32, frame.h as f32);
         let current = self.current();
@@ -518,13 +518,13 @@ impl App {
             let name = self.text.fitted(&name, size, fw * 0.5);
             let place = format!("{} / {}", self.folder.index + 1, self.folder.len());
             let zoom = self.shown.as_ref().map(|_| format!("{:.0}%", self.view(now).scale * 100.0)).unwrap_or_default();
-            let parts = [(name, 0xFFFFFF), (place, 0xB4B4BC), (zoom, 0xB4B4BC)];
+            let parts = [(name, 0xFFFFFF), (place, 0xB6B6B6), (zoom, 0xB6B6B6)];
             let gap = 16.0 * s;
             let widths: Vec<f32> = parts.iter().map(|(t, _)| self.text.width(t, size)).collect();
             let inner: f32 = widths.iter().sum::<f32>() + gap * parts.iter().filter(|(t, _)| !t.is_empty()).count().saturating_sub(1) as f32;
             let (w, h) = (inner + 36.0 * s, 36.0 * s);
             let (x, y) = (((fw - w) / 2.0).round(), (fh - h - 18.0 * s).round());
-            render::rounded(frame, x, y, w, h, h / 2.0, 0x121214, 0.74 * caption);
+            render::rounded(frame, x, y, w, h, h / 2.0, 0x121212, 0.74 * caption);
             let mut pen = x + 18.0 * s;
             for ((t, colour), width) in parts.iter().zip(&widths) {
                 if !t.is_empty() {
@@ -543,7 +543,7 @@ impl App {
             let what = self.text.fitted(what, size, fw - 80.0 * s);
             let (w, h) = (self.text.width(&what, size) + 36.0 * s, 36.0 * s);
             let (x, y) = (((fw - w) / 2.0).round(), (18.0 * s).round());
-            render::rounded(frame, x, y, w, h, h / 2.0, 0x121214, 0.82);
+            render::rounded(frame, x, y, w, h, h / 2.0, 0x121212, 0.82);
             self.text.draw(frame, &what, x + 18.0 * s, y + h / 2.0, size, 0xFFFFFF, 1.0);
         }
         self.last_draw = Instant::now();
@@ -587,10 +587,10 @@ impl App {
         }
         let h = rows.len() as f32 * line + pad * 2.0;
         let (x, y) = (12.0 * s, 12.0 * s);
-        render::rounded(frame, x, y, w, h, 14.0 * s, 0x121214, 0.80);
+        render::rounded(frame, x, y, w, h, 14.0 * s, 0x121212, 0.80);
         for (i, (label, value)) in rows.iter().enumerate() {
             let mid = y + pad + line * (i as f32 + 0.5);
-            self.text.draw(frame, label, x + pad, mid, size, 0x9C9CA4, 1.0);
+            self.text.draw(frame, label, x + pad, mid, size, 0x9E9E9E, 1.0);
             let value = self.text.fitted(value, size, w - pad * 2.0 - label_w);
             self.text.draw(frame, &value, x + pad + label_w, mid, size, 0xFFFFFF, 1.0);
         }

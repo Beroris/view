@@ -1021,6 +1021,10 @@ fn card(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
     let mut y = top + side + cx.px(24.0);
     y += paragraph_sel(&cx, gpu, &mut app.ui.pick, &p, &c.name, cx.px(28.0), y, width, 15.0, 600, Align::Center, p.text, None, Join::Line) + cx.px(8.0);
     for line in &c.lines {
+        if line.is_empty() {
+            y += line_h;
+            continue;
+        }
         label_sel(&cx, gpu, &mut app.ui.pick, &p, line, rect(cx.px(28.0), y, width, line_h), 12.5, 400, Align::Center, p.dim, 1.0, Join::Line);
         y += line_h;
     }

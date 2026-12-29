@@ -78,7 +78,7 @@ const WM_LINKED: u32 = WM_APP + 34;
 /// Something the Ctrl+K box was waiting to know has come.
 const WM_JUMP: u32 = WM_APP + 35;
 /// Windows' permission box has been answered: the error code if no window came of it, else 0.
-const WM_ADMIN: u32 = WM_APP + 36;
+const WM_ADMIN: u32 = WM_APP + 37;
 
 /// The colour behind the files, which the preview pane takes too.
 pub fn content_colour(p: &Palette) -> Rgb {
@@ -95,6 +95,8 @@ const WM_ICONS: u32 = WM_APP + 22;
 const WM_DRIVES: u32 = WM_APP + 23;
 /// A copy, move or delete has finished.
 const WM_OPDONE: u32 = WM_APP + 24;
+/// Which files on the clipboard have been cut has been read.
+const WM_CUT: u32 = WM_APP + 36;
 /// The search has found some more.
 const WM_FOUND: u32 = WM_APP + 25;
 
@@ -901,10 +903,17 @@ pub struct Browser {
     next_op: usize,
     /// The last thing done was typing in the search box: that's what Ctrl+Z takes back.
     typed: bool,
-    /// A file to select when the work being done is over.
-    select_next: Option<String>,
     /// Files to select when the folder's next read: the ones just renamed together.
     select_many: HashSet<PathBuf>,
+    /// The files that have been cut, here or elsewhere, and not pasted yet, in lower case:
+    /// they're drawn faint.
+    cut: HashSet<String>,
+    /// The same, read off the clipboard and not picked up yet, and which reading it was: they're
+    /// counted, and an earlier one that ends late doesn't replace a later one.
+    cut_read: Arc<Mutex<(u64, Option<HashSet<String>>)>>,
+    cut_round: u64,
+    /// Pastes that are moving cut files, each with those files.
+    cut_pasted: HashMap<usize, Vec<PathBuf>>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
     jump: going::Jump,
     batch: Option<renaming::Batch>,
@@ -2404,16 +2413,30 @@ impl Browser {
             }
             Act::Cut | Act::Copy => {
                 let paths = self.selection();
-                if !paths.is_empty() && shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                if paths.is_empty() {
+                    return;
+                }
+                if !shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                    self.say("The clipboard is busy. Try again in a moment");
+                } else {
                     let what = if paths.len() == 1 { "1 item".to_string() } else { format!("{} items", paths.len()) };
                     self.say(&if a == Act::Cut { format!("{what} ready to move: paste where they should go") } else { format!("Copied {what}") });
                 }
             }
             Act::Paste => {
-                if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
-                    self.transfer(paths, self.dir.clone(), cut);
-                } else {
-                    self.paste_as_file();
+                match shell::paste_files(self.hwnd) {
+                    Ok(c) if !c.cut => {
+                        self.transfer(c.paths, self.dir.clone(), false);
+                    }
+                    Ok(c) if self.cut_pasted.values().any(|moving| *moving == c.paths) => self.say("Those files are being moved already"),
+                    Ok(c) => {
+                        if let Some(token) = self.transfer_cut(c.paths.clone(), self.dir.clone(), true, true) {
+                            self.cut_pasted.insert(token, c.paths);
+                        }
+                    }
+                    Err(shell::NoFiles::Empty) => self.paste_as_file(),
+                    Err(shell::NoFiles::Busy) => self.say("The clipboard is busy. Try again in a moment"),
+                    Err(shell::NoFiles::Unreadable) => self.say("The files on the clipboard can't be read. Copy or cut them again"),
                 }
             }
             Act::Jump => self.jump_open(going::Purpose::Go, Vec::new()),
@@ -4258,7 +4281,8 @@ impl Browser {
                 }
             }
             WM_SYSKEYDOWN => {
-                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), true) {
+                // F10 comes this way without Alt too, and bit 29 says whether Alt was down.
+                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), wp.0 as u16 != VK_F10.0 || lp.0 & (1 << 29) != 0) {
                     return None;
                 }
             }
@@ -4351,6 +4375,8 @@ impl Browser {
                 self.refresh_drives();
                 return None;
             }
+            WM_CLIPBOARDUPDATE => self.clip_changed(),
+            WM_CUT => self.cut_read(),
             WM_LISTED => self.on_listed(),
             WM_ADMIN => {
                 self.admin_asked = false;
@@ -4440,6 +4466,7 @@ impl Browser {
                 }
             }
             WM_DESTROY => unsafe {
+                let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(self.hwnd);
                 if self.pick.is_none() {
                     util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
                 }
@@ -4510,7 +4537,7 @@ fn edit_key(hwnd: HWND, f: &mut Field, key: VIRTUAL_KEY, ctrl: bool, shift: bool
     false
 }
 
-fn motion_wanted() -> bool {
+pub(crate) fn motion_wanted() -> bool {
     let mut on = windows::core::BOOL(1);
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -4638,6 +4665,14 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
     unsafe { DragAcceptFiles(hwnd, true) };
+    // Another program's Open or Save dialog has nothing to do with what's been cut.
+    if pick.is_none() {
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+            // What was cut before there was a window to hear of it.
+            let _ = PostMessageW(Some(hwnd), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
     let Some(text) = Text::new() else { return 1 };
 
     util::trace("files: text ready");
@@ -4690,8 +4725,11 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         busy: HashMap::new(),
         next_op: 0,
         typed: false,
-        select_next: None,
         select_many: HashSet::new(),
+        cut: HashSet::new(),
+        cut_read: Arc::default(),
+        cut_round: 0,
+        cut_pasted: HashMap::new(),
         jump: going::Jump::default(),
         batch: None,
         sheet_fields: Vec::new(),
@@ -4789,7 +4827,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         icon_tx,
         icon_done,
         // A grid asks for a screenful at a time, so more hands than the viewer's filmstrip has.
-        thumbs: crate::thumbs::Thumbs::with_threads(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)),
+        thumbs: crate::thumbs::Thumbs::with_threads(crate::thumbs::grid_threads()),
         hits: Vec::new(),
         hover: None,
         tracking: false,

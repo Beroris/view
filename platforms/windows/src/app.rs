@@ -330,6 +330,10 @@ pub struct Grid {
     pub keyed: bool,
     /// Select the file showing once the folder has been listed again: one was just put back.
     pub follow: bool,
+    /// A thumbnail in sight is still fading in: there's another frame to draw.
+    pub fading: bool,
+    /// Whether Windows is set to animate things: if not, thumbnails are just there.
+    pub motion: bool,
 }
 
 /// Something Undo can put back.
@@ -384,7 +388,7 @@ pub struct Peek {
     /// A font file, shown in itself, or why it can't be.
     pub font: Option<Result<crate::text::FontFace, String>>,
     /// Where a folder's count and pictures are left, read off this thread.
-    folder: Arc<Mutex<Option<(PathBuf, String, Vec<view_core::picture::Bitmap>)>>>,
+    folder: Arc<Mutex<FolderFound>>,
     /// Not the Space preview but a window of its own, for a file opened in View that the main
     /// window doesn't show: a 3D model, a document, text or a font. It takes the keyboard, sits
     /// in the taskbar, and closes rather than hides.
@@ -421,11 +425,25 @@ impl BarKind {
     }
 }
 
+/// Which card the preview is showing, counted up with each: work on a folder for an earlier one
+/// stops.
+static CARD_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What's been found out about the folder on the preview's card, each part as it's ready.
+#[derive(Default)]
+struct FolderFound {
+    path: PathBuf,
+    summary: Option<String>,
+    pictures: Option<Vec<view_core::picture::Bitmap>>,
+}
+
 pub struct Card {
     pub path: PathBuf,
     pub name: String,
     /// "PDF Document · 2.4 MB" and the like.
     pub lines: Vec<String>,
+    /// For a folder: which of them is for how much is in it. Empty until that's known.
+    pub count_line: usize,
     pub texture: Option<Texture>,
     /// Still asking the shell for a thumbnail.
     pub loading: bool,
@@ -521,7 +539,7 @@ impl App {
             || self.player().is_some_and(|p| p.playing() && p.has_video())
             || self.peek.as_ref().and_then(|p| p.doc.as_ref()).is_some_and(|d| d.scrolling())
             || self.selection_overshoot() != 0.0
-            || self.grid.as_ref().is_some_and(|g| (g.scroll - g.target).abs() > 0.5)
+            || self.grid.as_ref().is_some_and(|g| g.fading || (g.scroll - g.target).abs() > 0.5)
             || self.strip_moving()
             || self.trim.as_ref().is_some_and(|t| t.saving.is_some())
             || self.peek.as_ref().and_then(|p| p.model.as_ref()).is_some_and(|m| m.moving())
@@ -3280,7 +3298,7 @@ impl App {
         if n == 0 || self.editor.is_some() || self.trim.is_some() {
             return;
         }
-        self.grid = None;
+        self.close_grid();
         let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
         if path.is_dir() {
             // A folder: open its first image.
@@ -3893,7 +3911,8 @@ impl App {
             lines.push(format!("Modified {}", util::local_time(t)));
         }
         let Some(peek) = &mut self.peek else { return };
-        peek.card = Some(Card { path: path.clone(), name, lines, texture: None, loading: true, pictures: Vec::new() });
+        CARD_ROUND.fetch_add(1, Ordering::Relaxed);
+        peek.card = Some(Card { path: path.clone(), name, lines, count_line: usize::MAX, texture: None, loading: true, pictures: Vec::new() });
         let slot = peek.thumbnail.clone();
         let hwnd = self.hwnd.0 as isize;
         let px = (256.0 * self.scale()).round() as i32;
@@ -3912,7 +3931,11 @@ impl App {
     fn take_card(&mut self) {
         let Some(peek) = &mut self.peek else { return };
         let thumbnail = peek.thumbnail.lock().unwrap().take();
-        let contents = peek.folder.lock().unwrap().take();
+        let found = {
+            let mut found = peek.folder.lock().unwrap();
+            // What's for another folder is for one that's about to be asked about: left there.
+            if peek.card.as_ref().is_some_and(|c| c.path == found.path) { (found.summary.take(), found.pictures.take()) } else { (None, None) }
+        };
         let Some(card) = &mut peek.card else { return };
         let gpu = self.gpu.as_ref();
         // Either may be for a file the selection has since moved on from.
@@ -3920,8 +3943,11 @@ impl App {
             card.loading = false;
             card.texture = bitmap.as_ref().and_then(|b| gpu.and_then(|g| g.upload(b)));
         }
-        if let Some((_, summary, bitmaps)) = contents.filter(|(p, ..)| *p == card.path) {
-            card.lines.insert(card.lines.len().min(1), summary);
+        // The line for the count has been there, empty, since the card was made.
+        if let (Some(summary), Some(line)) = (found.0, card.lines.get_mut(card.count_line)) {
+            *line = summary;
+        }
+        if let Some(bitmaps) = found.1 {
             card.pictures = bitmaps.iter().filter_map(|b| gpu.and_then(|g| g.upload(b))).collect();
         }
         self.invalidate();
@@ -5020,7 +5046,7 @@ pub fn create(start: Start) -> Option<HWND> {
             moved: None,
             mode: if start.standalone { PeekMode::Window } else { PeekMode::Popup },
             font: None,
-            folder: Arc::new(Mutex::new(None)),
+            folder: Arc::default(),
             standalone: start.standalone,
             pane: start.pane,
         }),

@@ -147,12 +147,17 @@ fn free(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Whether nothing has this name just before it's written, spelled to the letter as `long`
-/// spells it. Written plainly, "a." is taken for "a" and "nul" for a device.
-fn still_free(path: &Path) -> bool {
+/// A plain path spelled to the letter, as `long` spells it. Written plainly, "a." is taken
+/// for "a" and "nul" for a device.
+fn literal(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from("\\\\?\\");
     name.push(path);
-    free(Path::new(&name))
+    name.into()
+}
+
+/// Whether nothing has this very name, just before it's written.
+fn still_free(path: &Path) -> bool {
+    free(&literal(path))
 }
 
 /// What Windows calls a copy put beside the thing it's of: "a - Copy.txt", "a - Copy (2).txt".
@@ -168,7 +173,7 @@ fn beside(from: &Path, folder: bool, taken: &HashSet<PathBuf>) -> Option<PathBuf
 impl Plan {
     /// Add one of the things sent. False, and nothing added, if any of it is for Windows to do.
     fn add(&mut self, from: &Path, to: &Path, progress: &Progress) -> bool {
-        let Ok(m) = std::fs::symlink_metadata(from) else { return false };
+        let Ok(m) = std::fs::symlink_metadata(literal(from)) else { return false };
         if elsewhere(m.file_attributes()) {
             return false;
         }
@@ -187,18 +192,18 @@ impl Plan {
             let (from, to) = (self.dirs[at].0.clone(), self.dirs[at].1.clone());
             at += 1;
             let mut look = || -> std::io::Result<bool> {
-                for entry in std::fs::read_dir(&from)? {
+                for entry in std::fs::read_dir(literal(&from))? {
                     let entry = entry?;
                     // What the folder says of it, without the file itself being opened.
                     let m = entry.metadata()?;
                     if elsewhere(m.file_attributes()) {
                         return Ok(false);
                     }
-                    let to = to.join(entry.file_name());
+                    let (from, to) = (from.join(entry.file_name()), to.join(entry.file_name()));
                     if m.is_dir() {
-                        self.dirs.push((entry.path(), to, false));
+                        self.dirs.push((from, to, false));
                     } else {
-                        self.files.push(Job { from: entry.path(), to, size: m.len(), top: false });
+                        self.files.push(Job { from, to, size: m.len(), top: false });
                     }
                 }
                 Ok(true)
@@ -666,10 +671,20 @@ mod tests {
         for name in names {
             std::fs::write(exact(&from, name), name).unwrap();
         }
+        // Two folders, each with a file the other hasn't.
+        let folders = [("b", "one"), ("b.", "two")];
+        for (folder, file) in folders {
+            std::fs::create_dir(exact(&from, folder)).unwrap();
+            std::fs::write(exact(&from, folder).join(file), file).unwrap();
+        }
         let out = copy_with(&[from], &into, &Progress::new(), 1);
         assert!(out.left.is_empty() && out.failed.is_empty());
         for name in names {
             assert_eq!(std::fs::read(exact(&into.join("from"), name)).unwrap(), name.as_bytes());
+        }
+        for (folder, file) in folders {
+            let copied: Vec<_> = std::fs::read_dir(exact(&into.join("from"), folder)).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(copied, [file]);
         }
         std::fs::remove_dir_all(format!("\\\\?\\{}", dir.display())).unwrap();
     }

@@ -525,6 +525,12 @@ impl Browser {
     /// Copy or move files into a folder. What it did is worked out on the thread that does
     /// it, from what was in the folder before and after, and kept for Ctrl+Z when it's over.
     pub(super) fn transfer(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool) -> Option<usize> {
+        self.transfer_cut(sources, into, moving, false)
+    }
+
+    /// The same, and with `cut` for files off the clipboard that were cut: those that have been
+    /// moved are taken off it afterwards.
+    pub(super) fn transfer_cut(&mut self, sources: Vec<PathBuf>, into: PathBuf, moving: bool, cut: bool) -> Option<usize> {
         if sources.is_empty() {
             return None;
         }
@@ -545,6 +551,12 @@ impl Browser {
             let before: Option<HashSet<String>> = names_in(&dir).map(|names| names.into_iter().map(|n| n.to_lowercase()).collect());
             let marked: Vec<(PathBuf, Stamp)> = from.iter().filter_map(|s| Some((s.clone(), Stamp::of(s)?))).collect();
             Box::new(move |made, windows| {
+                if cut {
+                    let left: Vec<PathBuf> = from.iter().filter(|p| !has_gone(p)).cloned().collect();
+                    if left.len() < from.len() {
+                        shell::cut_moved(&from, &left);
+                    }
+                }
                 let sure: Vec<(PathBuf, Stamp)> = made.iter().filter_map(|p| Some((p.clone(), Stamp::of(p)?))).collect();
                 if !sure.is_empty() {
                     slot.lock().unwrap().push((token, true, Undo::Copied(sure)));
@@ -790,6 +802,40 @@ impl Browser {
         true
     }
 
+    /// Something else is on the clipboard: which files are drawn as cut may have changed. Read
+    /// off this thread, since the program they were cut in may be slow to hand them over.
+    pub(super) fn clip_changed(&mut self) {
+        self.cut_round += 1;
+        let (slot, hwnd, round) = (self.cut_read.clone(), self.hwnd.0 as isize, self.cut_round);
+        let _ = std::thread::Builder::new().name("cut".into()).spawn(move || {
+            // Tried once more, later, if some program had it open the whole time. After that,
+            // what's known stands.
+            let again = || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                shell::cut_files()
+            };
+            let Some(paths) = shell::cut_files().or_else(again) else { return };
+            let cut = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+            let mut slot = slot.lock().unwrap();
+            // A later change has been read already: that's the one that counts.
+            if slot.0 > round {
+                return;
+            }
+            *slot = (round, Some(cut));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CUT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    pub(super) fn cut_read(&mut self) {
+        let read = self.cut_read.lock().unwrap().1.take();
+        if let Some(cut) = read.filter(|cut| *cut != self.cut) {
+            self.cut = cut;
+            self.invalidate();
+        }
+    }
+
     fn next_token(&mut self) -> usize {
         self.next_op += 1;
         self.next_op
@@ -800,6 +846,7 @@ impl Browser {
     pub(super) fn op_done(&mut self, token: usize) {
         let alone = self.inflight.remove(&token).is_some_and(|(_, alone)| alone);
         let making = self.busy.remove(&token).unwrap_or(false);
+        self.cut_pasted.remove(&token);
         self.copies.remove(&token);
         self.going.remove(&token);
         if !self.busy.values().any(|&making| making) {
@@ -874,11 +921,11 @@ impl Browser {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        // What a zip or an extraction made is selected once it's there: not when something
-        // else happens to finish first.
-        if making {
-            if let Some(name) = self.select_next.take() {
-                self.select_after = Some(name);
+        // What a zip or an extraction made is selected once it's there, by the name it really
+        // got, and only if the folder it's in is the one showing.
+        if let Some(made) = fileops::take_made(self.hwnd, token) {
+            if making && !self.closing && made.parent() == Some(self.dir.as_path()) {
+                self.select_after = made.file_name().map(|n| n.to_string_lossy().into_owned());
             }
         }
     }
@@ -1003,10 +1050,9 @@ impl Browser {
         .unwrap_or_else(|| "Archive".to_string());
         let out = fileops::unique(&dir, &stem, "zip");
         let token = self.next_token();
-        match fileops::zip(self.hwnd, dir, names, out.clone(), WM_OPDONE, token) {
+        match fileops::zip(self.hwnd, dir, names, out, WM_OPDONE, token) {
             Ok(()) => {
                 self.making(token);
-                self.select_next = out.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.say("Compressing…");
             }
             Err(e) => self.say(&format!("A zip can't be made here: {e}")),
@@ -1034,9 +1080,6 @@ impl Browser {
         match fileops::unzip(self.hwnd, archive, folder.clone(), !own_folder, WM_OPDONE, token) {
             Ok(()) => {
                 self.making(token);
-                if own_folder {
-                    self.select_next = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-                }
                 self.say("Extracting…");
             }
             Err(e) => {
@@ -1672,6 +1715,13 @@ impl Browser {
         self.hover = None;
         self.invalidate();
     }
+}
+
+/// Whether a file that was somewhere no longer is, rather than being out of reach on a disk
+/// that's been unplugged. The folder it was in may have gone too.
+fn has_gone(path: &Path) -> bool {
+    let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing(path) && path.ancestors().last().is_some_and(|root| std::fs::symlink_metadata(root).is_ok())
 }
 
 #[cfg(test)]

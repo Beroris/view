@@ -260,11 +260,15 @@ pub fn drag(start: Crop, handle: Handle, dx: f32, dy: f32, ratio: Option<f32>, w
     let (mut l, mut t, mut r, mut b) = (start.x * w, start.y * h, (start.x + start.w) * w, (start.y + start.h) * h);
     let (dx, dy) = (dx * w, dy * h);
     let min = min_px.min(w).min(h);
+    // In a very small picture there can be no room for the smallest crop, and `clamp` panics
+    // when its limits cross. The picture's edge is the one that holds then.
+    let up_to = |v: f32, least: f32, edge: f32| v.max(least).min(edge);
+    let down_to = |v: f32, edge: f32, most: f32| v.min(most).max(edge);
     let back = |l: f32, t: f32, r: f32, b: f32| Crop { x: l / w, y: t / h, w: (r - l) / w, h: (b - t) / h };
     if handle == Handle::Move {
         let (cw, ch) = (r - l, b - t);
-        l = (l + dx).clamp(0.0, w - cw);
-        t = (t + dy).clamp(0.0, h - ch);
+        l = down_to(l + dx, 0.0, w - cw);
+        t = down_to(t + dy, 0.0, h - ch);
         return back(l, t, l + cw, t + ch);
     }
     let west = matches!(handle, Handle::W | Handle::NW | Handle::SW);
@@ -272,16 +276,16 @@ pub fn drag(start: Crop, handle: Handle, dx: f32, dy: f32, ratio: Option<f32>, w
     let north = matches!(handle, Handle::N | Handle::NE | Handle::NW);
     let south = matches!(handle, Handle::S | Handle::SE | Handle::SW);
     if west {
-        l = (l + dx).clamp(0.0, r - min);
+        l = down_to(l + dx, 0.0, r - min);
     }
     if east {
-        r = (r + dx).clamp(l + min, w);
+        r = up_to(r + dx, l + min, w);
     }
     if north {
-        t = (t + dy).clamp(0.0, b - min);
+        t = down_to(t + dy, 0.0, b - min);
     }
     if south {
-        b = (b + dy).clamp(t + min, h);
+        b = up_to(b + dy, t + min, h);
     }
     let Some(k) = ratio else { return back(l, t, r, b) };
     let (cw, ch) = (r - l, b - t);
@@ -300,12 +304,12 @@ pub fn drag(start: Crop, handle: Handle, dx: f32, dy: f32, ratio: Option<f32>, w
         }
         if side {
             let mid = (l + r) / 2.0;
-            let nl = (mid - nw / 2.0).clamp(0.0, w - nw);
+            let nl = down_to(mid - nw / 2.0, 0.0, w - nw);
             let (nt, nb) = if north { (b - nh, b) } else { (t, t + nh) };
             return back(nl, nt, nl + nw, nb);
         }
         let mid = (t + b) / 2.0;
-        let nt = (mid - nh / 2.0).clamp(0.0, h - nh);
+        let nt = down_to(mid - nh / 2.0, 0.0, h - nh);
         let (nl, nr) = if west { (r - nw, r) } else { (l, l + nw) };
         return back(nl, nt, nr, nt + nh);
     }
@@ -331,6 +335,38 @@ mod tests {
             px.copy_from_slice(&[v, v, v, 255]);
         }
         b
+    }
+
+    /// Whatever is dragged, however far and however small the picture, there's a crop inside it.
+    #[test]
+    fn a_crop_can_be_dragged_in_a_picture_of_any_size() {
+        use Handle::*;
+        let handles = [Move, N, S, E, W, NE, NW, SE, SW];
+        let by = [(0.0, -0.4), (0.0, 0.1), (0.3, 0.3), (-0.6, 0.1), (0.9, -0.9), (-2.0, 2.0)];
+        for (w, h) in [(40.0, 40.0), (33.0, 200.0), (1.0, 1.0), (4032.0, 3024.0)] {
+            for ratio in [None, Some(1.0), Some(16.0 / 9.0), Some(9.0 / 16.0)] {
+                // One after another: a fixed shape leaves the first one's crop shorter than the
+                // smallest, and with no room for that when the second is dragged.
+                for first in handles {
+                    for second in handles {
+                        for (dx, dy) in by {
+                            let mut crop = Crop { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+                            for handle in [first, second, first] {
+                                crop = drag(crop, handle, dx, dy, ratio, w, h, 32.0);
+                                let ends = [crop.x, crop.y, crop.x + crop.w, crop.y + crop.h];
+                                let inside = ends.iter().all(|v| (-0.001..=1.001).contains(v));
+                                assert!(inside && crop.w > 0.0 && crop.h > 0.0, "{w}x{h} {ratio:?} {dx},{dy}: {ends:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // As it was found: the top edge, then the bottom one.
+        let wide = Some(16.0 / 9.0);
+        let low = drag(Crop { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, N, 0.0, 0.1, wide, 40.0, 40.0, 32.0);
+        assert!(low.y * 40.0 + 32.0 > 40.0);
+        drag(low, S, 0.0, 0.1, wide, 40.0, 40.0, 32.0);
     }
 
     #[test]
