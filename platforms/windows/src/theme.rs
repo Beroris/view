@@ -1,5 +1,6 @@
 //! Colours. The same dark-first palette as Orbit and Prism, a light one to match Windows'
-//! light mode, and the user's accent colour (Windows' own unless they pick one).
+//! light mode, and the user's accent colour (Windows' own unless they pick one). The greys are
+//! pure: red, green and blue the same, so that nothing tints the photo beside them.
 
 use view_core::settings::{Backdrop, Settings, Theme as Choice};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
@@ -41,34 +42,34 @@ pub fn palette(s: &Settings) -> Palette {
     let mut p = if dark {
         Palette {
             dark,
-            backdrop: Rgb(13, 13, 15),
-            chrome: Rgb(13, 13, 15),
-            panel: Rgb(0x1C, 0x1C, 0x21),
+            backdrop: Rgb(0x0D, 0x0D, 0x0D),
+            chrome: Rgb(0x0D, 0x0D, 0x0D),
+            panel: Rgb(0x1D, 0x1D, 0x1D),
             glass: 0.58,
             edge: Rgb(255, 255, 255),
             edge_alpha: 0.10,
-            text: Rgb(0xEE, 0xEE, 0xF2),
-            dim: Rgb(0xA1, 0xA1, 0xAA),
+            text: Rgb(0xEE, 0xEE, 0xEE),
+            dim: Rgb(0xA2, 0xA2, 0xA2),
             hover: Rgb(255, 255, 255),
             hover_alpha: 0.09,
             accent: FALLBACK_ACCENT,
-            checker: (Rgb(0x2A, 0x2A, 0x2F), Rgb(0x36, 0x36, 0x3C)),
+            checker: (Rgb(0x2B, 0x2B, 0x2B), Rgb(0x37, 0x37, 0x37)),
         }
     } else {
         Palette {
             dark,
-            backdrop: Rgb(240, 240, 242),
-            chrome: Rgb(240, 240, 242),
-            panel: Rgb(252, 252, 253),
+            backdrop: Rgb(0xF0, 0xF0, 0xF0),
+            chrome: Rgb(0xF0, 0xF0, 0xF0),
+            panel: Rgb(0xFC, 0xFC, 0xFC),
             glass: 0.66,
             edge: Rgb(0, 0, 0),
             edge_alpha: 0.10,
-            text: Rgb(24, 24, 27),
-            dim: Rgb(96, 96, 104),
+            text: Rgb(0x19, 0x19, 0x19),
+            dim: Rgb(0x62, 0x62, 0x62),
             hover: Rgb(0, 0, 0),
             hover_alpha: 0.06,
             accent: Rgb(0, 95, 184),
-            checker: (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xE4, 0xE4, 0xE8)),
+            checker: (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xE5, 0xE5, 0xE5)),
         }
     };
     p.accent = s.accent_rgb().map(|(r, g, b)| Rgb(r, g, b)).or_else(|| system_accent(dark)).unwrap_or(p.accent);
@@ -80,7 +81,7 @@ pub fn palette(s: &Settings) -> Palette {
     }
     // A checkerboard that suits the backdrop rather than the theme.
     let lum = p.backdrop.0 as u32 + p.backdrop.1 as u32 + p.backdrop.2 as u32;
-    p.checker = if lum > 3 * 150 { (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD8, 0xD8, 0xDC)) } else { (Rgb(0x2A, 0x2A, 0x2F), Rgb(0x3A, 0x3A, 0x40)) };
+    p.checker = if lum > 3 * 150 { (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD9, 0xD9, 0xD9)) } else { (Rgb(0x2B, 0x2B, 0x2B), Rgb(0x3B, 0x3B, 0x3B)) };
     p
 }
 
@@ -157,6 +158,6 @@ impl Rgb {
         };
         let l = 0.2126 * lin(self.0) + 0.7152 * lin(self.1) + 0.0722 * lin(self.2);
         // Where black and white text have equal contrast (WCAG): about 0.18.
-        if l > 0.18 { Rgb(18, 18, 20) } else { Rgb(255, 255, 255) }
+        if l > 0.18 { Rgb(0x12, 0x12, 0x12) } else { Rgb(255, 255, 255) }
     }
 }

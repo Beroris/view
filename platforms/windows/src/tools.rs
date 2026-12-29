@@ -296,7 +296,7 @@ impl App {
         if self.grid.is_some() {
             self.begin_screen_switch(false);
         }
-        if self.grid.take().is_some() {
+        if self.close_grid() {
             self.ui.show(true);
             self.arm_idle();
             self.invalidate();
@@ -310,10 +310,20 @@ impl App {
         }
         self.held_z = None;
         self.begin_screen_switch(true);
-        self.grid = Some(Grid { selected: self.folder.index, scroll: 0.0, target: 0.0, keyed: false, follow: false });
+        self.thumbs.open_up();
+        self.grid = Some(Grid { selected: self.folder.index, scroll: 0.0, target: 0.0, keyed: false, follow: false, fading: false, motion: crate::files::motion_wanted() });
         self.grid_reveal(true);
         self.ui.show(true);
         self.invalidate();
+    }
+
+    /// Put the grid away, with its thumbnails. False if it wasn't open.
+    pub(crate) fn close_grid(&mut self) -> bool {
+        let was = self.grid.take().is_some();
+        if was {
+            self.thumbs.settle();
+        }
+        was
     }
 
     fn grid_layout(&self) -> ui::GridLayout {
@@ -364,7 +374,7 @@ impl App {
         if self.grid.is_some() {
             self.begin_screen_switch(false);
         }
-        self.grid = None;
+        self.close_grid();
         if index != self.folder.index && index < self.folder.len() {
             self.forward = index > self.folder.index;
             self.go(index, false);
@@ -460,7 +470,7 @@ impl App {
         let path = s.path.clone();
         match Editor::new(&path, &p.frames[0].bitmap, p.orient, self.user) {
             Some(e) => {
-                self.grid = None;
+                self.close_grid();
                 self.held_z = None;
                 if let Some(w) = &mut self.words {
                     w.selection = None;
@@ -1039,23 +1049,49 @@ impl App {
 
     // ---- Folders and fonts in the preview ----
 
-    /// A folder in the preview: a card, with what's in it and some of its pictures, counted
-    /// off this thread.
+    /// A folder in the preview: a card, with what's in it and some of its pictures. They're
+    /// found off this thread, side by side, and each is shown once it's ready: counting a big
+    /// folder takes far longer than finding six pictures in it.
     pub(crate) fn start_folder(&mut self, path: PathBuf) {
         self.start_card(path.clone());
-        let Some(peek) = &self.peek else { return };
-        let slot = peek.folder.clone();
+        let px = (200.0 * self.scale()).round() as u32;
         let hwnd = self.hwnd.0 as isize;
-        let px = (200.0 * self.scale()).round() as i32;
-        let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        let Some(peek) = &mut self.peek else { return };
+        if let Some(card) = &mut peek.card {
+            // Its line is there from the start, so that nothing moves when the count comes.
+            card.count_line = card.lines.len().min(1);
+            card.lines.insert(card.count_line, String::new());
+        }
+        let slot = peek.folder.clone();
+        *slot.lock().unwrap() = FolderFound { path: path.clone(), ..Default::default() };
+        // Another card asked for meanwhile stops the work on this one.
+        let round = CARD_ROUND.load(Ordering::Relaxed);
+        let wanted = move || CARD_ROUND.load(Ordering::Relaxed) == round;
+        let tell = move |put: &dyn Fn(&mut FolderFound)| {
+            let mut found = slot.lock().unwrap();
+            // Looked at with the slot held: a newer card moved the round on before its folder
+            // was put there.
+            if wanted() {
+                put(&mut found);
+                drop(found);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CARD, WPARAM(0), LPARAM(0));
+                }
             }
-            let (summary, pictures) = folder_contents(&path);
-            let bitmaps = pictures.iter().filter_map(|p| shell::thumbnail(p, px)).collect();
-            *slot.lock().unwrap() = Some((path, summary, bitmaps));
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CARD, WPARAM(0), LPARAM(0));
+        };
+        let (dir, say) = (path.clone(), tell.clone());
+        let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
+            let counting = || say(&|f| f.summary = Some("Counting…".into()));
+            if let Some(summary) = folder_contents(&dir, &wanted, &counting) {
+                say(&|f| f.summary = Some(summary.clone()));
+            }
+        });
+        let _ = std::thread::Builder::new().name("folder pictures".into()).spawn(move || {
+            let pictures = folder_pictures(&path, px, &wanted);
+            if !pictures.is_empty() {
+                // Handed over rather than copied: this is only ever called the once.
+                let pictures = std::cell::Cell::new(Some(pictures));
+                tell(&|f| f.pictures = pictures.take());
             }
         });
     }
@@ -1162,20 +1198,25 @@ fn copy_name(path: &Path, word: &str, ext: &str) -> PathBuf {
         .unwrap()
 }
 
-/// What's in a folder, all the way down, as a line for its card: "120 files in 4 folders ·
-/// 2.4 GB". Gives up counting after a while, for a huge folder. Also the first few pictures at
-/// its top.
-fn folder_contents(dir: &Path) -> (String, Vec<PathBuf>) {
+/// How much is in a folder, all the way down, in words; nothing if it's no longer wanted.
+/// `slow` is called once if it's taking long enough to say so.
+fn folder_contents(dir: &Path, wanted: &dyn Fn() -> bool, slow: &dyn Fn()) -> Option<String> {
     let started = Instant::now();
     let (mut files, mut folders, mut bytes, mut seen) = (0u64, 0u64, 0u64, 0u64);
     let mut cut = false;
-    let mut pictures = Vec::new();
+    let mut told = false;
     let mut stack = vec![dir.to_path_buf()];
     'walk: while let Some(d) = stack.pop() {
         let Ok(list) = std::fs::read_dir(&d) else { continue };
-        let top = d == dir;
         for e in list.flatten() {
             seen += 1;
+            if seen % 256 == 0 && !wanted() {
+                return None;
+            }
+            if !told && started.elapsed() > Duration::from_millis(200) {
+                told = true;
+                slow();
+            }
             if seen > 200_000 || started.elapsed() > Duration::from_millis(1500) {
                 cut = true;
                 break 'walk;
@@ -1190,10 +1231,6 @@ fn folder_contents(dir: &Path) -> (String, Vec<PathBuf>) {
             } else {
                 files += 1;
                 bytes += e.metadata().map_or(0, |m| m.len());
-                let picture = e.path().extension().is_some_and(|x| view_core::formats::Format::from_extension(&x.to_string_lossy().to_ascii_lowercase()).is_some());
-                if top && picture && pictures.len() < 6 {
-                    pictures.push(e.path());
-                }
             }
         }
     }
@@ -1209,7 +1246,37 @@ fn folder_contents(dir: &Path) -> (String, Vec<PathBuf>) {
         };
         if files > 0 { format!("{at_least}{what}  ·  {}", view_core::human_bytes(bytes)) } else { format!("{at_least}{what}") }
     };
-    (summary, pictures)
+    Some(summary)
+}
+
+/// The first few pictures in a folder itself, no more than `px` either way, decoded a few at a
+/// time, in the folder's order.
+fn folder_pictures(dir: &Path, px: u32, wanted: &(dyn Fn() -> bool + Sync)) -> Vec<view_core::picture::Bitmap> {
+    let picture = |p: &PathBuf| p.extension().is_some_and(|x| view_core::formats::Format::from_extension(&x.to_string_lossy().to_ascii_lowercase()).is_some());
+    let Ok(list) = std::fs::read_dir(dir) else { return Vec::new() };
+    let files = list.take(50_000).take_while(|_| wanted()).flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()));
+    let paths: Vec<PathBuf> = files.map(|e| e.path()).filter(picture).take(6).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let made = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..paths.len().min(3) {
+            scope.spawn(|| {
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                }
+                let wic = crate::wic::Wic::new();
+                while let Some((i, path)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, paths.get(i)?))).filter(|_| wanted()) {
+                    // View's own, which keeps what's see-through: Windows' are black there.
+                    if let Some(b) = crate::thumbs::make_at(wic.as_ref(), path, px, true) {
+                        made.lock().unwrap().push((i, b));
+                    }
+                }
+            });
+        }
+    });
+    let mut made = made.into_inner().unwrap();
+    made.sort_by_key(|(i, _)| *i);
+    made.into_iter().map(|(_, b)| b).collect()
 }
 
 /// 12345 as "12,345".

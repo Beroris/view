@@ -171,6 +171,26 @@ fn desktop_browser(windows: &IShellWindows) -> Option<IShellBrowser> {
     }
 }
 
+/// Open a file, or start a program with one, as if from the desktop: it's File Explorer that
+/// does it, with the rights the user signed in with rather than this process's.
+pub fn open_from_desktop(file: &std::path::Path, with: Option<&std::path::Path>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Com::IDispatch;
+    use windows::core::BSTR;
+    let text = |units: Vec<u16>| BSTR::from_wide(&units);
+    let nothing = VARIANT::default();
+    (|| unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        let view = desktop_browser(&windows)?.QueryActiveShellView().ok()?;
+        let folder: IShellFolderViewDual = view.GetItemObject::<IDispatch>(SVGIO_BACKGROUND).ok()?.cast().ok()?;
+        let shell: IShellDispatch2 = folder.Application().ok()?.cast().ok()?;
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let args = with.map_or_else(VARIANT::default, |path| VARIANT::from(text(crate::util::quoted(path))));
+        shell.ShellExecute(&text(file.as_os_str().encode_wide().collect()), &args, &nothing, &nothing, &VARIANT::from(SW_SHOWNORMAL.0)).ok()
+    })()
+    .is_some()
+}
+
 /// The file view the keyboard is in, inside `window`.
 fn focused_view(window: HWND) -> Option<HWND> {
     unsafe {

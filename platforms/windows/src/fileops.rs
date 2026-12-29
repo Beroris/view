@@ -699,6 +699,14 @@ pub fn at_hand(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() && m.file_attributes() & away == 0).map(|m| m.len())
 }
 
+/// Whether a file is only in the cloud, where reading it would download it.
+pub fn only_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+    let away = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & away != 0)
+}
+
 /// Whether a file is on a solid-state disk inside this PC, where reading it takes no time to
 /// speak of. Asked once for each drive; anything Windows won't say is taken as slow.
 pub fn quick_disk(path: &Path) -> bool {
@@ -734,6 +742,8 @@ pub fn quick_disk(path: &Path) -> bool {
 /// Whether a folder is on another computer, where reading the whole of it is slow.
 pub fn remote(path: &Path) -> bool {
     let text = path.to_string_lossy();
+    // The long form of a path on this computer starts the way a network one does.
+    let text = text.strip_prefix("\\\\?\\").filter(|rest| !rest.starts_with("UNC\\")).unwrap_or(&text);
     if text.starts_with("\\\\") {
         return true;
     }
@@ -849,6 +859,17 @@ pub fn size_text(bytes: u64) -> String {
 /// even if the window has been closed since.
 pub static NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
+/// What a zip or an extraction made, by where it really ended up, for the window to select:
+/// left under the window and token it was done for, before that window is told it's over.
+static MADE: std::sync::Mutex<Vec<(isize, usize, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Take what this window's work with this token made, if it made anything.
+pub fn take_made(hwnd: HWND, token: usize) -> Option<PathBuf> {
+    let mut made = MADE.lock().unwrap();
+    let at = made.iter().position(|(w, t, _)| (*w, *t) == (hwnd.0 as isize, token))?;
+    Some(made.swap_remove(at).2)
+}
+
 /// A name for something new in `dir` that nothing there has: "stem.ext", or "stem (2).ext".
 pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
@@ -930,6 +951,9 @@ pub fn zip(hwnd: HWND, dir: PathBuf, names: Vec<std::ffi::OsString>, out: PathBu
             Some(name) => (format!("Made {}", name.to_string_lossy()), false),
             None => ("Windows couldn't make the zip".to_string(), true),
         });
+        if let Some(named) = named {
+            MADE.lock().unwrap().push((owner, token, named));
+        }
         unsafe {
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }
@@ -1018,6 +1042,10 @@ pub fn unzip(hwnd: HWND, archive: PathBuf, folder: PathBuf, here: bool, done: u3
             (true, ..) => format!("Extracted {name}"),
         };
         *NOTE.lock().unwrap() = Some((says, !ok));
+        // The folder it's all in, unless that has gone again.
+        if !emptied {
+            MADE.lock().unwrap().push((owner, token, folder));
+        }
         unsafe {
             let _ = PostMessageW(Some(HWND(owner as *mut _)), done, WPARAM(token), LPARAM(0));
         }

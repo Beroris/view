@@ -164,6 +164,7 @@ fn hover_key(hit: Hit) -> u64 {
         Hit::StopCopy => 16,
         Hit::SheetOk => 17,
         Hit::SheetCancel => 18,
+        Hit::Admin => 19,
         Hit::Way(i) => 8300 + i as u64,
         Hit::Pin(i) => 6000 + i as u64,
         Hit::Open(i) => 6500 + i as u64,
@@ -242,9 +243,10 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     let scroll = b.scroll_shown.clamp(0.0, g.max_scroll()).round();
     let visible = g.visible(scroll);
     b.ensure_icons(visible.clone());
-    if g.grid && !b.virtual_dir() {
+    // Windows has other programs' code draw some of these: not with an administrator's rights.
+    if g.grid && !b.virtual_dir() && !crate::util::admin_window() {
         // What's in view first, then the screenful below it, so it's there by the time it's scrolled to.
-        let ahead = visible.start..(visible.end + visible.len()).min(b.rows.len());
+        let ahead = visible.start..(visible.end + crate::thumbs::Thumbs::room_ahead(visible.len(), visible.len())).min(b.rows.len());
         let mut changing = false;
         for row in ahead.clone() {
             let it = &b.items[b.rows[row]];
@@ -381,13 +383,15 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     hits.push((more, Hit::More));
     right -= bh + px(2.0);
     // The preview pane: lit while it's open.
-    let pane_button = rect(right - bh, by, bh, bh);
-    if b.settings.files.preview {
-        gpu.fill_round(pane_button, px(6.0), c.edge.d2d(c.hover * 1.5));
+    if !crate::util::admin_window() {
+        let pane_button = rect(right - bh, by, bh, bh);
+        if b.settings.files.preview {
+            gpu.fill_round(pane_button, px(6.0), c.edge.d2d(c.hover * 1.5));
+        }
+        cx.button(pane_button, '\u{E90C}', lit(fades, hover, Hit::PaneToggle), true);
+        hits.push((pane_button, Hit::PaneToggle));
+        right -= bh + px(2.0);
     }
-    cx.button(pane_button, '\u{E90C}', lit(fades, hover, Hit::PaneToggle), true);
-    hits.push((pane_button, Hit::PaneToggle));
-    right -= bh + px(2.0);
     let toggle = rect(right - bh, by, bh, bh);
     cx.button(toggle, if g.grid { '\u{EA37}' } else { '\u{F0E2}' }, lit(fades, hover, Hit::ViewToggle), true);
     hits.push((toggle, Hit::ViewToggle));
@@ -685,7 +689,7 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
         let it = &b.items[index];
         let cell = g.cell(row, scroll - rise);
         let selected = b.selected.contains(&index);
-        let fade = if it.hidden { 0.5 } else { 1.0 };
+        let fade = if it.hidden || (!b.cut.is_empty() && b.cut.contains(&it.path.to_string_lossy().to_lowercase())) { 0.5 } else { 1.0 };
         let kind = b.kinds.get(it.kind_key());
         // Its own icon if it has one, its kind's otherwise; either fades in when it turns up.
         let icon = match b.file_icons.get(&it.path).and_then(Option::as_ref) {
@@ -866,6 +870,23 @@ pub fn paint(b: &mut Browser, gpu: &Gpu, fades: &mut Fades, dt: f32) -> bool {
     if let Some(note) = note {
         let mid = (g.list.top + g.list.bottom) / 2.0;
         cx.label(&note, rect(g.list.left + px(24.0), mid - px(30.0), g.list.right - g.list.left - px(48.0), px(24.0)), 13.0, 400, Align::Center, c.dim, 1.0 - veil);
+        if b.needs_admin() {
+            // With the shield Windows puts on what asks for permission.
+            let says = "Open as administrator";
+            let tw = cx.measure(says, 13.0, 500).ceil();
+            let w = tw + px(56.0);
+            let r = rect(((g.list.left + g.list.right - w) / 2.0).round(), mid.round() + px(6.0), w, px(32.0));
+            // In a window too short for it, it stays off the bar below.
+            if r.bottom <= g.list.bottom && r.left >= g.list.left {
+                let over = if b.admin_asked { 0.0 } else { lit(fades, hover, Hit::Admin) };
+                let a = (1.0 - veil) * if b.admin_asked { 0.4 } else { 1.0 };
+                gpu.fill_round(r, px(6.0), c.edge.d2d((0.05 + c.hover * over) * a));
+                gpu.stroke_round(r, px(6.0), 1.0, c.edge.d2d(c.line * 1.4 * a));
+                cx.glyph('\u{EA18}', rect(r.left + px(16.0), r.top, px(16.0), px(32.0)), 14.0, c.text, a);
+                cx.label(says, rect(r.left + px(40.0), r.top, tw + px(2.0), px(32.0)), 13.0, 500, Align::Left, c.text, a);
+                hits.push((r, Hit::Admin));
+            }
+        }
     }
 
     if let Some((track, thumb)) = g.scroll_bar(scroll) {

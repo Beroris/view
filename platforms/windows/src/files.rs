@@ -77,6 +77,8 @@ const WM_SHELLSELECT: u32 = WM_APP + 33;
 const WM_LINKED: u32 = WM_APP + 34;
 /// Something the Ctrl+K box was waiting to know has come.
 const WM_JUMP: u32 = WM_APP + 35;
+/// Windows' permission box has been answered: the error code if no window came of it, else 0.
+const WM_ADMIN: u32 = WM_APP + 37;
 
 /// The colour behind the files, which the preview pane takes too.
 pub fn content_colour(p: &Palette) -> Rgb {
@@ -93,6 +95,8 @@ const WM_ICONS: u32 = WM_APP + 22;
 const WM_DRIVES: u32 = WM_APP + 23;
 /// A copy, move or delete has finished.
 const WM_OPDONE: u32 = WM_APP + 24;
+/// Which files on the clipboard have been cut has been read.
+const WM_CUT: u32 = WM_APP + 36;
 /// The search has found some more.
 const WM_FOUND: u32 = WM_APP + 25;
 
@@ -272,6 +276,8 @@ impl Item {
 struct Listing {
     generation: u64,
     result: Result<Vec<Item>, String>,
+    /// The folder is a link that Windows won't list, and this is where it leads: read that.
+    leads: Option<PathBuf>,
     /// This is what's known so far, and a fuller one is on its way.
     more: bool,
 }
@@ -319,6 +325,33 @@ fn place_name(dir: &Path) -> String {
         None if *dir == *USER.get_or_init(fileops::home) => "User".to_string(),
         None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_string()),
     }
+}
+
+/// What an administrator's window doesn't do: anything that would start another program with
+/// its rights (Windows' own tar, for zips, is one) or load other programs' parts into it, and
+/// what's kept in the settings, which it leaves alone. Opening a file is let through, to be
+/// done without those rights.
+fn not_as_admin(act: Act) -> bool {
+    matches!(
+        act,
+        Act::OpenWith
+            | Act::OpenWithApp(_)
+            | Act::NewWindow
+            | Act::Side(Side::Window | Side::Terminal | Side::Explorer | Side::Properties)
+            | Act::Terminal
+            | Act::Explorer
+            | Act::ShellMenu
+            | Act::Properties
+            | Act::Zip
+            | Act::Unzip(_)
+            | Act::Options
+            | Act::Pane
+            | Act::Everywhere
+            | Act::Pin
+            | Act::Unpin(_)
+            | Act::UnpinSelected
+            | Act::ClearRecent
+    )
 }
 
 /// Show a folder in File Explorer, or its own Home or Network for ours.
@@ -525,6 +558,8 @@ enum Hit {
     Foot,
     /// In the status bar: stop copying.
     StopCopy,
+    /// Under what's said of a folder that needs an administrator.
+    Admin,
 }
 
 /// The browser's colours: pure greys, with the accent for what's selected.
@@ -868,10 +903,17 @@ pub struct Browser {
     next_op: usize,
     /// The last thing done was typing in the search box: that's what Ctrl+Z takes back.
     typed: bool,
-    /// A file to select when the work being done is over.
-    select_next: Option<String>,
     /// Files to select when the folder's next read: the ones just renamed together.
     select_many: HashSet<PathBuf>,
+    /// The files that have been cut, here or elsewhere, and not pasted yet, in lower case:
+    /// they're drawn faint.
+    cut: HashSet<String>,
+    /// The same, read off the clipboard and not picked up yet, and which reading it was: they're
+    /// counted, and an earlier one that ends late doesn't replace a later one.
+    cut_read: Arc<Mutex<(u64, Option<HashSet<String>>)>>,
+    cut_round: u64,
+    /// Pastes that are moving cut files, each with those files.
+    cut_pasted: HashMap<usize, Vec<PathBuf>>,
     /// The Ctrl+K box, and several files being renamed, while their sheets are up.
     jump: going::Jump,
     batch: Option<renaming::Batch>,
@@ -1035,11 +1077,41 @@ pub struct Browser {
     dragging: bool,
     watcher: Option<Watcher>,
     toast: Option<String>,
+    /// Windows' permission box is up for the folder showing.
+    admin_asked: bool,
     /// The window is another program's Open or Save dialog (see `files_pick.rs`).
     pick: Option<Box<picking::Pick>>,
 }
 
 // ---- Reading folders ----
+
+/// What's said of a folder this window hasn't the rights to list.
+const REFUSED: &str = "Only an administrator can open this folder.";
+
+/// Where a folder that's a link leads, however many links on. `None` if it isn't a link, or
+/// that can't be told. Windows blocks listing its own old ones, such as `C:\ProgramData\Documents`,
+/// for everyone, though not following them.
+fn leads_to(dir: &Path) -> Option<Result<PathBuf, String>> {
+    // A separator on the end would ask about what the link leads to.
+    let dir: PathBuf = dir.components().collect();
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    match std::fs::canonicalize(&dir) {
+        Ok(real) => {
+            // Without the long form's start, unless that would make it another folder's name
+            // (one that ends in a dot, say) or it has no other form (a drive with no letter).
+            let plain = real.to_str().and_then(|text| match text.strip_prefix("\\\\?\\UNC\\") {
+                Some(rest) => Some(PathBuf::from(format!("\\\\{rest}"))),
+                None => text.strip_prefix("\\\\?\\").map(PathBuf::from),
+            });
+            Some(Ok(plain.filter(|plain| std::fs::canonicalize(plain).is_ok_and(|there| there == real)).unwrap_or(real)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err("This folder is a link to one that isn't there any more.".to_string())),
+        Err(_) => Some(Err("This folder is a link that doesn't lead anywhere.".to_string())),
+    }
+}
 
 /// What's in a folder. `search` is for the network's list of computers: without it, only the
 /// ones Windows knows of already.
@@ -1070,7 +1142,10 @@ fn read_folder(dir: &Path, search: bool) -> Result<Vec<Item>, String> {
         Err(e) => {
             return match e.code().0 as u32 & 0xFFFF {
                 2 | 18 => Ok(Vec::new()),
-                5 => Err("Windows won't let View open this folder.".to_string()),
+                // Being an administrator here is nothing to another computer.
+                5 if fileops::remote(dir) => Err("Windows won't let View open this folder.".to_string()),
+                5 if util::elevated() => Err("Not even an administrator can open this folder.".to_string()),
+                5 => Err(REFUSED.to_string()),
                 3 | 53 | 67 => Err("This folder isn't there any more.".to_string()),
                 21 => Err("There's nothing in this drive.".to_string()),
                 _ => Err(format!("Windows couldn't open this folder: {}", e.message())),
@@ -1202,6 +1277,28 @@ impl Browser {
         self.invalidate();
     }
 
+    /// The folder showing needs an administrator, and there can be a window for that. Not from
+    /// another program's dialog, which has to be answered from where it is.
+    fn needs_admin(&self) -> bool {
+        self.pick.is_none() && self.error.as_deref() == Some(REFUSED)
+    }
+
+    /// Have Windows ask whether View may open this folder as an administrator, in a window of
+    /// its own. Asked off this thread, which would be stuck for as long as the box is up.
+    fn open_as_admin(&mut self) {
+        if std::mem::replace(&mut self.admin_asked, true) {
+            return;
+        }
+        let (dir, hwnd) = (self.dir.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("admin".into()).spawn(move || {
+            let hwnd = HWND(hwnd as *mut _);
+            let code = shell::run_as_admin(hwnd, &dir);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_ADMIN, WPARAM(code as usize), LPARAM(0));
+            }
+        });
+    }
+
     fn geo(&self) -> Geo {
         let s = self.scale();
         let (w, h) = self.client_size();
@@ -1218,7 +1315,7 @@ impl Browser {
         let grid = f.view == FilesView::Grid && !home;
         // The preview pane, where there's room to keep a list beside it. Home has folders and
         // drives on it, and is left whole.
-        let pane = if f.preview && !home && !self.prefs.up && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
+        let pane = if f.preview && !home && !self.prefs.up && !util::admin_window() && w - side > px(520.0) { px(f.preview_width as f32).clamp(px(220.0), ((w - side) * 0.6).round()) } else { 0.0 };
         let right = w - pane;
         let status = rect(side, h - px(STATUS), right - side, px(STATUS));
         let header = rect(side, top, right - side, if grid || home { 0.0 } else { px(HEADER) });
@@ -1424,6 +1521,7 @@ impl Browser {
             }
         }
         self.side_menu = Some(dir);
+        self.pick_prune(&mut entries);
         self.popup(&entries, pt.x, pt.y, false, false);
     }
 
@@ -1737,6 +1835,7 @@ impl Browser {
         // A picker is called what the program that asked calls it, wherever it's looking.
         let name = match &self.pick {
             Some(pick) => pick.req.title(),
+            None if util::admin_window() => format!("Administrator: {} - View", place_name(&self.dir)),
             None => format!("{} - View", place_name(&self.dir)),
         };
         unsafe {
@@ -1780,7 +1879,7 @@ impl Browser {
             // of already are shown first, and the rest when they've been found.
             let stages: &[bool] = if fileops::net(&dir) == Some(fileops::Net::Root) { &[false, true] } else { &[true] };
             for &search in stages {
-                let result = match home.take() {
+                let mut result = match home.take() {
                     Some((mut items, ours, since, hidden)) => {
                         unsafe {
                             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -1800,7 +1899,15 @@ impl Browser {
                     }
                     None => read_folder(&dir, search),
                 };
-                *slot.0.lock().unwrap() = Some(Listing { generation, result, more: !search });
+                let mut leads = None;
+                if result.is_err() {
+                    match leads_to(&dir) {
+                        Some(Ok(real)) => leads = Some(real),
+                        Some(Err(e)) => result = Err(e),
+                        None => {}
+                    }
+                }
+                *slot.0.lock().unwrap() = Some(Listing { generation, result, leads, more: !search });
                 slot.1.notify_all();
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LISTED, WPARAM(0), LPARAM(0));
@@ -1815,6 +1922,11 @@ impl Browser {
             return;
         }
         util::trace("files: listed");
+        // Where it leads is no link itself, so this happens once at most.
+        if let Some(real) = l.leads {
+            let (select, scroll) = (self.select_after.take(), self.scroll_after.take().unwrap_or(0.0));
+            return self.enter(real, select, scroll);
+        }
         self.searching = l.more;
         // The same files stay selected through a refresh, and a press that's still down stays
         // on the file it was made on, wherever that is in the list now.
@@ -2234,6 +2346,9 @@ impl Browser {
         if self.pick.is_some() && picking::no_use(a) {
             return;
         }
+        if util::admin_window() && not_as_admin(a) {
+            return self.say("That's for an ordinary View window, not an administrator's");
+        }
         // A list of computers or shares has nothing in it to copy, rename or delete.
         let files_only = matches!(
             a,
@@ -2282,7 +2397,9 @@ impl Browser {
                 if let Some(it) = self.focus.or_else(|| self.selected.iter().next().copied()).map(|i| &self.items[i]) {
                     if !it.dir {
                         let path = it.path.clone();
-                        if let Ok(exe) = std::env::current_exe() {
+                        if util::admin_window() {
+                            self.open_ordinarily(&[path.clone()], true);
+                        } else if let Ok(exe) = std::env::current_exe() {
                             let _ = std::process::Command::new(exe).arg(&path).spawn();
                         }
                         self.note_opened(&[path]);
@@ -2296,16 +2413,30 @@ impl Browser {
             }
             Act::Cut | Act::Copy => {
                 let paths = self.selection();
-                if !paths.is_empty() && shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                if paths.is_empty() {
+                    return;
+                }
+                if !shell::copy_files(self.hwnd, &paths, a == Act::Cut) {
+                    self.say("The clipboard is busy. Try again in a moment");
+                } else {
                     let what = if paths.len() == 1 { "1 item".to_string() } else { format!("{} items", paths.len()) };
                     self.say(&if a == Act::Cut { format!("{what} ready to move: paste where they should go") } else { format!("Copied {what}") });
                 }
             }
             Act::Paste => {
-                if let Some((paths, cut)) = shell::paste_files(self.hwnd) {
-                    self.transfer(paths, self.dir.clone(), cut);
-                } else {
-                    self.paste_as_file();
+                match shell::paste_files(self.hwnd) {
+                    Ok(c) if !c.cut => {
+                        self.transfer(c.paths, self.dir.clone(), false);
+                    }
+                    Ok(c) if self.cut_pasted.values().any(|moving| *moving == c.paths) => self.say("Those files are being moved already"),
+                    Ok(c) => {
+                        if let Some(token) = self.transfer_cut(c.paths.clone(), self.dir.clone(), true, true) {
+                            self.cut_pasted.insert(token, c.paths);
+                        }
+                    }
+                    Err(shell::NoFiles::Empty) => self.paste_as_file(),
+                    Err(shell::NoFiles::Busy) => self.say("The clipboard is busy. Try again in a moment"),
+                    Err(shell::NoFiles::Unreadable) => self.say("The files on the clipboard can't be read. Copy or cut them again"),
                 }
             }
             Act::Jump => self.jump_open(going::Purpose::Go, Vec::new()),
@@ -2637,10 +2768,30 @@ impl Browser {
         }
         // A slip with a whole folder selected shouldn't open hundreds of windows.
         let files: Vec<PathBuf> = picked.iter().filter(|&&i| !self.items[i].dir).take(16).map(|&i| self.items[i].path.clone()).collect();
-        for path in &files {
-            shell::open_default(path);
+        if util::admin_window() {
+            self.open_ordinarily(&files, false);
+        } else {
+            for path in &files {
+                shell::open_default(path);
+            }
         }
         self.note_opened(&files);
+    }
+
+    /// From an administrator's window: open files the way the desktop would, so that nothing
+    /// they start has an administrator's rights.
+    fn open_ordinarily(&mut self, files: &[PathBuf], viewer: bool) {
+        if files.is_empty() {
+            return;
+        }
+        let mut ok = true;
+        for path in files {
+            ok &= match std::env::current_exe() {
+                Ok(exe) if viewer => crate::explorer::open_from_desktop(&exe, Some(path)),
+                _ => crate::explorer::open_from_desktop(path, None),
+            };
+        }
+        self.say(if ok { "Opened with ordinary rights. If it's refused, copy it out first" } else { "Windows couldn't open this without administrator rights" });
     }
 
     fn start_rename(&mut self) {
@@ -2898,7 +3049,7 @@ impl Browser {
     /// folders Windows could ask for.
     pub(super) fn shell_sync(&mut self) {
         // A picker isn't a folder window: nothing is shown in it from elsewhere.
-        let dir = (self.folders_ours && self.pick.is_none() && !self.virtual_dir()).then(|| self.dir.clone());
+        let dir = (self.folders_ours && !util::admin_window() && self.pick.is_none() && !self.virtual_dir()).then(|| self.dir.clone());
         match (dir, &mut self.shell) {
             (None, _) => self.shell = None,
             (Some(dir), Some(there)) => there.navigate(&dir),
@@ -3057,6 +3208,7 @@ impl Browser {
             Some(Hit::PathBox) => self.act(Act::EditPath),
             Some(Hit::ClearFilter) => self.act(Act::ClearFilter),
             Some(Hit::StopCopy) => self.stop_copies(),
+            Some(Hit::Admin) => self.open_as_admin(),
             Some(Hit::FilterBox) => self.act(Act::FocusSearch),
             Some(Hit::ViewToggle) => self.act(Act::Layout(if self.settings.files.view == FilesView::Grid { FilesView::Details } else { FilesView::Grid })),
             Some(Hit::More) => self.more_menu(),
@@ -3565,7 +3717,9 @@ impl Browser {
                     apps.push(Entry::Separator);
                 }
                 apps.push(item("Choose another app…", "", Act::OpenWith, true));
-                entries.push(Entry::Sub { label: "Open with".into(), entries: apps });
+                if !util::admin_window() {
+                    entries.push(Entry::Sub { label: "Open with".into(), entries: apps });
+                }
             }
             entries.push(Entry::Separator);
             entries.push(item("Cut", "Ctrl+X", Act::Cut, true));
@@ -3784,6 +3938,7 @@ impl Browser {
             VK_PRIOR if count > 0 => self.move_to(at.map_or(0, |r| g.step(r, -page)), shift),
             VK_HOME if count > 0 => self.move_to(0, shift),
             VK_END if count > 0 => self.move_to(count - 1, shift),
+            VK_RETURN if self.needs_admin() => self.open_as_admin(),
             VK_RETURN => self.act(Act::Open),
             // Space is for a look at the file, as it is in File Explorer: the preview window
             // comes up over this one, and goes with the next press.
@@ -4003,8 +4158,9 @@ impl Browser {
     /// since this one started.
     fn save(&mut self) {
         // A picker is the browser on loan: where it was put and what was changed in it for
-        // one pick aren't the browser's to keep.
-        if self.pick.is_some() {
+        // one pick aren't the browser's to keep. Nor does an administrator's window write over
+        // what an ordinary one has changed since.
+        if self.pick.is_some() || util::admin_window() {
             return;
         }
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -4125,7 +4281,8 @@ impl Browser {
                 }
             }
             WM_SYSKEYDOWN => {
-                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), true) {
+                // F10 comes this way without Alt too, and bit 29 says whether Alt was down.
+                if !self.on_key(VIRTUAL_KEY(wp.0 as u16), wp.0 as u16 != VK_F10.0 || lp.0 & (1 << 29) != 0) {
                     return None;
                 }
             }
@@ -4218,7 +4375,16 @@ impl Browser {
                 self.refresh_drives();
                 return None;
             }
+            WM_CLIPBOARDUPDATE => self.clip_changed(),
+            WM_CUT => self.cut_read(),
             WM_LISTED => self.on_listed(),
+            WM_ADMIN => {
+                self.admin_asked = false;
+                // A no isn't a failure: the folder is as it was.
+                if wp.0 != 0 && wp.0 as u32 != ERROR_CANCELLED.0 {
+                    self.say("Windows couldn't open a window as administrator");
+                }
+            }
             WM_FOUND => self.on_found(),
             WM_LINKED => self.take_linked(),
             WM_JUMP => self.jump_learnt(),
@@ -4284,7 +4450,7 @@ impl Browser {
                     return Some(LRESULT(0));
                 }
                 // A new version that's downloaded goes in as the last View window closes.
-                if self.pick.is_none() && crate::update::wanted(self.settings.check_updates) {
+                if self.pick.is_none() && !util::admin_window() && crate::update::wanted(self.settings.check_updates) {
                     self.update.install_on_close(self.hwnd);
                 }
                 if !self.pane_end() {
@@ -4300,6 +4466,7 @@ impl Browser {
                 }
             }
             WM_DESTROY => unsafe {
+                let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(self.hwnd);
                 if self.pick.is_none() {
                     util::taskbar_identity(self.hwnd, util::Taskbar::Files, false);
                 }
@@ -4370,7 +4537,7 @@ fn edit_key(hwnd: HWND, f: &mut Field, key: VIRTUAL_KEY, ctrl: bool, shift: bool
     false
 }
 
-fn motion_wanted() -> bool {
+pub(crate) fn motion_wanted() -> bool {
     let mut on = windows::core::BOOL(1);
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -4457,7 +4624,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     // The helper that catches folders File Explorer opened anyway should be running whenever
     // View opens folders. If it isn't (it ended, or the switch is older than the helper), it
     // starts here.
-    if pick.is_none() && crate::filetypes::folders_ours() && !crate::folderwatch::running() {
+    if pick.is_none() && !util::admin_window() && crate::filetypes::folders_ours() && !crate::folderwatch::running() {
         crate::filetypes::watch_folders(true);
     }
     util::trace("files: com ready");
@@ -4498,6 +4665,14 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
     // The title bar in the toolbar's colour, so the two read as one.
     crate::app::style_frame(hwnd, &Palette { chrome: colors.chrome, text: colors.text, ..palette });
     unsafe { DragAcceptFiles(hwnd, true) };
+    // Another program's Open or Save dialog has nothing to do with what's been cut.
+    if pick.is_none() {
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+            // What was cut before there was a window to hear of it.
+            let _ = PostMessageW(Some(hwnd), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
     let Some(text) = Text::new() else { return 1 };
 
     util::trace("files: text ready");
@@ -4550,8 +4725,11 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         busy: HashMap::new(),
         next_op: 0,
         typed: false,
-        select_next: None,
         select_many: HashSet::new(),
+        cut: HashSet::new(),
+        cut_read: Arc::default(),
+        cut_round: 0,
+        cut_pasted: HashMap::new(),
         jump: going::Jump::default(),
         batch: None,
         sheet_fields: Vec::new(),
@@ -4649,7 +4827,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         icon_tx,
         icon_done,
         // A grid asks for a screenful at a time, so more hands than the viewer's filmstrip has.
-        thumbs: crate::thumbs::Thumbs::with_threads(std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)),
+        thumbs: crate::thumbs::Thumbs::with_threads(crate::thumbs::grid_threads()),
         hits: Vec::new(),
         hover: None,
         tracking: false,
@@ -4657,6 +4835,7 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         dragging: false,
         watcher: None,
         toast: None,
+        admin_asked: false,
         pick,
     });
     BROWSER.store(Box::into_raw(b), Ordering::Release);
@@ -4710,7 +4889,13 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         }
     }
     util::trace("files: window shown");
-    if b.pick.is_none() {
+    if util::admin_window() {
+        // Folders opened elsewhere go to an ordinary window. An ordinary View can still ask
+        // this one to close, as the installer has it do.
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_CLOSE, MSGFLT_ALLOW, None);
+        }
+    } else if b.pick.is_none() {
         // From here on other View windows can hand it folders.
         crate::link::mark(hwnd, true);
         if std::env::args().any(|a| a == crate::update::UPDATED_ARG) {
@@ -4736,6 +4921,43 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_followed_to_the_folder_it_leads_to() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("view-links-{}", std::process::id()));
+        let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches("\\\\?\\"));
+        let real = dir.join("the real one");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = |name: &str, to: &Path| {
+            let link = dir.join(name);
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(&link).arg(to).output().unwrap().status.success());
+            link
+        };
+        let one = link("one", &real);
+        let two = link("two", &one);
+        assert_eq!(leads_to(&one), Some(Ok(real.clone())));
+        assert_eq!(leads_to(&two), Some(Ok(real.clone())));
+        assert_eq!(leads_to(&two.join("")), Some(Ok(real.clone())));
+        assert_eq!(leads_to(&real), None);
+        // A name only the long form can say is kept in it.
+        let dot = PathBuf::from(format!("\\\\?\\{}", dir.join("dot.").display()));
+        std::fs::create_dir(&dot).unwrap();
+        let odd = dir.join("odd");
+        std::os::windows::fs::symlink_dir(&dot, &odd).map(|()| {
+            assert_eq!(leads_to(&odd), Some(Ok(dot.clone())));
+            std::fs::remove_dir(&odd).unwrap();
+        }).ok();
+        std::fs::remove_dir(&dot).unwrap();
+        // To a folder that's gone, and round in a ring.
+        assert!(matches!(leads_to(&link("gone", &dir.join("nowhere"))), Some(Err(_))));
+        let ring = link("ring", &dir.join("round"));
+        link("round", &ring);
+        assert!(matches!(leads_to(&ring), Some(Err(_))));
+        for name in ["one", "two", "gone", "ring", "round"] {
+            std::fs::remove_dir(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A list 400 wide and 300 tall, of cells 100 by 50, with its rows in runs this long.
     fn laid_out(lens: &[usize], cols: usize, head: f32) -> Geo {

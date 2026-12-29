@@ -41,6 +41,26 @@ fn open(hwnd: HWND) -> bool {
     false
 }
 
+/// A window nobody sees, for a thread other than a window's own to open the clipboard with.
+/// Windows only keeps out other windows: with a window's own handle, or with none, two threads
+/// could have the clipboard open at once.
+struct Unseen(HWND);
+
+impl Unseen {
+    fn new() -> Option<Unseen> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+        unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.ok().map(Unseen)
+    }
+}
+
+impl Drop for Unseen {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
 fn set(format: u32, bytes: &[u8]) -> bool {
     let Some(h) = global_from(bytes) else { return false };
     if unsafe { SetClipboardData(format, Some(HANDLE(h.0))) }.is_err() {
@@ -191,12 +211,20 @@ pub fn copy_file(hwnd: HWND, path: &Path) -> bool {
     })
 }
 
-/// Put several files on the clipboard, to copy or (with `cut`) to move when they're pasted.
-pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
-    if paths.is_empty() {
-        return false;
+/// The files in such a list, read in one go: asking Windows for them one at a time has it start
+/// from the top for each. Nothing if it isn't in Unicode.
+fn from_drop_list(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if word(16)? == 0 {
+        return None;
     }
+    let units: Vec<u16> = bytes.get(word(0)? as usize..)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    Some(units.split(|&u| u == 0).take_while(|name| !name.is_empty()).map(|name| std::ffi::OsString::from_wide(name).into()).collect())
+}
+
+/// A list of files as the clipboard holds them.
+fn drop_list(paths: &[PathBuf]) -> Vec<u8> {
     let header = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, pt: POINT::default(), fNC: BOOL(0), fWide: BOOL(1) };
     let mut bytes = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, size_of::<DROPFILES>()) }.to_vec();
     for path in paths {
@@ -205,14 +233,22 @@ pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
         }
     }
     bytes.extend_from_slice(&[0, 0]);
+    bytes
+}
+
+/// Put several files on the clipboard, to copy or (with `cut`) to move when they're pasted.
+pub fn copy_files(hwnd: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    if paths.is_empty() {
+        return false;
+    }
+    let bytes = drop_list(paths);
     let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY }.0.to_le_bytes();
     with_clipboard(hwnd, || {
-        let ok = set(CF_HDROP.0 as u32, &bytes);
+        // Said first, so files that were cut are never there as if they'd been copied.
         let f = registered("Preferred DropEffect");
-        if f != 0 {
-            set(f, &effect);
-        }
-        ok
+        let said = f != 0 && set(f, &effect);
+        (said || !cut) && set(CF_HDROP.0 as u32, &bytes)
     })
 }
 
@@ -263,43 +299,159 @@ pub fn has_files() -> bool {
     unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
 }
 
-/// The files on the clipboard, and whether they were cut (so pasting moves them).
-pub fn paste_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
-    use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
-    if !has_files() || !open(hwnd) {
-        return None;
+/// Files on the clipboard.
+pub struct Clipped {
+    pub paths: Vec<PathBuf>,
+    /// They were cut, so pasting moves them.
+    pub cut: bool,
+}
+
+/// Why there are no files to paste.
+pub enum NoFiles {
+    /// There are none on the clipboard, or a list of none.
+    Empty,
+    /// Another program is keeping the clipboard open.
+    Busy,
+    /// They, or whether they were cut, can't be read.
+    Unreadable,
+}
+
+/// The files on the clipboard.
+pub fn paste_files(hwnd: HWND) -> Result<Clipped, NoFiles> {
+    if !has_files() {
+        return Err(NoFiles::Empty);
     }
-    let found = unsafe {
-        GetClipboardData(CF_HDROP.0 as u32).ok().map(|h| {
-            let drop = HDROP(h.0);
-            let n = DragQueryFileW(drop, u32::MAX, None);
-            let mut paths = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                let len = DragQueryFileW(drop, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(drop, i, Some(&mut buf));
-                paths.push(PathBuf::from(crate::util::from_wide(&buf)));
-            }
-            let f = registered("Preferred DropEffect");
-            let cut = f != 0
-                && GetClipboardData(f).ok().is_some_and(|h| {
-                    let h = HGLOBAL(h.0);
-                    let p = GlobalLock(h) as *const u32;
-                    if p.is_null() {
-                        return false;
-                    }
-                    let effect = p.read_unaligned();
-                    let _ = GlobalUnlock(h);
-                    effect & DROPEFFECT_MOVE.0 != 0
-                });
-            (paths, cut)
-        })
-    };
+    if !open(hwnd) {
+        return Err(NoFiles::Busy);
+    }
+    let found = clipped();
     unsafe {
         let _ = CloseClipboard();
     }
-    found.filter(|(paths, _)| !paths.is_empty())
+    match found {
+        Some(c) if c.paths.is_empty() => Err(NoFiles::Empty),
+        Some(c) => Ok(c),
+        None => Err(NoFiles::Unreadable),
+    }
+}
+
+/// The files on the clipboard, which is open.
+fn clipped() -> Option<Clipped> {
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::GlobalSize;
+    unsafe {
+        let data = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+        let h = HGLOBAL(data.0);
+        let p = GlobalLock(h) as *const u8;
+        let quick = if p.is_null() { None } else { from_drop_list(std::slice::from_raw_parts(p, GlobalSize(h))) };
+        if !p.is_null() {
+            let _ = GlobalUnlock(h);
+        }
+        let paths = quick.unwrap_or_else(|| {
+            let drop = HDROP(data.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let name = |i| {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                DragQueryFileW(drop, i, Some(&mut buf));
+                PathBuf::from(crate::util::from_wide(&buf))
+            };
+            (0..n).map(name).collect()
+        });
+        Some(Clipped { paths, cut: is_cut()? })
+    }
+}
+
+/// Whether what's on the clipboard, which is open, is there to be moved: files that were cut.
+/// Nothing if that's said but can't be read.
+fn is_cut() -> Option<bool> {
+    use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::System::Memory::GlobalSize;
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    let f = registered("Preferred DropEffect");
+    if f == 0 || unsafe { IsClipboardFormatAvailable(f) }.is_err() {
+        return Some(false);
+    }
+    unsafe {
+        let h = HGLOBAL(GetClipboardData(f).ok()?.0);
+        if GlobalSize(h) < 4 {
+            return None;
+        }
+        let p = GlobalLock(h) as *const u32;
+        if p.is_null() {
+            return None;
+        }
+        let effect = p.read_unaligned();
+        let _ = GlobalUnlock(h);
+        Some(effect & DROPEFFECT_MOVE.0 != 0)
+    }
+}
+
+/// The files that have been cut and not pasted yet, here or in another program: none if what's
+/// there can't be read. Nothing if the clipboard couldn't be opened in some seconds of trying.
+/// For a thread of its own: whoever put them there may take a while to hand them over.
+pub fn cut_files() -> Option<Vec<PathBuf>> {
+    let mut window = None;
+    let mut last = None;
+    for _ in 0..15 {
+        // Most changes aren't files, and seeing that keeps nobody else from the clipboard.
+        if !has_files() {
+            return Some(Vec::new());
+        }
+        if window.is_none() {
+            window = Unseen::new();
+        }
+        if !open(window.as_ref()?.0) {
+            continue;
+        }
+        // Copied ones aren't read any further than to see that that's what they are.
+        let found = match is_cut() {
+            Some(true) => clipped().map(|c| c.paths),
+            Some(false) => Some(Vec::new()),
+            None => None,
+        };
+        // Only now: being handed over can count as a change of its own.
+        let number = clip_number();
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        if found.is_some() && clip_number() == number {
+            return found;
+        }
+        last = Some(found.unwrap_or_default());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    last
+}
+
+/// A number that changes whenever what's on the clipboard does.
+fn clip_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// These files were cut and have been moved, all but those `left`: leave only those on the
+/// clipboard, still cut. Nothing's touched if something else has been put there since. For the
+/// thread that moved them, as the clipboard may be busy for a while.
+pub fn cut_moved(cut: &[PathBuf], left: &[PathBuf]) {
+    let Some(window) = Unseen::new() else { return };
+    if !(0..15).any(|_| open(window.0)) {
+        return;
+    }
+    // Looked at while it's open, when nobody else can change it. By the files, not by its number,
+    // which also goes up when a program hands over what it had only promised.
+    if has_files() && clipped().is_some_and(|c| c.cut && c.paths == cut) {
+        unsafe {
+            let _ = EmptyClipboard();
+        }
+        if !left.is_empty() {
+            let f = registered("Preferred DropEffect");
+            if f != 0 && set(f, &windows::Win32::System::Ole::DROPEFFECT_MOVE.0.to_le_bytes()) {
+                set(CF_HDROP.0 as u32, &drop_list(left));
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseClipboard();
+    }
 }
 
 // ---- Files ----
@@ -420,6 +572,16 @@ pub fn properties(hwnd: HWND, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_files_reads_back_as_it_was_written() {
+        let paths = vec![PathBuf::from(r"C:\a b\one.txt"), PathBuf::from(r"D:\é\写真.jpg")];
+        assert_eq!(from_drop_list(&drop_list(&paths)), Some(paths));
+        assert_eq!(from_drop_list(&drop_list(&[])), Some(Vec::new()));
+        // Cut short, or not in Unicode: left to Windows.
+        assert_eq!(from_drop_list(&[20, 0, 0]), None);
+        assert_eq!(from_drop_list(&[0; 24]), None);
+    }
 
     #[test]
     fn only_colours_that_are_not_premultiplied_are_made_so() {
@@ -551,6 +713,32 @@ pub fn type_name(path: &Path) -> String {
     let mut info = SHFILEINFOW::default();
     let ok = unsafe { SHGetFileInfoW(p.pcwstr(), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME) };
     if ok == 0 { String::new() } else { crate::util::from_wide(&info.szTypeName) }
+}
+
+/// Start another View on this folder as an administrator, once Windows has asked. The error
+/// code if that came to nothing, `ERROR_CANCELLED` being a no; otherwise 0.
+pub fn run_as_admin(hwnd: HWND, dir: &Path) -> u32 {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+    let Ok(exe) = std::env::current_exe() else { return 2 };
+    let exe = Wide::path(&exe);
+    let args: Vec<u16> = "--admin ".encode_utf16().chain(crate::util::quoted(dir)).chain(Some(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // It's done by the time this returns, as the thread it's on ends then; and what goes
+        // wrong is said here, not in a box of Windows'.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd,
+        lpVerb: w!("runas"),
+        lpFile: exe.pcwstr(),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if ShellExecuteExW(&mut info).is_ok() { 0 } else { GetLastError().0.max(1) }
+    }
 }
 
 /// Open a file the way double-clicking it in Explorer would.

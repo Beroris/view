@@ -815,12 +815,14 @@ impl Browser {
         }
     }
 
-    /// Take out of a menu what a picker has no use for: tabs, and the settings.
+    /// Take out of a menu what a picker has no use for (tabs, and the settings), or what an
+    /// administrator's window doesn't do.
     pub(super) fn pick_prune(&self, entries: &mut Vec<Entry>) {
-        if self.pick.is_none() {
+        let (picker, admin) = (self.pick.is_some(), crate::util::admin_window());
+        if !picker && !admin {
             return;
         }
-        entries.retain(|e| !matches!(e, Entry::Item { cmd: Cmd::Files(act), .. } if no_use(*act)));
+        entries.retain(|e| !matches!(e, Entry::Item { cmd: Cmd::Files(act), .. } if (picker && no_use(*act)) || (admin && super::not_as_admin(*act))));
         // Lines either side of what went are one line now, and none starts or ends the menu.
         let mut last_was_line = true;
         entries.retain(|e| {
