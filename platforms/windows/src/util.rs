@@ -43,6 +43,50 @@ pub fn is_portable() -> bool {
         .is_some_and(|stem| stem.contains("portable"))
 }
 
+static ADMIN_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this is the window "Open as administrator" brings up, which is careful about what
+/// it starts.
+pub fn admin_window() -> bool {
+    ADMIN_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_admin_window() {
+    ADMIN_WINDOW.store(elevated(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process has an administrator's rights.
+pub fn elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let (mut out, mut len) = (TOKEN_ELEVATION::default(), 0);
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut out as *mut _ as *mut _), size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && out.TokenIsElevated != 0
+    })
+}
+
+/// A path as one argument on a command line. A path can't have a quote in it, but one that
+/// ends in a backslash (`C:\`) would take the closing quote for a letter: that's doubled.
+pub fn quoted(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let (quote, slash) = (b'"' as u16, b'\\' as u16);
+    let units: Vec<u16> = path.as_os_str().encode_wide().filter(|&u| u != quote).collect();
+    let ends = units.iter().rev().take_while(|&&u| u == slash).count();
+    let mut out = vec![quote];
+    out.extend(units);
+    out.extend(std::iter::repeat_n(slash, ends));
+    out.push(quote);
+    out
+}
+
 /// Where settings live. The portable copy keeps them in a "View settings" folder beside itself.
 pub fn settings_dir() -> PathBuf {
     if is_portable() {
@@ -222,5 +266,18 @@ pub fn taskbar_identity(hwnd: windows::Win32::Foundation::HWND, app: Taskbar, on
             }
             let _ = store.SetValue(&key(pid), &value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_one_argument_whatever_is_in_it() {
+        let quoted = |path: &str| String::from_utf16(&quoted(Path::new(path))).unwrap();
+        assert_eq!(quoted("C:\\a b\\it's & %PATH%"), "\"C:\\a b\\it's & %PATH%\"");
+        assert_eq!(quoted("C:\\"), "\"C:\\\\\"");
+        assert_eq!(quoted("C:\\x\" --files"), "\"C:\\x --files\"");
     }
 }

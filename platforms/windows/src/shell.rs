@@ -553,6 +553,32 @@ pub fn type_name(path: &Path) -> String {
     if ok == 0 { String::new() } else { crate::util::from_wide(&info.szTypeName) }
 }
 
+/// Start another View on this folder as an administrator, once Windows has asked. The error
+/// code if that came to nothing, `ERROR_CANCELLED` being a no; otherwise 0.
+pub fn run_as_admin(hwnd: HWND, dir: &Path) -> u32 {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+    let Ok(exe) = std::env::current_exe() else { return 2 };
+    let exe = Wide::path(&exe);
+    let args: Vec<u16> = "--admin ".encode_utf16().chain(crate::util::quoted(dir)).chain(Some(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // It's done by the time this returns, as the thread it's on ends then; and what goes
+        // wrong is said here, not in a box of Windows'.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd,
+        lpVerb: w!("runas"),
+        lpFile: exe.pcwstr(),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if ShellExecuteExW(&mut info).is_ok() { 0 } else { GetLastError().0.max(1) }
+    }
+}
+
 /// Open a file the way double-clicking it in Explorer would.
 pub fn open_default(path: &Path) {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
