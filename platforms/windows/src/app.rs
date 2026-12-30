@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::{GCS_RESULTSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -721,9 +722,15 @@ impl App {
                 None => return,
             },
         }
+        let new = find && field.text() != before;
+        self.set_bar(field, new);
+    }
+
+    /// Put `field` in the find or page box, and look for its text if that's `new`.
+    fn set_bar(&mut self, field: view_core::field::Field, new: bool) {
         let text = field.text();
         if let Some(peek) = &mut self.peek {
-            if let (true, true, Some(doc)) = (find, text != before, &mut peek.doc) {
+            if let (true, Some(doc)) = (new, &mut peek.doc) {
                 doc.find(&text);
             }
             if let Some(bar) = &mut peek.bar {
@@ -731,6 +738,21 @@ impl App {
             }
         }
         self.invalidate();
+    }
+
+    /// A word an input method, as for Japanese, has finished for the find box. Its keys don't say
+    /// what they typed, so `bar_key` never sees it. The page box takes only digits, and those
+    /// can come this way too.
+    fn bar_word(&mut self) {
+        let Some((find, mut field)) = self.peek.as_ref().filter(|p| p.edit.is_none()).and_then(|p| p.bar.as_ref()).map(|b| (b.kind == BarKind::Find, b.field.clone())) else { return };
+        let mut word = finished_word(self.hwnd);
+        if !find {
+            word.retain(|c| c.is_ascii_digit());
+        }
+        if !word.is_empty() {
+            field.insert(&word);
+            self.set_bar(field, find);
+        }
     }
 
     /// A press (or with `word`, a double-click) on text in View's own interface: start selecting
@@ -4734,6 +4756,10 @@ impl App {
                 self.bar_key(wp.0 as u16, lp.0);
                 Some(LRESULT(0))
             }
+            WM_IME_COMPOSITION if self.is_standalone() && lp.0 as u32 & GCS_RESULTSTR.0 != 0 => {
+                self.bar_word();
+                None
+            }
             crate::spacebar::WM_PEEK_COPY => {
                 self.run(Cmd::CopyText);
                 Some(LRESULT(0))
@@ -5232,6 +5258,21 @@ pub fn create(start: Start) -> Option<HWND> {
     }
     crate::filetypes::refresh_soon(app.settings.file_icons);
     Some(hwnd)
+}
+
+/// The word an input method has just finished in `hwnd`.
+fn finished_word(hwnd: HWND) -> String {
+    unsafe {
+        let input = ImmGetContext(hwnd);
+        if input.is_invalid() {
+            return String::new();
+        }
+        let bytes = ImmGetCompositionStringW(input, GCS_RESULTSTR, None, 0).max(0);
+        let mut word = vec![0u16; bytes as usize / 2];
+        let got = ImmGetCompositionStringW(input, GCS_RESULTSTR, Some(word.as_mut_ptr().cast()), bytes as u32).max(0);
+        let _ = ImmReleaseContext(hwnd, input);
+        String::from_utf16_lossy(&word[..word.len().min(got as usize / 2)])
+    }
 }
 
 /// Keys in the find box that edit or move rather than type.
