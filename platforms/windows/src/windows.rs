@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn main() {
     trace("start");
-    // `--admin <folder>`: the window "Open as administrator" brings up. Only ever a window of
+    // `--admin <folder> --back <folders> --forward <folders>`: the window "Open as administrator" brings up. Only ever a window of
     // its own on that folder: nothing is handed to or taken from the Views already open. Read
     // before the rest, which can't take a name that isn't proper text.
     let mut given = std::env::args_os().skip(1);
@@ -54,7 +54,7 @@ fn main() {
         util::set_admin_window();
         let _running = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\View.Running")) };
         let settings = view_core::settings::Settings::load(&util::settings_file());
-        std::process::exit(files::run(given.next().map(PathBuf::from), settings, files::begin_device()));
+        std::process::exit(files::run_admin(given, settings, files::begin_device()));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--quit") {

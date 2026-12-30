@@ -1088,6 +1088,84 @@ pub struct Browser {
 /// What's said of a folder this window hasn't the rights to list.
 const REFUSED: &str = "Only an administrator can open this folder.";
 
+/// Whether this is the folder Windows keeps on every drive for itself, shut to administrators
+/// too. It goes by the name: without their rights, Windows won't say who may open it.
+fn kept_by_windows(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = dir.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && matches!(parts.next(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("System Volume Information"))
+        && parts.next().is_none()
+}
+
+/// How many places each way the administrator's window is told of, and how long its command line
+/// may get with them.
+const CARRIED: usize = 20;
+const CARRIED_LEN: usize = 8000;
+
+/// The command line for the administrator's window: the folder, and where Back and Forward go
+/// from it, the nearest first.
+fn admin_args(dir: &Path, back: &[PathBuf], forward: &[PathBuf]) -> Vec<u16> {
+    let mut args: Vec<u16> = "--admin ".encode_utf16().chain(util::quoted(dir)).collect();
+    let mut room = CARRIED_LEN.saturating_sub(args.len());
+    for (which, places) in [(" --back", back), (" --forward", forward)] {
+        args.extend(which.encode_utf16());
+        for place in places.iter().rev().take(CARRIED) {
+            let place = util::quoted(place);
+            // Not on to the ones after it, which would leave a gap.
+            let Some(left) = room.checked_sub(place.len() + 1) else { break };
+            room = left;
+            args.push(b' ' as u16);
+            args.extend(place);
+        }
+    }
+    args
+}
+
+/// Where Back and Forward go, out of what `admin_args` put after the folder. Anything could have
+/// started this window: only what names a folder is taken, by its look alone. Nothing is
+/// opened or asked about until it's gone to.
+fn carried(args: impl Iterator<Item = std::ffi::OsString>) -> (Vec<Visit>, Vec<Visit>) {
+    let (mut back, mut forward) = (Vec::new(), Vec::new());
+    let mut into = None;
+    for arg in args.take(2 * CARRIED + 2) {
+        if arg == "--back" {
+            into = Some(&mut back);
+        } else if arg == "--forward" {
+            into = Some(&mut forward);
+        } else if let Some(places) = into.as_mut().filter(|places| places.len() < CARRIED) {
+            let dir = PathBuf::from(arg);
+            if names_a_folder(&dir) {
+                places.push(Visit { dir, focus: None, scroll: 0.0 });
+            }
+        }
+    }
+    back.reverse();
+    forward.reverse();
+    (back, forward)
+}
+
+/// Whether this could be a folder's full path, or is one of View's own places. Not a device or
+/// a pipe, and nothing that climbs back out of itself.
+fn names_a_folder(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if fileops::is_home(dir) || fileops::net(dir).is_some() {
+        return true;
+    }
+    let known = match dir.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+            Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => !share.eq_ignore_ascii_case("pipe") && !share.eq_ignore_ascii_case("mailslot"),
+            // A drive with no letter.
+            Prefix::Verbatim(name) => name.to_string_lossy().starts_with("Volume{"),
+            Prefix::DeviceNS(_) => false,
+        },
+        _ => false,
+    };
+    known && dir.has_root() && !dir.components().any(|part| part == Component::ParentDir)
+}
+
 /// Where a folder that's a link leads, however many links on. `None` if it isn't a link, or
 /// that can't be told. Windows blocks listing its own old ones, such as `C:\ProgramData\Documents`,
 /// for everyone, though not following them.
@@ -1144,7 +1222,8 @@ fn read_folder(dir: &Path, search: bool) -> Result<Vec<Item>, String> {
                 2 | 18 => Ok(Vec::new()),
                 // Being an administrator here is nothing to another computer.
                 5 if fileops::remote(dir) => Err("Windows won't let View open this folder.".to_string()),
-                5 if util::elevated() => Err("Not even an administrator can open this folder.".to_string()),
+                5 if kept_by_windows(dir) => Err("Only Windows itself can open this folder.".to_string()),
+                5 if util::elevated() || util::shut_to_admins(dir) => Err("Not even an administrator can open this folder.".to_string()),
                 5 => Err(REFUSED.to_string()),
                 3 | 53 | 67 => Err("This folder isn't there any more.".to_string()),
                 21 => Err("There's nothing in this drive.".to_string()),
@@ -1289,10 +1368,12 @@ impl Browser {
         if std::mem::replace(&mut self.admin_asked, true) {
             return;
         }
-        let (dir, hwnd) = (self.dir.clone(), self.hwnd.0 as isize);
+        let places = |visits: &[Visit]| visits.iter().map(|v| v.dir.clone()).collect::<Vec<_>>();
+        let args = admin_args(&self.dir, &places(&self.back), &places(&self.forward));
+        let hwnd = self.hwnd.0 as isize;
         let _ = std::thread::Builder::new().name("admin".into()).spawn(move || {
             let hwnd = HWND(hwnd as *mut _);
-            let code = shell::run_as_admin(hwnd, &dir);
+            let code = shell::run_as_admin(hwnd, args);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_ADMIN, WPARAM(code as usize), LPARAM(0));
             }
@@ -4595,7 +4676,14 @@ pub fn begin_device() -> Device {
 /// Open the browser on `start` (a folder, or a file to show in its folder) and run until it's
 /// closed. Returns the process's exit code.
 pub fn run(start: Option<PathBuf>, settings: Settings, device: Device) -> i32 {
-    open(start, settings, None, device)
+    open(start, settings, None, device, Default::default())
+}
+
+/// The window "Open as administrator" brings up, from what's after `--admin` on the command
+/// line (see `admin_args`).
+pub fn run_admin(mut args: impl Iterator<Item = std::ffi::OsString>, settings: Settings, device: Device) -> i32 {
+    let start = args.next().map(PathBuf::from);
+    open(start, settings, None, device, carried(args))
 }
 
 /// Stand in for another program's Open or Save dialog: what it wants is in `request`, and so
@@ -4611,10 +4699,10 @@ pub fn pick(request: &Path, mut settings: Settings) -> i32 {
     // A file named to begin with (the one a program turned down, asking again) is picked out.
     let named = Some(dir.join(&name)).filter(|file| req.mode == picking::Mode::Open && !name.is_empty() && file.is_file());
     let pick = picking::Pick::new(req, if named.is_some() { "" } else { &name });
-    open(Some(named.unwrap_or(dir)), settings, Some(Box::new(pick)), device)
+    open(Some(named.unwrap_or(dir)), settings, Some(Box::new(pick)), device, Default::default())
 }
 
-fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pick>>, device: Device) -> i32 {
+fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pick>>, device: Device, (back, forward): (Vec<Visit>, Vec<Visit>)) -> i32 {
     util::taskbar_process(util::Taskbar::Files);
     unsafe {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
@@ -4790,8 +4878,8 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
         error: None,
         generation: 0,
         listed: Arc::default(),
-        back: Vec::new(),
-        forward: Vec::new(),
+        back,
+        forward,
         select_after: None,
         scroll_after: None,
         rename_after: false,
@@ -4921,6 +5009,60 @@ fn open(start: Option<PathBuf>, settings: Settings, pick: Option<Box<picking::Pi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Windows makes of a command line's arguments.
+    fn split(line: &[u16]) -> Vec<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+        let line: Vec<u16> = "view.exe ".encode_utf16().chain(line.iter().copied()).chain([0]).collect();
+        let mut count = 0;
+        unsafe {
+            let args = windows::Win32::UI::Shell::CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+            let out = (1..count as usize).map(|i| std::ffi::OsString::from_wide((*args.add(i)).as_wide())).collect();
+            let _ = LocalFree(Some(HLOCAL(args as *mut _)));
+            out
+        }
+    }
+
+    #[test]
+    fn back_and_forward_carry_over_to_the_administrators_window() {
+        let paths = |places: &[&str]| places.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let dirs = |visits: Vec<Visit>| visits.into_iter().map(|v| v.dir).collect::<Vec<_>>();
+        let back = paths(&[fileops::HOME, "\\\\", "\\\\pc", "\\\\pc\\share\\a b", "C:\\", "C:\\it's & 100% [x]", "C:\\ends\\", "C:\\--forward"]);
+        let forward = paths(&["\\\\?\\C:\\dot.", "D:\\"]);
+        let mut args = split(&admin_args(Path::new("C:\\here\\"), &back, &forward)).into_iter();
+        assert_eq!((args.next().unwrap(), args.next().unwrap()), ("--admin".into(), "C:\\here\\".into()));
+        let (b, f) = carried(args);
+        assert_eq!((dirs(b), dirs(f)), (back, forward));
+
+        // Only so many, and only so long: the nearest are the ones kept.
+        let many: Vec<PathBuf> = (0..100).map(|i| PathBuf::from(format!("C:\\{i}"))).collect();
+        let (b, f) = carried(split(&admin_args(Path::new("C:\\"), &many, &many)).into_iter().skip(2));
+        assert_eq!((dirs(b), dirs(f)), (many[100 - CARRIED..].to_vec(), many[100 - CARRIED..].to_vec()));
+        let long: Vec<PathBuf> = (0..9).map(|i| PathBuf::from(format!("C:\\{i}{}", "x".repeat(2500)))).collect();
+        let args = admin_args(Path::new("C:\\"), &long, &long);
+        assert!(args.len() < CARRIED_LEN + 100);
+        assert_eq!(admin_args(&long[0].join("y".repeat(9000)), &long, &long).len(), 8 + 2 + 2504 + 1 + 9000 + 7 + 10);
+        assert_eq!(dirs(carried(split(&args).into_iter().skip(2)).0), long[6..].to_vec());
+    }
+
+    #[test]
+    fn only_folders_are_taken_from_the_command_line() {
+        let given = ["C:\\early", "--back", "", "notes", "C:", "C:here", "\\here", "C:\\a\\..\\b", "\\\\.\\pipe\\x", "\\\\pc\\PIPE\\x", "\\\\?\\GLOBALROOT\\x", "--quit", "https://x.y", "shell:startup", "C:\\good"];
+        let (back, forward) = carried(given.iter().map(std::ffi::OsString::from));
+        assert_eq!(back.iter().map(|v| v.dir.as_path()).collect::<Vec<_>>(), [Path::new("C:\\good")]);
+        assert!(forward.is_empty());
+        assert_eq!(carried((0..500).map(|_| "--back".into()).chain(["C:\\late".into()])).0.len(), 0);
+    }
+
+    #[test]
+    fn windows_own_folder_is_known_by_name() {
+        for yes in ["C:\\System Volume Information", "d:\\system volume information\\", "\\\\?\\C:\\System Volume Information"] {
+            assert!(kept_by_windows(Path::new(yes)), "{yes}");
+        }
+        for no in ["C:\\", "C:\\x\\System Volume Information", "C:\\System Volume Information\\x", "\\\\pc\\c\\System Volume Information"] {
+            assert!(!kept_by_windows(Path::new(no)), "{no}");
+        }
+    }
 
     #[test]
     fn a_link_is_followed_to_the_folder_it_leads_to() {

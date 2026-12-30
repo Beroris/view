@@ -715,14 +715,14 @@ pub fn type_name(path: &Path) -> String {
     if ok == 0 { String::new() } else { crate::util::from_wide(&info.szTypeName) }
 }
 
-/// Start another View on this folder as an administrator, once Windows has asked. The error
+/// Start another View with these arguments as an administrator, once Windows has asked. The error
 /// code if that came to nothing, `ERROR_CANCELLED` being a no; otherwise 0.
-pub fn run_as_admin(hwnd: HWND, dir: &Path) -> u32 {
+pub fn run_as_admin(hwnd: HWND, mut args: Vec<u16>) -> u32 {
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
     let Ok(exe) = std::env::current_exe() else { return 2 };
     let exe = Wide::path(&exe);
-    let args: Vec<u16> = "--admin ".encode_utf16().chain(crate::util::quoted(dir)).chain(Some(0)).collect();
+    args.push(0);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // It's done by the time this returns, as the thread it's on ends then; and what goes

@@ -73,6 +73,75 @@ pub fn elevated() -> bool {
     })
 }
 
+/// Whether this folder would refuse the user as an administrator too, going by its permissions.
+/// False wherever that can't be told for sure: they can't be read, they have conditions in them,
+/// or the user isn't one.
+pub fn shut_to_admins(dir: &Path) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    /// Closed when it's let go of.
+    struct Open(HANDLE);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    // A link's own permissions say nothing of the folder it leads to.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let ask = || unsafe {
+        let what = (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
+        // As long as permissions can be. In eights of bytes, for them to lie straight in memory.
+        let mut room = vec![0u64; 16 * 1024];
+        let rules = PSECURITY_DESCRIPTOR(room.as_mut_ptr() as *mut _);
+        let mut len = 0;
+        // Not by opening the folder, which takes more rights than reading its permissions does.
+        GetFileSecurityW(Wide::path(dir).pcwstr(), what, Some(rules), (room.len() * 8) as u32, &mut len).ok().ok()?;
+        let (mut there, mut defaulted, mut list) = (windows::core::BOOL(0), windows::core::BOOL(0), std::ptr::null_mut());
+        GetSecurityDescriptorDacl(rules, &mut there, &mut list, &mut defaulted).ok()?;
+        // Plain yeses and noes only (0 and 1). A rule with a condition can hang on things that
+        // aren't known here.
+        for i in 0..list.as_ref()?.AceCount as u32 {
+            let mut rule = std::ptr::null_mut();
+            GetAce(list, i, &mut rule).ok()?;
+            if (*(rule as *const ACE_HEADER)).AceType > 1 {
+                return None;
+            }
+        }
+
+        // An administrator's programs run without those rights until Windows has asked. What
+        // they'd be with them can be looked at, though not used.
+        let mut mine = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut mine).ok()?;
+        let mine = Open(mine);
+        let mut full = TOKEN_LINKED_TOKEN::default();
+        GetTokenInformation(mine.0, TokenLinkedToken, Some(&mut full as *mut _ as *mut _), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut len).ok()?;
+        let full = Open(full.LinkedToken);
+        let mut admins = [0u64; 9];
+        let sid = PSID(admins.as_mut_ptr() as *mut _);
+        let mut size = size_of_val(&admins) as u32;
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size).ok()?;
+        let mut is_admin = windows::core::BOOL(0);
+        CheckTokenMembership(Some(full.0), sid, &mut is_admin).ok()?;
+        if !is_admin.as_bool() {
+            return None;
+        }
+
+        let kinds = GENERIC_MAPPING { GenericRead: FILE_GENERIC_READ.0, GenericWrite: FILE_GENERIC_WRITE.0, GenericExecute: FILE_GENERIC_EXECUTE.0, GenericAll: FILE_ALL_ACCESS.0 };
+        let mut used = [0u64; 32];
+        let mut size = size_of_val(&used) as u32;
+        let (mut granted, mut yes) = (0, windows::core::BOOL(0));
+        AccessCheck(rules, full.0, FILE_LIST_DIRECTORY.0, &kinds, Some(used.as_mut_ptr() as *mut _), &mut size, &mut granted, &mut yes).ok()?;
+        Some(!yes.as_bool())
+    };
+    ask().unwrap_or(false)
+}
+
 /// A path as one argument on a command line. A path can't have a quote in it, but one that
 /// ends in a backslash (`C:\`) would take the closing quote for a letter: that's doubled.
 pub fn quoted(path: &Path) -> Vec<u16> {
