@@ -396,9 +396,16 @@ impl Services {
         let mut root = self.root.borrow_mut();
         if root.is_none() {
             let access = self.access.clone()?;
-            *root = Some(ComObject::new(Root { hwnd: self.shared.hwnd.get(), access, editor: RefCell::new(None) }));
+            *root = Some(ComObject::new(Root { hwnd: self.shared.hwnd.get(), access, editor: RefCell::new(None), away: Cell::new(false) }));
         }
         root.as_ref().map(|r| r.to_interface())
+    }
+
+    /// Whether screen readers that hold on to the editor from before still find it in the window.
+    pub fn set_away(&self, away: bool) {
+        if let Some(root) = self.root.borrow().as_ref() {
+            root.away.set(away);
+        }
     }
 
     /// Tell screen readers the keyboard is in the text now.
@@ -411,10 +418,15 @@ impl Services {
             let _ = unsafe { UiaRaiseAutomationEvent(&editor, UIA_AutomationFocusChangedEventId) };
         }
     }
+}
 
-    /// Tell screen readers the text isn't on the page any more. It gets a new provider if it's asked
-    /// for one again.
-    pub fn disconnect(&self) {
+impl Drop for Services {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.services.OnTxUIDeactivate();
+            let _ = self.services.OnTxInPlaceDeactivate();
+            let _ = KillTimer(Some(self.shared.hwnd.get()), BLINK);
+        }
         // The window's part and the editor's hold on to each other, and a screen reader may be
         // holding either.
         if let Some(root) = self.root.take() {
@@ -429,27 +441,22 @@ impl Services {
     }
 }
 
-impl Drop for Services {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.services.OnTxUIDeactivate();
-            let _ = self.services.OnTxInPlaceDeactivate();
-            let _ = KillTimer(Some(self.shared.hwnd.get()), BLINK);
-        }
-        self.disconnect();
-    }
-}
-
 /// The window, for screen readers: one thing in it, the editor.
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderWindowlessSite)]
 struct Root {
     hwnd: HWND,
     access: IRicheditWindowlessAccessibility,
     editor: RefCell<Option<IRawElementProviderFragment>>,
+    /// The editor is put aside, so there's nothing in the window. It isn't disconnected: Windows'
+    /// editor only ever has the one provider, which wouldn't work again.
+    away: Cell<bool>,
 }
 
 impl Root_Impl {
     fn editor(&self) -> Result<IRawElementProviderFragment> {
+        if self.away.get() {
+            return Err(Error::empty());
+        }
         if let Some(editor) = self.editor.borrow().as_ref() {
             return Ok(editor.clone());
         }
