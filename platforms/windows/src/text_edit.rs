@@ -535,6 +535,11 @@ impl App {
         let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
         let repeat = lp.0 & (1 << 30) != 0;
         let asking = self.dialog.is_some();
+        // Esc does one thing for each press. Held down, it would close the find bar and then leave,
+        // or ask about the changes and answer that itself.
+        if repeat && key == VK_ESCAPE {
+            return;
+        }
         if let Some(edit) = self.text_edit() {
             if repeat && edit.deaf == Some(key.0) && !asking {
                 return;
@@ -563,7 +568,23 @@ impl App {
             VK_DELETE if shift && !ctrl => Act::Cut,
             VK_F3 if shift => Act::Previous,
             VK_F3 => Act::Next,
-            VK_ESCAPE => Act::CloseBar,
+            VK_ESCAPE => {
+                let Some(edit) = self.text_edit() else { return };
+                let editor = edit.editor.clone();
+                if editor.is_composing() {
+                    // The input method's: it takes back the word that isn't finished.
+                    editor.pass(WM_KEYDOWN, wp, lp);
+                    return;
+                }
+                if edit.bar.is_some() {
+                    Act::CloseBar
+                } else if self.drag.is_some() || editor.held.get() || editor.thumb.get().is_some() {
+                    // The mouse is still down on the text or its scroll bar.
+                    return;
+                } else {
+                    Act::Done
+                }
+            }
             VK_W if command => return self.run(Cmd::Close),
             VK_F1 => return self.run(Cmd::About),
             _ => {

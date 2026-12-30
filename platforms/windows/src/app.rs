@@ -4440,6 +4440,8 @@ impl App {
         let page = self.client_size().1 * 0.85;
         let line = 48.0 * self.scale();
         let step = match key {
+            // Still held from leaving the text editor, or whatever else it closed.
+            VK_ESCAPE if lp & (1 << 30) != 0 => return,
             VK_ESCAPE => return self.run(Cmd::Close),
             // Enter opens it in something else, as the button does.
             VK_RETURN => return self.run(Cmd::OpenInView),
