@@ -84,6 +84,8 @@ pub struct EditBar {
     /// Typing goes in the bar, not the text.
     pub active: bool,
     pub case: bool,
+    /// A Chinese, Japanese or Korean word is being put together in the bar, so Esc is for that.
+    pub composing: bool,
 }
 
 /// How a file's text is coloured.
@@ -957,7 +959,8 @@ pub struct Editing {
     /// The text as it was last saved, as the editor counts it.
     pub saved: Vec<u16>,
     pub changed: bool,
-    /// A save failed, and the file isn't what it was: this text may be the only whole one.
+    /// The file isn't what it was, after a failed save or before this was recovered: this text may
+    /// be the only whole one, so it counts as unsaved whatever it says.
     pub adrift: bool,
     pub goal: Goal,
     pub after: After,

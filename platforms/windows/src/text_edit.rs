@@ -48,9 +48,14 @@ impl App {
         }
         let Some(path) = self.folder.current().map(|e| e.path.clone()) else { return };
         let Some(kind) = self.peek.as_mut().map(|p| *p.text.get_or_insert(view_core::kind::TextKind::Plain)) else { return };
+        // Set when the file can't be edited, so there's nothing whole to compare the text with.
+        let mut adrift = false;
         let mut draft = match (Draft::open(&path, MOST), &copy) {
             (Ok(draft), _) => draft,
-            (Err(_), Some(copy)) => Draft::recovered(copy),
+            (Err(_), Some(copy)) => {
+                adrift = true;
+                Draft::recovered(copy)
+            }
             (Err(why), None) => {
                 let body = match why {
                     ReadOnly::TooBig => format!("Files bigger than {} can be read here but not edited.", view_core::human_bytes(MOST)),
@@ -76,13 +81,13 @@ impl App {
             // Kept again as this window's own before the one it came from goes.
             keeper.keep(copy.text, &draft, Some(copy.owner));
         }
-        let changed = !editor.is(&saved);
+        let changed = adrift || !editor.is(&saved);
         self.leave_doc();
         self.ui.pick.clear();
         if let Some(peek) = &mut self.peek {
             peek.doc = None;
             peek.bar = None;
-            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, adrift: false, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
+            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, adrift, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
         }
         self.selection_changed();
         self.text_title();
@@ -431,7 +436,7 @@ impl App {
     fn open_edit_bar(&mut self, kind: EditBarKind) {
         let Some(edit) = self.text_edit() else { return };
         let picked = edit.editor.selected();
-        let mut bar = edit.bar.take().unwrap_or_else(|| EditBar { kind, fields: [Field::new(200), Field::new(1000)], scroll: [0.0; 2], at: 0, active: true, case: false });
+        let mut bar = edit.bar.take().unwrap_or_else(|| EditBar { kind, fields: [Field::new(200), Field::new(1000)], scroll: [0.0; 2], at: 0, active: true, case: false, composing: false });
         if (bar.kind == EditBarKind::Line) != (kind == EditBarKind::Line) {
             bar.fields[0] = Field::new(if kind == EditBarKind::Line { 9 } else { 200 });
         }
@@ -576,7 +581,10 @@ impl App {
                     editor.pass(WM_KEYDOWN, wp, lp);
                     return;
                 }
-                if edit.bar.is_some() {
+                if let Some(bar) = &edit.bar {
+                    if bar.active && bar.composing {
+                        return;
+                    }
                     Act::CloseBar
                 } else if self.drag.is_some() || editor.held.get() || editor.thumb.get().is_some() {
                     // The mouse is still down on the text or its scroll bar.
@@ -676,6 +684,13 @@ impl App {
                 done
             }
             WM_IME_SETCONTEXT..=WM_IME_KEYUP | WM_IME_STARTCOMPOSITION..=WM_IME_COMPOSITION | WM_INPUTLANGCHANGE if editor.has_focus() || editor.is_composing() => editor.pass(msg, wp, lp),
+            // The bar's: Windows puts the word together, and sends it as letters when it's finished.
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+                if let Some(bar) = self.text_edit().and_then(|e| e.bar.as_mut()) {
+                    bar.composing = bar.active && msg == WM_IME_STARTCOMPOSITION;
+                }
+                None
+            }
             WM_SETFOCUS => {
                 self.text_reload();
                 self.text_refocus();
@@ -685,6 +700,9 @@ impl App {
                 editor.set_focus(false);
                 if let Some(edit) = self.text_edit() {
                     edit.deaf = None;
+                    if let Some(bar) = &mut edit.bar {
+                        bar.composing = false;
+                    }
                 }
                 self.invalidate();
                 done
@@ -823,8 +841,14 @@ impl App {
             // why it's being held up, with a button to go on regardless.
             WM_QUERYENDSESSION => {
                 self.settle_text();
-                if !self.text_edit()?.changed {
-                    return Some(LRESULT(1));
+                let edit = self.text_edit()?;
+                if !edit.changed {
+                    if !matches!(edit.draft.on_disk(), OnDisk::Gone) {
+                        return Some(LRESULT(1));
+                    }
+                    // Nobody edited it, but the file was deleted: this is all there is of it.
+                    (edit.changed, edit.adrift) = (true, true);
+                    self.text_title();
                 }
                 self.keep_copy();
                 self.text_edit()?.keeper.finish();

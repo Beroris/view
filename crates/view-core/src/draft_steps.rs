@@ -19,6 +19,8 @@ pub enum Question {
     ChangedOnDisk,
     /// Saving a file that isn't there any more.
     Gone,
+    /// Leaving when the file isn't there any more, so the text here may be all there is of it.
+    LastCopy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,11 +37,14 @@ pub enum Step {
 }
 
 impl Goal {
-    /// The first step. `disk` is looked at only if something may be written.
+    /// The first step.
     pub fn begin(self, changed: bool, disk: impl FnOnce() -> OnDisk) -> Step {
         match self {
-            Goal::Leave if changed => Step::Ask(Question::Unsaved),
-            Goal::Leave => Step::Leave,
+            Goal::Leave => match disk() {
+                OnDisk::Gone => Step::Ask(Question::LastCopy),
+                _ if changed => Step::Ask(Question::Unsaved),
+                _ => Step::Leave,
+            },
             Goal::Save => match disk() {
                 // Another program's text is newer than the text here, which nobody has edited.
                 OnDisk::Same | OnDisk::Changed if !changed => Step::Stay,
@@ -52,14 +57,14 @@ impl Goal {
     pub fn answered(self, question: Question, button: Option<usize>, disk: impl FnOnce() -> OnDisk) -> Step {
         match (question, button) {
             (Question::Unsaved, Some(0)) => before_writing(disk()),
-            (Question::Unsaved, Some(1)) => Step::Leave,
+            (Question::Unsaved | Question::LastCopy, Some(1)) => Step::Leave,
             // Looked at once more: the question may have been up for hours.
             (Question::ChangedOnDisk, Some(0)) => match disk() {
                 OnDisk::Unreadable(e) => Step::Trouble(in_words(&e)),
                 OnDisk::Gone => Step::Ask(Question::Gone),
                 _ => Step::Write,
             },
-            (Question::Gone, Some(0)) => match disk() {
+            (Question::Gone | Question::LastCopy, Some(0)) => match disk() {
                 OnDisk::Unreadable(e) => Step::Trouble(in_words(&e)),
                 OnDisk::Changed => Step::Ask(Question::ChangedOnDisk),
                 _ => Step::Write,
@@ -83,7 +88,7 @@ impl Question {
         match self {
             Question::Unsaved => "Save your changes?",
             Question::ChangedOnDisk => "This file has changed",
-            Question::Gone => "This file is gone",
+            Question::Gone | Question::LastCopy => "This file is gone",
         }
     }
 
@@ -91,13 +96,13 @@ impl Question {
         match self {
             Question::Unsaved => format!("\u{201C}{name}\u{201D} has changes that aren't saved."),
             Question::ChangedOnDisk => format!("Another program has changed \u{201C}{name}\u{201D} since you opened it. If you save now, its changes are lost."),
-            Question::Gone => format!("\u{201C}{name}\u{201D} was deleted or moved since you opened it. Saving puts it back with your text."),
+            Question::Gone | Question::LastCopy => format!("\u{201C}{name}\u{201D} was deleted or moved since you opened it. Saving puts it back with your text."),
         }
     }
 
     pub fn buttons(self) -> &'static [&'static str] {
         match self {
-            Question::Unsaved => &["Save", "Don't save", "Cancel"],
+            Question::Unsaved | Question::LastCopy => &["Save", "Don't save", "Cancel"],
             Question::ChangedOnDisk => &["Save anyway", "Cancel"],
             Question::Gone => &["Save", "Cancel"],
         }
@@ -106,7 +111,7 @@ impl Question {
     /// The button Enter presses: never one that loses anything.
     pub fn default_button(self) -> usize {
         match self {
-            Question::Unsaved | Question::Gone => 0,
+            Question::Unsaved | Question::Gone | Question::LastCopy => 0,
             Question::ChangedOnDisk => 1,
         }
     }
@@ -122,16 +127,29 @@ mod tests {
 
     #[test]
     fn leaving_asks_only_when_something_would_be_lost() {
-        assert_eq!(Goal::Leave.begin(false, unread), Step::Leave);
-        assert_eq!(Goal::Leave.begin(true, unread), Step::Ask(Question::Unsaved));
+        for (disk, again) in [(OnDisk::Same, OnDisk::Same), (OnDisk::Changed, OnDisk::Changed)] {
+            assert_eq!(Goal::Leave.begin(false, || disk), Step::Leave);
+            assert_eq!(Goal::Leave.begin(true, || again), Step::Ask(Question::Unsaved));
+        }
         assert_eq!(Goal::Leave.answered(Question::Unsaved, Some(1), unread), Step::Leave);
         assert_eq!(Goal::Leave.answered(Question::Unsaved, Some(0), || OnDisk::Same), Step::Write);
     }
 
     #[test]
+    fn leaving_a_deleted_file_asks_even_if_nobody_edited_it() {
+        for changed in [false, true] {
+            assert_eq!(Goal::Leave.begin(changed, || OnDisk::Gone), Step::Ask(Question::LastCopy));
+        }
+        assert_eq!(Goal::Leave.answered(Question::LastCopy, Some(0), || OnDisk::Gone), Step::Write);
+        assert_eq!(Goal::Leave.answered(Question::LastCopy, Some(1), unread), Step::Leave);
+        // Another file was put there while the question was up.
+        assert_eq!(Goal::Leave.answered(Question::LastCopy, Some(0), || OnDisk::Changed), Step::Ask(Question::ChangedOnDisk));
+    }
+
+    #[test]
     fn cancel_and_esc_always_go_back_to_the_text() {
         for goal in [Goal::Save, Goal::Leave] {
-            for q in [Question::Unsaved, Question::ChangedOnDisk, Question::Gone] {
+            for q in [Question::Unsaved, Question::ChangedOnDisk, Question::Gone, Question::LastCopy] {
                 assert_eq!(goal.answered(q, None, unread), Step::Stay);
                 let cancel = q.buttons().iter().position(|b| *b == "Cancel");
                 assert!(cancel.is_some());
@@ -164,7 +182,9 @@ mod tests {
     fn a_file_that_cant_be_looked_at_isnt_written() {
         let locked = || OnDisk::Unreadable(std::io::Error::other("in use"));
         assert_eq!(Goal::Save.begin(true, locked), Step::Trouble("in use".into()));
-        for q in [Question::Unsaved, Question::ChangedOnDisk, Question::Gone] {
+        assert_eq!(Goal::Leave.begin(true, locked), Step::Ask(Question::Unsaved));
+        assert_eq!(Goal::Leave.begin(false, locked), Step::Leave);
+        for q in [Question::Unsaved, Question::ChangedOnDisk, Question::Gone, Question::LastCopy] {
             assert_eq!(Goal::Leave.answered(q, Some(0), locked), Step::Trouble("in use".into()));
         }
     }

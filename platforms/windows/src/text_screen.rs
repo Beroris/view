@@ -162,7 +162,7 @@ fn top(app: &mut App, gpu: &mut Gpu, cw: f32, changed: bool, editor: &crate::edi
 
 fn bar(app: &mut App, gpu: &mut Gpu, cw: f32, floor: f32, editor: &crate::editing::TextEditor) {
     app.ui.edit_fields = [None, None];
-    let Some(EditBar { kind, fields, scroll, at, active, case }) = app.peek.as_ref().and_then(|k| k.edit.as_ref()).and_then(|e| e.bar.as_ref()) else { return };
+    let Some(EditBar { kind, fields, scroll, at, active, case, .. }) = app.peek.as_ref().and_then(|k| k.edit.as_ref()).and_then(|e| e.bar.as_ref()) else { return };
     let (kind, fields, mut scroll, at, active, case) = (*kind, fields.clone(), *scroll, *at, *active, *case);
     let (p, s) = (app.palette, app.scale());
     let cx = Ctx { text: &app.text, s };
