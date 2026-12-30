@@ -411,15 +411,10 @@ impl Services {
             let _ = unsafe { UiaRaiseAutomationEvent(&editor, UIA_AutomationFocusChangedEventId) };
         }
     }
-}
 
-impl Drop for Services {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.services.OnTxUIDeactivate();
-            let _ = self.services.OnTxInPlaceDeactivate();
-            let _ = KillTimer(Some(self.shared.hwnd.get()), BLINK);
-        }
+    /// Tell screen readers the text isn't on the page any more. It gets a new provider if it's asked
+    /// for one again.
+    pub fn disconnect(&self) {
         // The window's part and the editor's hold on to each other, and a screen reader may be
         // holding either.
         if let Some(root) = self.root.take() {
@@ -431,6 +426,17 @@ impl Drop for Services {
                 let _ = UiaDisconnectProvider(&root.to_interface::<IRawElementProviderSimple>());
             }
         }
+    }
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.services.OnTxUIDeactivate();
+            let _ = self.services.OnTxInPlaceDeactivate();
+            let _ = KillTimer(Some(self.shared.hwnd.get()), BLINK);
+        }
+        self.disconnect();
     }
 }
 

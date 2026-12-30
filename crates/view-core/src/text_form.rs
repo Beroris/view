@@ -119,6 +119,10 @@ impl Decoded {
         if self.endings.is_none() && first.is_none() {
             return encode(now, self.form);
         }
+        // All the way back: just as it was, with no matching to get wrong.
+        if let Some(first) = first.filter(|f| f.text == now && self.text != now) {
+            return first.save(now);
+        }
         let lines: Vec<&str> = now.split('\n').collect();
         let endings_from = |old: &Decoded| -> Vec<Option<LineEnding>> {
             let was: Vec<&str> = old.text.split('\n').collect();
@@ -134,10 +138,18 @@ impl Decoded {
             }
         }
         let mut out = String::with_capacity(now.len() + lines.len());
+        let mut last = None;
         for (i, line) in lines.iter().enumerate() {
             out.push_str(line);
             if i + 1 < lines.len() {
-                out.push_str(endings[i].unwrap_or(self.form.line_ending).as_str());
+                let mut ending = endings[i].unwrap_or(self.form.line_ending);
+                // A blank line's LF straight after a CR would be read as one CRLF, and the line
+                // would be gone.
+                if line.is_empty() && last == Some(LineEnding::Cr) && ending == LineEnding::Lf {
+                    ending = LineEnding::Cr;
+                }
+                out.push_str(ending.as_str());
+                last = Some(ending);
             }
         }
         encode_as_is(&out, self.form).map_err(|c| unencodable(now, c))
@@ -431,6 +443,42 @@ mod tests {
         round_trip("caf\u{e9} \u{1F389}\r\n".as_bytes());
         round_trip(b"");
         round_trip(b"no ending at all");
+    }
+
+    #[test]
+    fn a_blank_line_after_a_cr_isnt_lost() {
+        let was = decode(b"a\rz\nq\nend");
+        for now in ["a\n\nz\nq\nend", "a\n\n\n\nz\nq\nend", "a\n\n"] {
+            assert_eq!(decode(&was.save(now).unwrap()).text, now);
+        }
+        // The same with an ending from before an earlier save.
+        let first = decode(b"a\nold\rlabel\nz\nend");
+        let saved = first.again(&first.save("a\nz\nend").unwrap());
+        let now = "a\nnew\n\nz\nend";
+        assert_eq!(decode(&saved.save_after(Some(&first), now).unwrap()).text, now);
+    }
+
+    #[test]
+    fn whatever_is_saved_reads_back_the_same() {
+        // Every short run of edits: any mix of endings, then any lines, saved twice over.
+        let mut seed = 7u32;
+        let mut pick = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for _ in 0..20_000 {
+            let bytes: String = (0..pick(6)).map(|_| format!("{}{}", ["", "a", "b", "c"][pick(4) as usize], ["\r", "\n", "\r\n"][pick(3) as usize])).collect();
+            let first = decode(bytes.as_bytes());
+            let mut saved = first.clone();
+            for _ in 0..2 {
+                let now: Vec<&str> = (0..pick(7)).map(|_| ["", "a", "b", "c", "d"][pick(5) as usize]).collect();
+                let now = now.join("\n");
+                let new = saved.save_after(Some(&first), &now).unwrap();
+                assert_eq!(decode(&new).text, now, "{bytes:?}");
+                saved = saved.again(&new);
+            }
+            assert_eq!(saved.save_after(Some(&first), &first.text).unwrap(), bytes.as_bytes());
+        }
     }
 
     #[test]

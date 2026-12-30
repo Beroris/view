@@ -600,6 +600,7 @@ impl TextEditor {
         }
         self.end_step();
         self.untold.set(false);
+        self.services.disconnect();
         self.is(saved)
     }
 

@@ -225,11 +225,11 @@ mod tests {
     #[test]
     fn undoing_past_a_save_brings_back_each_lines_own_ending() {
         let bytes = b"a\r\nb\nc\r\nd\r\ne";
-        // A line taken out, all but one, and all of them.
-        for less in ["a\nc\nd\ne", "b", ""] {
+        // A line taken out, all but one, all of them, and one made two and then one again.
+        for less in [&["a\nc\nd\ne"][..], &["b"], &[""], &["a\nB\nx\nc\nd\ne", "a\nB\nc\nd\ne"]] {
             let path = file("undone", bytes);
             let mut draft = Draft::open(&path, 100).unwrap();
-            for now in [less, "a\nb\nc\nd\ne"] {
+            for &now in less.iter().chain(&["a\nb\nc\nd\ne"]) {
                 let new = draft.bytes(now).unwrap();
                 std::fs::write(&path, &new).unwrap();
                 assert!(draft.written(&new));
