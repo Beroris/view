@@ -67,11 +67,20 @@ impl App {
         };
         let (w, h) = self.client_size();
         let s = self.scale();
+        let share = self.peek.as_ref().and_then(|p| p.doc.as_ref()).and_then(|d| d.place()).map_or(0.0, |p| p.0);
+        // Edited before, and the file is as it was left: carry on, with what can be undone. If
+        // another program has written to it since, undo would bring back words from before that.
+        let rested = self.peek.as_mut().and_then(|p| p.rested.take());
+        if let Some(edit) = rested.filter(|r| copy.is_none() && r.draft.goes_on_from(&draft)) {
+            edit.editor.set_wrap(self.settings.text_wrap);
+            edit.editor.place(&self.text, &self.palette, s, ui::text_area(w, h, s, None));
+            edit.editor.scroll_to_share(share);
+            return self.show_text_edit(edit);
+        }
         let text = &draft.saved().text;
         let Some(editor) = TextEditor::new(self.hwnd, &self.text, &self.palette, s, ui::text_area(w, h, s, None), text, Look::of(kind, text), self.settings.text_wrap) else {
             return self.show_dialog(ui::Dialog::notice("View can't edit this file", "It has characters that wouldn't come back the way they are. You can still read it here."));
         };
-        let share = self.peek.as_ref().and_then(|p| p.doc.as_ref()).and_then(|d| d.place()).map_or(0.0, |p| p.0);
         editor.scroll_to_share(share);
         let mut keeper = Keeper::new(recovery_folder(), path.to_string_lossy().into_owned(), saving::this_process());
         let saved = editor.units();
@@ -82,17 +91,22 @@ impl App {
             keeper.keep(copy.text, &draft, Some(copy.owner));
         }
         let changed = adrift || !editor.is(&saved);
+        self.show_text_edit(Editing { editor: Rc::new(editor), draft, saved, changed, adrift, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
+    }
+
+    fn show_text_edit(&mut self, edit: Editing) {
+        let readonly = std::fs::metadata(edit.draft.path()).is_ok_and(|m| m.permissions().readonly());
         self.leave_doc();
         self.ui.pick.clear();
         if let Some(peek) = &mut self.peek {
             peek.doc = None;
             peek.bar = None;
-            peek.edit = Some(Editing { editor: Rc::new(editor), draft, saved, changed, adrift, goal: Goal::Save, after: After::Read, keeper, keep_soon: false, told: false, bar: None, high: None, deaf: None });
+            peek.edit = Some(edit);
         }
         self.selection_changed();
         self.text_title();
         self.text_refocus();
-        if std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
+        if readonly {
             self.say_for("This file is read-only, so changes to it can't be saved", Duration::from_secs(4));
         }
     }
@@ -139,7 +153,15 @@ impl App {
         edit.keeper.forget();
         edit.editor.set_focus(false);
         let share = edit.editor.share();
-        drop(edit);
+        if after == After::Read && edit.editor.rest(&edit.saved) {
+            // This waits for the recovery copy to be gone.
+            edit.keeper = Keeper::new(recovery_folder(), edit.draft.path().to_string_lossy().into_owned(), saving::this_process());
+            (edit.changed, edit.adrift, edit.keep_soon, edit.told) = (false, false, false, false);
+            (edit.bar, edit.high, edit.deaf) = (None, None, None);
+            peek.rested = Some(edit);
+        } else {
+            drop(edit);
+        }
         self.drag = None;
         self.ui.hover = None;
         if after == After::Close {
@@ -252,6 +274,7 @@ impl App {
             return false;
         }
         edit.saved = edit.editor.units();
+        edit.editor.end_step();
         (edit.changed, edit.adrift) = (false, false);
         self.drop_copy();
         self.text_title();

@@ -577,6 +577,32 @@ impl TextEditor {
         self.reveal(false);
     }
 
+    /// End the step that's being typed, so undo stops here: at what was just saved.
+    pub fn end_step(&self) {
+        self.send(EM_STOPGROUPTYPING, 0, 0);
+    }
+
+    /// Put the editor aside, holding `saved`, for editing the same file again with all there is
+    /// to undo. Text that wasn't to be saved goes as one more step, so undo brings that back too.
+    /// False if it doesn't hold `saved` exactly.
+    pub fn rest(&self, saved: &[u16]) -> bool {
+        self.set_focus(false);
+        let _ = unsafe { KillTimer(Some(self.shared.hwnd.get()), RECOLOUR) };
+        self.composing.set(false);
+        self.held.set(false);
+        self.thumb.set(None);
+        self.end_find();
+        // Losing the keyboard ends a word that was being put together, which may change it.
+        self.shared.changed.set(true);
+        self.take_in();
+        if !self.is(saved) {
+            self.insert_all(&to_text(saved));
+        }
+        self.end_step();
+        self.untold.set(false);
+        self.is(saved)
+    }
+
     pub fn set_wrap(&self, on: bool) {
         self.services.set_bit(TXTBIT_WORDWRAP, on);
         self.reveal(true);
@@ -1115,6 +1141,47 @@ mod tests {
         ed.select_all();
         assert!(!ed.sync(), "selecting changes nothing");
         assert!(ed.load("new") && !ed.sync(), "read from the file again");
+        drop(ed);
+        let _ = unsafe { DestroyWindow(window) };
+    }
+
+    #[test]
+    fn undo_reaches_back_past_a_save_and_past_leaving() {
+        let (ed, text, window) = editor("one");
+        let (palette, area) = (crate::theme::palette(&Default::default()), rect(0.0, 0.0, 800.0, 600.0));
+        let kind = |s: &str| s.bytes().for_each(|b| { ed.pass(WM_CHAR, WPARAM(b as usize), LPARAM(1)); });
+        let undo = |redo: bool| { ed.undo(redo); ed.sync(); ed.text() };
+        ed.select((3, 3));
+        kind("ab");
+        ed.sync();
+        // Saved, and typed on.
+        let saved = ed.units();
+        ed.end_step();
+        kind("cd");
+        ed.sync();
+        assert_eq!(undo(false), "oneab", "back to what was saved, and no further");
+        assert!(ed.is(&saved));
+        assert_eq!(undo(false), "one");
+        assert!(!ed.is(&saved));
+        assert_eq!(undo(true), "oneab");
+        // Left, and come back to at another size.
+        assert!(ed.rest(&saved) && !ed.sync() && !ed.has_focus());
+        ed.place(&text, &palette, 1.5, area);
+        ed.set_wrap(false);
+        assert!(ed.is(&saved) && ed.can_undo());
+        assert_eq!(undo(false), "one");
+        assert_eq!(undo(true), "oneab");
+        // Left without saving: the file's text again, and what was typed is a step back.
+        kind("x");
+        ed.sync();
+        assert!(ed.rest(&saved) && ed.is(&saved));
+        assert_eq!(undo(false), "oneabx");
+        assert_eq!(undo(true), "oneab");
+        // Left in the middle of a word from an input method.
+        ed.pass(WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(ed.rest(&saved) && !ed.is_composing());
+        // Read again after another program changed it: nothing to undo onto the new words.
+        assert!(ed.load("theirs") && !ed.can_undo() && !ed.can_redo());
         drop(ed);
         let _ = unsafe { DestroyWindow(window) };
     }

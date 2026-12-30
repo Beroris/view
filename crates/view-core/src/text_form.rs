@@ -109,16 +109,35 @@ impl Decoded {
     /// In a file that mixes line endings, every line that can be matched with one it had keeps
     /// that one's. New lines get the ending most of the file has.
     pub fn save(&self, now: &str) -> Result<Vec<u8>, Unencodable> {
-        let Some(endings) = &self.endings else { return encode(now, self.form) };
-        let was: Vec<&str> = self.text.split('\n').collect();
+        self.save_after(None, now)
+    }
+
+    /// The same, for a file that has been saved since it was read as `first`. A line that was
+    /// taken out and saved, and is back by an undo, gets the ending it had then.
+    pub fn save_after(&self, first: Option<&Decoded>, now: &str) -> Result<Vec<u8>, Unencodable> {
+        let first = first.filter(|f| f.endings.is_some());
+        if self.endings.is_none() && first.is_none() {
+            return encode(now, self.form);
+        }
         let lines: Vec<&str> = now.split('\n').collect();
-        let mut from = vec![None; lines.len()];
-        match_lines(&was, &lines, 0, 0, &mut from, 0);
+        let endings_from = |old: &Decoded| -> Vec<Option<LineEnding>> {
+            let was: Vec<&str> = old.text.split('\n').collect();
+            let mut from = vec![None; lines.len()];
+            match_lines(&was, &lines, 0, 0, &mut from, 0);
+            // The last line has no ending of its own.
+            from.into_iter().map(|w| w.filter(|w| w + 1 < was.len()).and_then(|w| old.endings.as_ref().map_or(Some(old.form.line_ending), |e| e.get(w).copied()))).collect()
+        };
+        let mut endings = endings_from(self);
+        if let Some(first) = first.filter(|_| endings.iter().rev().skip(1).any(Option::is_none)) {
+            for (ending, then) in endings.iter_mut().zip(endings_from(first)) {
+                *ending = ending.or(then);
+            }
+        }
         let mut out = String::with_capacity(now.len() + lines.len());
         for (i, line) in lines.iter().enumerate() {
             out.push_str(line);
             if i + 1 < lines.len() {
-                out.push_str(from[i].and_then(|w| endings.get(w)).unwrap_or(&self.form.line_ending).as_str());
+                out.push_str(endings[i].unwrap_or(self.form.line_ending).as_str());
             }
         }
         encode_as_is(&out, self.form).map_err(|c| unencodable(now, c))

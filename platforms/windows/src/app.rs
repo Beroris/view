@@ -390,6 +390,9 @@ pub struct Peek {
     pub text: Option<view_core::kind::TextKind>,
     /// The file is being edited, in a window of its own. `doc` is put away meanwhile.
     pub edit: Option<crate::editing::Editing>,
+    /// The editor of the file that's showing, from when it was last edited, so that what was done
+    /// then can still be undone. It goes when another file is shown.
+    pub rested: Option<crate::editing::Editing>,
     /// Where its middle was dragged to, on screen, while it stays open; the next file shows
     /// there too. Forgotten when it closes.
     moved: Option<(i32, i32)>,
@@ -3804,6 +3807,7 @@ impl App {
             peek.model = None;
             peek.bar = None;
             peek.font = None;
+            peek.rested.take_if(|r| r.draft.path() != path);
         }
         self.dialog = None;
         self.ui.hover = None;
@@ -4197,6 +4201,7 @@ impl App {
         if let Some(peek) = &mut self.peek {
             peek.card = None;
             peek.doc = None;
+            peek.rested = None;
             peek.model = None;
             peek.pending = false;
             peek.bar = None;
@@ -5093,6 +5098,7 @@ pub fn create(start: Start) -> Option<HWND> {
             bar: None,
             text: None,
             edit: None,
+            rested: None,
             moved: None,
             mode: if start.standalone { PeekMode::Window } else { PeekMode::Popup },
             font: None,

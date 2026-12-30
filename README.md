@@ -91,6 +91,7 @@ If a codec is missing, View says which extension to install instead of failing q
 | G | All files in the folder as a grid |
 | E | Edit a photo (crop, straighten, light and colour) or a text file, or trim a video |
 | Ctrl+S, Ctrl+F, Ctrl+H, Ctrl+G (editing text) | Save, find, replace, go to a line |
+| Ctrl+Z, Ctrl+Y (editing text) | Undo and redo, also past a save and after leaving editing, while the file stays open |
 | Esc (editing text) | Close the find bar, then leave editing as Done does, asking first about unsaved changes |
 | > / < (video) | Faster / slower |
 | Ctrl+O | Open a file |

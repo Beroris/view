@@ -43,6 +43,9 @@ impl Stamp {
 pub struct Draft {
     path: PathBuf,
     saved: Decoded,
+    /// The file as it was opened, if it mixed line endings: undo can bring back a line that was
+    /// saved without.
+    first: Option<Decoded>,
     /// None when it isn't known, and then the file is read again to compare.
     stamp: Option<Stamp>,
     /// Which bytes of the file the text was made from. A recovered text keeps the mark it had.
@@ -77,14 +80,15 @@ impl Draft {
         if !saved.can_edit() || saved.save(&saved.text).ok().as_deref() != Some(&bytes[..]) {
             return Err(ReadOnly::NotPlainText);
         }
-        Ok(Draft { path: path.to_path_buf(), saved, stamp, mark: hash(bytes), outdated: false })
+        let first = saved.endings.is_some().then(|| saved.clone());
+        Ok(Draft { path: path.to_path_buf(), saved, first, stamp, mark: hash(bytes), outdated: false })
     }
 
     /// For recovered text whose file can't be edited as it is now, such as one that was only
     /// half written when the PC stopped. Saving over it asks first.
     pub fn recovered(copy: &crate::recovery::Copy) -> Draft {
         let saved = Decoded { text: String::new(), form: copy.form, endings: None, looks_binary: false, lossy: false };
-        Draft { path: PathBuf::from(&copy.path), saved, stamp: None, mark: copy.was, outdated: true }
+        Draft { path: PathBuf::from(&copy.path), saved, first: None, stamp: None, mark: copy.was, outdated: true }
     }
 
     pub fn path(&self) -> &Path {
@@ -114,7 +118,14 @@ impl Draft {
 
     /// The bytes to write once the text has become `now`.
     pub fn bytes(&self, now: &str) -> Result<Vec<u8>, Unencodable> {
-        self.saved.save(now)
+        self.saved.save_after(self.first.as_ref(), now)
+    }
+
+    /// Whether the file is still, byte for byte, what this was made from or last saved. `fresh`
+    /// is the same file, read just now. Then what could be undone here still can be.
+    pub fn goes_on_from(&self, fresh: &Draft) -> bool {
+        // Its size and time could be the same with other words in it, so not by those alone.
+        self.path == fresh.path && self.mark == fresh.mark && matches!(self.on_disk(), OnDisk::Same)
     }
 
     /// Whether another program has written to the file or deleted it. To ask before every save.
@@ -208,6 +219,43 @@ mod tests {
             assert!(!draft.is_changed(now));
             assert!(matches!(draft.on_disk(), OnDisk::Same));
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn undoing_past_a_save_brings_back_each_lines_own_ending() {
+        let bytes = b"a\r\nb\nc\r\nd\r\ne";
+        // A line taken out, all but one, and all of them.
+        for less in ["a\nc\nd\ne", "b", ""] {
+            let path = file("undone", bytes);
+            let mut draft = Draft::open(&path, 100).unwrap();
+            for now in [less, "a\nb\nc\nd\ne"] {
+                let new = draft.bytes(now).unwrap();
+                std::fs::write(&path, &new).unwrap();
+                assert!(draft.written(&new));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{less:?}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn undo_goes_on_only_from_the_same_file() {
+        let path = file("goes-on", b"caf\xe9\r\n");
+        let mut draft = Draft::open(&path, 100).unwrap();
+        assert!(draft.goes_on_from(&Draft::open(&path, 100).unwrap()));
+        // Saved without its accent, the file passes for UTF-8. It's still the same one, and what
+        // undo brings back is written as it was.
+        let bytes = draft.bytes("cafe\n").unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(draft.written(&bytes));
+        assert!(draft.goes_on_from(&Draft::open(&path, 100).unwrap()));
+        assert_eq!(draft.bytes("caf\u{e9}\n").unwrap(), b"caf\xe9\r\n");
+        // Other words at the same length and the same time.
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, b"CAFE\r\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert!(!draft.goes_on_from(&Draft::open(&path, 100).unwrap()));
         std::fs::remove_file(path).unwrap();
     }
 
