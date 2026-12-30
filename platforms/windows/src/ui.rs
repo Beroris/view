@@ -960,6 +960,7 @@ fn find_bar(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
     app.ui.targets.push((area, Hit::Field));
     let hint = if kind == BarKind::Find { "Find in this file" } else { "" };
     let drawn = text_box(&cx, gpu, &p, area, &field, scroll, hint, true);
+    drawn.place_typing(app.hwnd);
     if let Some(bar) = app.peek.as_mut().and_then(|k| k.bar.as_mut()) {
         bar.scroll = drawn.scroll;
     }
@@ -977,6 +978,31 @@ struct TextBox {
     scroll: f32,
     /// How wide the part that shows is.
     width: f32,
+    /// Where the next letter goes, and how tall letters are.
+    next: (f32, f32),
+    size: f32,
+}
+
+impl TextBox {
+    /// Have an input method, as for Japanese, show the word it's putting together where the next
+    /// letter goes. Without this it's in the corner of the screen.
+    fn place_typing(&self, hwnd: windows::Win32::Foundation::HWND) {
+        use windows::Win32::Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW};
+        use windows::Win32::UI::Input::Ime::{CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionFontW, ImmSetCompositionWindow};
+        let place = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: windows::Win32::Foundation::POINT { x: self.next.0.round() as i32, y: self.next.1.round() as i32 }, ..Default::default() };
+        let mut font = LOGFONTW { lfHeight: -(self.size.round() as i32), lfWeight: 500, lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        for (to, from) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *to = from;
+        }
+        unsafe {
+            let input = ImmGetContext(hwnd);
+            if !input.is_invalid() {
+                let _ = ImmSetCompositionFontW(input, &font);
+                let _ = ImmSetCompositionWindow(input, &place);
+                let _ = ImmReleaseContext(hwnd, input);
+            }
+        }
+    }
 }
 
 /// A box to type in: the text, scrolled sideways to keep the caret in it, with the selection
@@ -1028,7 +1054,8 @@ fn text_box(cx: &Ctx, gpu: &Gpu, p: &Palette, area: D2D_RECT_F, field: &view_cor
         gpu.fill(rect((ox + caret).round().min(area.right - cx.px(2.0)), area.top + (h - caret_h) / 2.0, cx.px(1.5).max(1.0), caret_h), p.accent.d2d(1.0));
     }
     gpu.unclip();
-    TextBox { layout: layout.map(|l| (l, ox)), scroll, width: (full - scroll).clamp(0.0, room) }
+    let next = ((ox + caret).min(area.right - cx.px(2.0)), oy);
+    TextBox { layout: layout.map(|l| (l, ox)), scroll, width: (full - scroll).clamp(0.0, room), next, size: cx.px(13.0) }
 }
 
 /// A file that isn't a picture: the shell's thumbnail or icon, its name and a few facts.

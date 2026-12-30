@@ -227,6 +227,9 @@ fn bar(app: &mut App, gpu: &mut Gpu, cw: f32, floor: f32, editor: &crate::editin
     let area = rect(left, r.top, (right - left).max(cx.px(20.0)), row);
     let hint = if kind == EditBarKind::Line { "" } else { "Find in this file" };
     let drawn = text_box(&cx, gpu, &p, area, &fields[0], scroll[0], hint, active && at == 0);
+    if active && at == 0 {
+        drawn.place_typing(app.hwnd);
+    }
     (boxes[0], scroll[0]) = (drawn.layout, drawn.scroll);
     targets.push((area, Hit::EditField(0)));
 
@@ -245,6 +248,9 @@ fn bar(app: &mut App, gpu: &mut Gpu, cw: f32, floor: f32, editor: &crate::editin
         }
         let area = rect(left, y, (right - gap - left).max(cx.px(20.0)), row);
         let drawn = text_box(&cx, gpu, &p, area, &fields[1], scroll[1], "Replace with", active && at == 1);
+        if active && at == 1 {
+            drawn.place_typing(app.hwnd);
+        }
         (boxes[1], scroll[1]) = (drawn.layout, drawn.scroll);
         targets.push((area, Hit::EditField(1)));
     }
