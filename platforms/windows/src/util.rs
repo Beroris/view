@@ -43,6 +43,119 @@ pub fn is_portable() -> bool {
         .is_some_and(|stem| stem.contains("portable"))
 }
 
+static ADMIN_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this is the window "Open as administrator" brings up, which is careful about what
+/// it starts.
+pub fn admin_window() -> bool {
+    ADMIN_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_admin_window() {
+    ADMIN_WINDOW.store(elevated(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process has an administrator's rights.
+pub fn elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let (mut out, mut len) = (TOKEN_ELEVATION::default(), 0);
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut out as *mut _ as *mut _), size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && out.TokenIsElevated != 0
+    })
+}
+
+/// Whether this folder would refuse the user as an administrator too, going by its permissions.
+/// False wherever that can't be told for sure: they can't be read, they have conditions in them,
+/// or the user isn't one.
+pub fn shut_to_admins(dir: &Path) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    /// Closed when it's let go of.
+    struct Open(HANDLE);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    // A link's own permissions say nothing of the folder it leads to.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let ask = || unsafe {
+        let what = (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
+        // As long as permissions can be. In eights of bytes, for them to lie straight in memory.
+        let mut room = vec![0u64; 16 * 1024];
+        let rules = PSECURITY_DESCRIPTOR(room.as_mut_ptr() as *mut _);
+        let mut len = 0;
+        // Not by opening the folder, which takes more rights than reading its permissions does.
+        GetFileSecurityW(Wide::path(dir).pcwstr(), what, Some(rules), (room.len() * 8) as u32, &mut len).ok().ok()?;
+        let (mut there, mut defaulted, mut list) = (windows::core::BOOL(0), windows::core::BOOL(0), std::ptr::null_mut());
+        GetSecurityDescriptorDacl(rules, &mut there, &mut list, &mut defaulted).ok()?;
+        // Plain yeses and noes only (0 and 1). A rule with a condition can hang on things that
+        // aren't known here.
+        for i in 0..list.as_ref()?.AceCount as u32 {
+            let mut rule = std::ptr::null_mut();
+            GetAce(list, i, &mut rule).ok()?;
+            if (*(rule as *const ACE_HEADER)).AceType > 1 {
+                return None;
+            }
+        }
+
+        // An administrator's programs run without those rights until Windows has asked. What
+        // they'd be with them can be looked at, though not used.
+        let mut mine = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut mine).ok()?;
+        let mine = Open(mine);
+        let mut full = TOKEN_LINKED_TOKEN::default();
+        GetTokenInformation(mine.0, TokenLinkedToken, Some(&mut full as *mut _ as *mut _), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut len).ok()?;
+        let full = Open(full.LinkedToken);
+        let mut admins = [0u64; 9];
+        let sid = PSID(admins.as_mut_ptr() as *mut _);
+        let mut size = size_of_val(&admins) as u32;
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size).ok()?;
+        let mut is_admin = windows::core::BOOL(0);
+        CheckTokenMembership(Some(full.0), sid, &mut is_admin).ok()?;
+        if !is_admin.as_bool() {
+            return None;
+        }
+
+        let kinds = GENERIC_MAPPING { GenericRead: FILE_GENERIC_READ.0, GenericWrite: FILE_GENERIC_WRITE.0, GenericExecute: FILE_GENERIC_EXECUTE.0, GenericAll: FILE_ALL_ACCESS.0 };
+        let mut used = [0u64; 32];
+        let mut size = size_of_val(&used) as u32;
+        let (mut granted, mut yes) = (0, windows::core::BOOL(0));
+        AccessCheck(rules, full.0, FILE_LIST_DIRECTORY.0, &kinds, Some(used.as_mut_ptr() as *mut _), &mut size, &mut granted, &mut yes).ok()?;
+        Some(!yes.as_bool())
+    };
+    ask().unwrap_or(false)
+}
+
+/// A path as one argument on a command line. A path can't have a quote in it, but one that
+/// ends in a backslash (`C:\`) would take the closing quote for a letter: that's doubled.
+pub fn quoted(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let (quote, slash) = (b'"' as u16, b'\\' as u16);
+    let units: Vec<u16> = path.as_os_str().encode_wide().filter(|&u| u != quote).collect();
+    let ends = units.iter().rev().take_while(|&&u| u == slash).count();
+    let mut out = vec![quote];
+    out.extend(units);
+    out.extend(std::iter::repeat_n(slash, ends));
+    out.push(quote);
+    out
+}
+
 /// Where settings live. The portable copy keeps them in a "View settings" folder beside itself.
 pub fn settings_dir() -> PathBuf {
     if is_portable() {
@@ -222,5 +335,18 @@ pub fn taskbar_identity(hwnd: windows::Win32::Foundation::HWND, app: Taskbar, on
             }
             let _ = store.SetValue(&key(pid), &value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_one_argument_whatever_is_in_it() {
+        let quoted = |path: &str| String::from_utf16(&quoted(Path::new(path))).unwrap();
+        assert_eq!(quoted("C:\\a b\\it's & %PATH%"), "\"C:\\a b\\it's & %PATH%\"");
+        assert_eq!(quoted("C:\\"), "\"C:\\\\\"");
+        assert_eq!(quoted("C:\\x\" --files"), "\"C:\\x --files\"");
     }
 }

@@ -742,6 +742,8 @@ pub fn quick_disk(path: &Path) -> bool {
 /// Whether a folder is on another computer, where reading the whole of it is slow.
 pub fn remote(path: &Path) -> bool {
     let text = path.to_string_lossy();
+    // The long form of a path on this computer starts the way a network one does.
+    let text = text.strip_prefix("\\\\?\\").filter(|rest| !rest.starts_with("UNC\\")).unwrap_or(&text);
     if text.starts_with("\\\\") {
         return true;
     }

@@ -112,6 +112,6 @@ mod tests {
     #[test]
     fn junk_is_none() {
         assert_eq!(description(&[1, 2, 3]), None);
-        assert_eq!(description(&vec![0xFF; 200]), None);
+        assert_eq!(description(&[0xFF; 200]), None);
     }
 }

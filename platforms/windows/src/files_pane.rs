@@ -155,6 +155,10 @@ impl Browser {
 
     /// Space: the preview window comes up with the selected file, or goes if it's up.
     pub(super) fn peek_toggle(&mut self) {
+        // The preview is a process that would have this window's rights.
+        if util::admin_window() {
+            return self.say("There's no preview in an administrator's window");
+        }
         let coming = self.peek_coming();
         match &self.peeked {
             Some(_) if crate::spacebar::peek_visible_for(self.hwnd) => {

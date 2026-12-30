@@ -105,7 +105,7 @@ fn parse(html: &str) -> Vec<Node> {
         // Script and style hold text that isn't markup: skip to where they end.
         if matches!(tag.as_str(), "script" | "style" | "textarea" | "title") {
             let lower_end = format!("</{tag}");
-            let found = html[i..].as_bytes().windows(lower_end.len()).position(|w| w.eq_ignore_ascii_case(lower_end.as_bytes()));
+            let found = html.as_bytes()[i..].windows(lower_end.len()).position(|w| w.eq_ignore_ascii_case(lower_end.as_bytes()));
             i = match found {
                 Some(n) => html[i + n..].find('>').map_or(html.len(), |m| i + n + m + 1),
                 None => html.len(),
