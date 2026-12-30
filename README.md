@@ -140,7 +140,7 @@ Measured on the release build on Windows 11, with a 2560×1440 monitor and a Rad
 
 | | |
 |---|---|
-| Download | 10 MB single exe, no runtime needed |
+| Download | 12 MB single exe, no runtime needed |
 | Open a 12 MP JPEG, from double-click to picture on screen | 80 ms |
 | Open a 48 MP JPEG | 190 ms |
 | Next image in a folder of 1600×1000 JPEGs | ready before you press the key; 9 ms each to prefetch |
