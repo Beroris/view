@@ -72,6 +72,7 @@ impl App {
         // another program has written to it since, undo would bring back words from before that.
         let rested = self.peek.as_mut().and_then(|p| p.rested.take());
         if let Some(edit) = rested.filter(|r| copy.is_none() && r.draft.goes_on_from(&draft)) {
+            edit.editor.resume();
             edit.editor.set_wrap(self.settings.text_wrap);
             edit.editor.place(&self.text, &self.palette, s, ui::text_area(w, h, s, None));
             edit.editor.scroll_to_share(share);

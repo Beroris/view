@@ -441,8 +441,9 @@ impl Drop for Services {
     }
 }
 
-/// The window, for screen readers: one thing in it, the editor.
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderWindowlessSite)]
+/// The window, for screen readers: one thing in it, the editor. Not agile, so a question from another
+/// thread is answered on the window's own, where the editor is.
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderWindowlessSite, Agile = false)]
 struct Root {
     hwnd: HWND,
     access: IRicheditWindowlessAccessibility,

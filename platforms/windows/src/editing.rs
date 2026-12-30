@@ -282,7 +282,6 @@ impl TextEditor {
     }
 
     pub fn provider(&self) -> Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple> {
-        self.services.set_away(false);
         self.services.provider()
     }
 
@@ -309,7 +308,6 @@ impl TextEditor {
         // View draws the selection. The control shows its own again each time it gets the keyboard.
         self.send(EM_HIDESELECTION, 1, 0);
         if on {
-            self.services.set_away(false);
             self.services.focused();
         } else {
             let _ = unsafe { KillTimer(Some(self.shared.hwnd.get()), BLINK) };
@@ -604,6 +602,11 @@ impl TextEditor {
         self.untold.set(false);
         self.services.set_away(true);
         self.is(saved)
+    }
+
+    /// Take the editor up again after `rest`, whether or not the window has the keyboard.
+    pub fn resume(&self) {
+        self.services.set_away(false);
     }
 
     pub fn set_wrap(&self, on: bool) {
