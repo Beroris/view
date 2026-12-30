@@ -21,6 +21,9 @@ use windows_numerics::Matrix3x2;
 #[path = "screens.rs"]
 mod screens;
 pub use screens::{GridLayout, grid_layout};
+#[path = "text_screen.rs"]
+mod text_screen;
+pub use text_screen::text_area;
 
 const FADE: Duration = Duration::from_millis(160);
 /// How long the volume slider takes to slide out.
@@ -102,6 +105,8 @@ pub enum Hit {
     Modal,
     /// The text in the preview's find or page box.
     Field,
+    /// The text in the editing bar's boxes: what to find (0) and what to put instead (1).
+    EditField(u8),
     /// A thumbnail in the filmstrip or the grid, by its place in the folder.
     Thumb(u32),
     /// The filmstrip, between its thumbnails.
@@ -172,6 +177,8 @@ pub struct State {
     pub pick: crate::pick::Picker,
     /// The find box's text as last drawn, and where, for clicks in it.
     field: Option<(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>,
+    /// The same for the editing bar's boxes.
+    edit_fields: [Option<(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>; 2],
     /// Everything answers the mouse, faded or not: the grid and the editor have nothing to
     /// fade away for.
     pub solid: bool,
@@ -228,6 +235,7 @@ impl State {
             modal: false,
             pick: crate::pick::Picker::default(),
             field: None,
+            edit_fields: [None, None],
             solid: false,
             edit_frame: None,
             sliders: [None; 5],
@@ -443,7 +451,7 @@ impl State {
             Hit::Minimize => Some(Cmd::Minimize),
             Hit::Maximize => Some(Cmd::Maximize),
             Hit::CloseWindow => Some(Cmd::Close),
-            Hit::Panel | Hit::Toolbar | Hit::Seek | Hit::Volume | Hit::DialogButton(_) | Hit::DialogCheck | Hit::Modal | Hit::Field | Hit::Thumb(_) | Hit::Strip | Hit::Slider(_) | Hit::Title | Hit::Trim(_) => None,
+            Hit::Panel | Hit::Toolbar | Hit::Seek | Hit::Volume | Hit::DialogButton(_) | Hit::DialogCheck | Hit::Modal | Hit::Field | Hit::EditField(_) | Hit::Thumb(_) | Hit::Strip | Hit::Slider(_) | Hit::Title | Hit::Trim(_) => None,
         }
     }
 
@@ -468,11 +476,11 @@ impl State {
 
     /// Where in the find box's text a point across it is, in UTF-16 units.
     pub fn field_position(&self, x: f32) -> Option<u32> {
-        let (layout, ox) = self.field.as_ref()?;
-        let (mut trailing, mut inside) = (windows::core::BOOL(0), windows::core::BOOL(0));
-        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-        unsafe { layout.HitTestPoint(x - ox, 1.0, &mut trailing, &mut inside, &mut m) }.ok()?;
-        Some(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
+        position_in(self.field.as_ref()?, x)
+    }
+
+    pub fn edit_field_position(&self, i: u8, x: f32) -> Option<u32> {
+        position_in(self.edit_fields.get(i as usize)?.as_ref()?, x)
     }
 
     /// Whether interface text that can be selected is under a point, where nothing else is.
@@ -484,6 +492,13 @@ impl State {
         let view = self.panel.map_or(0.0, |r| r.bottom - r.top);
         self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, (self.panel_content - view).max(0.0));
     }
+}
+
+fn position_in((layout, ox): &(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32), x: f32) -> Option<u32> {
+    let (mut trailing, mut inside) = (windows::core::BOOL(0), windows::core::BOOL(0));
+    let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+    unsafe { layout.HitTestPoint(x - ox, 1.0, &mut trailing, &mut inside, &mut m) }.ok()?;
+    Some(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
 }
 
 /// The room kept under the video for the trimming controls, in DIPs.
@@ -634,6 +649,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
     app.ui.panel = None;
     app.ui.solid = false;
     app.ui.edit_frame = None;
+    if app.editing_text() {
+        return text_screen::edit_text(app, gpu, cw, ch);
+    }
     let alpha = app.ui.alpha();
     let has_card = app.peek.as_ref().is_some_and(|k| k.card.is_some());
     let has_doc = app.peek.as_ref().is_some_and(|k| k.doc.is_some());
@@ -741,6 +759,9 @@ fn draw_peek_body(app: &mut App, gpu: &mut Gpu) {
         if model_ready {
             items.extend(MODEL_TOOLS);
             items.push(Item::Gap);
+        }
+        if app.can_edit_text() {
+            items.push(Item::Button(Cmd::Edit, '\u{E70F}', false));
         }
         items.extend([Item::Button(Cmd::OpenInView, '\u{E7AC}', false), Item::Button(Cmd::Reveal, '\u{ED25}', false), Item::Gap, Item::Button(Cmd::Info, '\u{E946}', false)]);
         floor = button_bar(app, gpu, &items, cw, ch, alpha) - (6.0 * s).round();
@@ -935,10 +956,60 @@ fn find_bar(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
         left += lw + gap;
     }
     let room = (right - gap - sw - left).max(cx.px(20.0));
-    // The text box: the text, scrolled sideways to keep the caret in it, with the selection
-    // under it. A click or a drag in it places the caret or selects.
     let area = rect(left, r.top, room, h);
     app.ui.targets.push((area, Hit::Field));
+    let hint = if kind == BarKind::Find { "Find in this file" } else { "" };
+    let drawn = text_box(&cx, gpu, &p, area, &field, scroll, hint, true);
+    drawn.place_typing(app.hwnd);
+    if let Some(bar) = app.peek.as_mut().and_then(|k| k.bar.as_mut()) {
+        bar.scroll = drawn.scroll;
+    }
+    app.ui.field = drawn.layout;
+    let tw = drawn.width;
+    if !status.is_empty() {
+        let x = if kind == BarKind::Page { (left + tw + gap).min(right - gap - sw + gap) } else { right - sw };
+        label(&cx, gpu, &status, rect(x, r.top, sw, h), 12.0, 500, Align::Left, p.dim, 1.0);
+    }
+}
+
+struct TextBox {
+    /// The text as drawn, and where, for clicks in it.
+    layout: Option<(windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>,
+    scroll: f32,
+    /// How wide the part that shows is.
+    width: f32,
+    /// Where the next letter goes, and how tall letters are.
+    next: (f32, f32),
+    size: f32,
+}
+
+impl TextBox {
+    /// Have an input method, as for Japanese, show the word it's putting together where the next
+    /// letter goes. Without this it's in the corner of the screen.
+    fn place_typing(&self, hwnd: windows::Win32::Foundation::HWND) {
+        use windows::Win32::Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW};
+        use windows::Win32::UI::Input::Ime::{CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionFontW, ImmSetCompositionWindow};
+        let place = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: windows::Win32::Foundation::POINT { x: self.next.0.round() as i32, y: self.next.1.round() as i32 }, ..Default::default() };
+        let mut font = LOGFONTW { lfHeight: -(self.size.round() as i32), lfWeight: 500, lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        for (to, from) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *to = from;
+        }
+        unsafe {
+            let input = ImmGetContext(hwnd);
+            if !input.is_invalid() {
+                let _ = ImmSetCompositionFontW(input, &font);
+                let _ = ImmSetCompositionWindow(input, &place);
+                let _ = ImmReleaseContext(hwnd, input);
+            }
+        }
+    }
+}
+
+/// A box to type in: the text, scrolled sideways to keep the caret in it, with the selection
+/// under it. The caret and selection show while it's `active`: while typing goes there.
+fn text_box(cx: &Ctx, gpu: &Gpu, p: &Palette, area: D2D_RECT_F, field: &view_core::field::Field, scroll: f32, hint: &str, active: bool) -> TextBox {
+    let typed = field.text();
+    let (left, room, h) = (area.left, area.right - area.left, area.bottom - area.top);
     let layout = cx.text.format(cx.px(13.0), 500, Align::Left, false).and_then(|f| cx.text.layout(&typed, &f, 100_000.0, h));
     let (full, th) = layout.as_ref().map_or((0.0, 0.0), Text::size);
     let at = |units: u32| {
@@ -961,40 +1032,30 @@ fn find_bar(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
         scroll = caret;
     }
     scroll = scroll.clamp(0.0, (full - room + edge).max(0.0));
-    if let Some(bar) = app.peek.as_mut().and_then(|k| k.bar.as_mut()) {
-        bar.scroll = scroll;
-    }
-    let (ox, oy) = (left - scroll, (r.top + (h - th) / 2.0).round());
-    let tw = (full - scroll).clamp(0.0, room);
+    let (ox, oy) = (left - scroll, (area.top + (h - th) / 2.0).round());
     gpu.clip(area);
     match &layout {
         _ if typed.is_empty() => {
-            let hint = if kind == BarKind::Find { "Find in this file" } else { "" };
-            label(&cx, gpu, hint, area, 13.0, 500, Align::Left, p.dim, 0.7);
+            label(cx, gpu, hint, area, 13.0, 500, Align::Left, p.dim, 0.7);
         }
         Some(l) => {
-            if field.has_selection() {
+            if active && field.has_selection() {
                 let (a, b) = field.range();
                 for m in crate::doc::range_rects(l, field.units(a), field.units(b)) {
-                    gpu.fill(rect(ox + m.left, oy + m.top, m.width, m.height), highlight(&p));
+                    gpu.fill(rect(ox + m.left, oy + m.top, m.width, m.height), highlight(p));
                 }
             }
             gpu.text(l, ox, oy, p.text.d2d(1.0));
         }
         None => {}
     }
-    if !field.has_selection() {
+    if active && !field.has_selection() {
         let caret_h = cx.px(18.0);
-        gpu.fill(rect((ox + caret).round().min(area.right - cx.px(2.0)), r.top + (h - caret_h) / 2.0, cx.px(1.5).max(1.0), caret_h), p.accent.d2d(1.0));
+        gpu.fill(rect((ox + caret).round().min(area.right - cx.px(2.0)), area.top + (h - caret_h) / 2.0, cx.px(1.5).max(1.0), caret_h), p.accent.d2d(1.0));
     }
     gpu.unclip();
-    if let Some(l) = layout {
-        app.ui.field = Some((l, ox));
-    }
-    if !status.is_empty() {
-        let x = if kind == BarKind::Page { (left + tw + gap).min(right - gap - sw + gap) } else { right - sw };
-        label(&cx, gpu, &status, rect(x, r.top, sw, h), 12.0, 500, Align::Left, p.dim, 1.0);
-    }
+    let next = ((ox + caret).min(area.right - cx.px(2.0)), oy);
+    TextBox { layout: layout.map(|l| (l, ox)), scroll, width: (full - scroll).clamp(0.0, room), next, size: cx.px(13.0) }
 }
 
 /// A file that isn't a picture: the shell's thumbnail or icon, its name and a few facts.
@@ -1041,6 +1102,10 @@ pub enum Ask {
     Delete(std::path::PathBuf),
     /// Leave the editor, losing what's been changed?
     Discard,
+    /// Edited text that isn't saved, or a file that changed meanwhile.
+    Text(view_core::draft_steps::Question),
+    /// Text left unsaved when View stopped: bring it back?
+    Recover(Box<view_core::recovery::Copy>),
     /// Just telling: one button to close it.
     Notice,
 }
@@ -1053,7 +1118,7 @@ pub struct Dialog {
     pub body: String,
     /// A tick box under the text, and whether it's ticked.
     pub check: Option<(&'static str, bool)>,
-    /// The first is the default, drawn in the accent colour.
+    /// The first is the default, drawn in the accent colour, unless it would lose something.
     pub buttons: Vec<&'static str>,
     /// The button Enter presses.
     pub focus: usize,
@@ -1119,6 +1184,7 @@ fn dialog(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
     }
 
     // Buttons from the right: the default (first) furthest right, as Windows places OK.
+    let main = if let Ask::Text(question) = &d.ask { question.default_button() } else { 0 };
     let mut x = x0 + width - pad;
     for (i, text) in d.buttons.iter().enumerate() {
         let w = (measure(&cx, text, 13.0, 500) + cx.px(32.0)).max(cx.px(88.0)).round();
@@ -1127,7 +1193,7 @@ fn dialog(app: &mut App, gpu: &mut Gpu, cw: f32, ch: f32) {
         let hit = Hit::DialogButton(i as u8);
         let hovered = app.ui.hover == Some(hit);
         let pressed = app.ui.pressed == Some(hit);
-        if i == 0 {
+        if i == main {
             let a = if pressed { 0.8 } else if hovered { 0.9 } else { 1.0 };
             gpu.fill_round(r, button_h / 2.0, p.accent.d2d(a));
             label(&cx, gpu, text, r, 13.0, 500, Align::Center, p.accent.ink(), 1.0);

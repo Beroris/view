@@ -1891,7 +1891,7 @@ struct Laid {
 }
 
 /// Colours for code, after GitHub's.
-fn syntax(token: Token, dark: bool) -> Rgb {
+pub fn syntax(token: Token, dark: bool) -> Rgb {
     use Token::*;
     if dark {
         match token {

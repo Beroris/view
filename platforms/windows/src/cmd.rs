@@ -1,5 +1,6 @@
 //! Everything the user can ask View to do, from a key, a button or the menu.
 
+use crate::editing::Act;
 use crate::model::Preset;
 use view_core::folder::SortKey;
 use view_core::settings::{Backdrop, FileIcons, PeekMode, Theme, Toolbar, Transparency, Wheel};
@@ -143,6 +144,8 @@ pub enum Cmd {
     ModelUp(Option<view_core::mesh::Axis>),
     /// Something the file browser does: its menus are View's own, and hand back one of these.
     Files(crate::files::Act),
+    /// Something done to the text file being edited.
+    Text(crate::editing::Act),
 }
 
 /// The speeds videos and songs can play at.
@@ -171,6 +174,19 @@ impl Cmd {
             Cmd::RotateCcw => "Rotate left  ·  Shift+R",
             Cmd::ZoomIn => "Zoom in  ·  +",
             Cmd::ZoomOut => "Zoom out  ·  −",
+            Cmd::Text(act) => match act {
+                Act::Undo => "Undo  ·  Ctrl+Z",
+                Act::Redo => "Redo  ·  Ctrl+Y",
+                Act::Find => "Find and replace  ·  Ctrl+F, Ctrl+H",
+                Act::Next => "Next  ·  F3",
+                Act::Previous => "Previous  ·  Shift+F3",
+                Act::Case => "Match capitals",
+                Act::Line => "Go to line  ·  Ctrl+G",
+                Act::Wrap => "Wrap long lines",
+                Act::Save => "Save  ·  Ctrl+S",
+                Act::Done => "Back to reading",
+                _ => return None,
+            },
             Cmd::ModelView(None) => "Next view: front, right, top, left, home  ·  V",
             Cmd::ModelUp(None) => "Up axis: Z, Y, X  ·  U",
             Cmd::ModelShading(None) => "Shading: solid, edges, wireframe  ·  W",

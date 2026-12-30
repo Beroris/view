@@ -39,6 +39,8 @@ The viewer opens when you open a file, from View or from anywhere else in Window
 - **Delete to the Recycle Bin**, with a confirmation you can turn off. It moves on to the next picture, and an Undo button (or Ctrl+Z) puts the file straight back.
 - **Filmstrip and grid.** A strip of thumbnails above the toolbar shows where you are in the folder; click one to jump to it, or scroll over it to flip through. Press G for every file in the folder as a grid of thumbnails: arrow keys or the mouse to pick, Enter to open, + and − (or Ctrl and the wheel) for bigger or smaller thumbnails.
 - **Edit photos.** Press E to crop (free, or to the original shape, square, 4:3, 3:2 or 16:9), turn, straighten, and change brightness, contrast, saturation and warmth. Save writes over a JPEG or PNG, with Undo there if you change your mind; Save a copy writes `Photo (edited).jpg` beside the original instead.
+- **Edit text files.** Open a text file, code, Markdown, JSON or CSV in a window of its own and press E, or click the pencil. You can undo and redo, find and replace (Replace all undoes in one step), go to a line, and wrap long lines or let them run on. Ctrl+S saves with the encoding and line endings the file had, and leaves a missing last newline missing. The new text goes into a second file that then takes the old one's place, so a full disk or a power cut doesn't cost you the file you had. In a folder where View can't make a second file, or on a drive that won't swap the two, it writes over the file itself, after it puts your text in the recovery folder described below. If another program has changed or deleted the file, View asks before it saves, and it asks before it closes on changes you haven't saved. In a file that mixes line endings, the lines you leave alone keep theirs, except where a large change to repeated lines leaves View unable to tell which is which. Files over 10 MB, and files with parts that aren't plain text, can't be edited, and View says so when you press E.
+- **Unsaved text is kept.** While you edit, View writes a copy of unsaved text to `%APPDATA%\View\recovery` (`View settings\recovery` in the portable version) a few seconds after you type. If View or the PC stops, opening the file again offers to bring the text back. View deletes the copy when you save or choose "Don't save". The copies are plain, unencrypted text. One whose file you never open again stays in that folder until you delete it.
 - **Trim and split videos.** Press E on a video, or click the scissors, and drag the two handles to keep just the part you want, or press I and O to start and end where it's playing. Press S (or Split) to cut the video in two where it's playing, as often as you like; click a part to pick it, then press Delete to take it out and the bar closes up over the gap, or remove just that part's sound so the picture plays on silent. Ctrl+Z undoes a step and Ctrl+Y does it again. The bar shows the sound in a lane of its own, so you can see what's silent, and the time reads where you are in the video as it'll be saved, out of how long it'll be. Splits can be dragged to move them. The picture is copied across as it is, never re-encoded, so it's quick and loses nothing; the catch is that a piece of video can only start on a key frame, so the start, and the split after a deleted part, snap back to the nearest one. Works with H.264 and HEVC videos (most phone and camera ones), and saves over an MP4 or MOV, with Undo, or as a copy.
 - **Drag a photo out** into an email, a chat or another folder: hold Ctrl and drag, or just drag when the whole picture fits on screen in full screen. **Set as desktop background** is in the menu.
 - **Information panel.** Press I, or click the file's name at the top of any window. Size, format, colour space, bit depth, frames, file dates, and the camera's details: camera, lens, exposure, aperture, ISO, focal length, flash, white balance and location. Drag across any of it, or double-click a word, to select it and copy it with Ctrl+C. The same goes for messages, dialogs and the Space preview's file cards.
@@ -87,7 +89,10 @@ If a codec is missing, View says which extension to install instead of failing q
 | Delete | Move to the Recycle Bin |
 | Ctrl+Z | Put back the last file deleted |
 | G | All files in the folder as a grid |
-| E | Edit a photo (crop, straighten, light and colour) or trim a video |
+| E | Edit a photo (crop, straighten, light and colour) or a text file, or trim a video |
+| Ctrl+S, Ctrl+F, Ctrl+H, Ctrl+G (editing text) | Save, find, replace, go to a line |
+| Ctrl+Z, Ctrl+Y (editing text) | Undo and redo, also past a save and after leaving editing, while the file stays open |
+| Esc (editing text) | Close the find bar, then leave editing as Done does, asking first about unsaved changes |
 | > / < (video) | Faster / slower |
 | Ctrl+O | Open a file |
 | Ctrl+E | Show in its folder |
@@ -135,7 +140,7 @@ Measured on the release build on Windows 11, with a 2560×1440 monitor and a Rad
 
 | | |
 |---|---|
-| Download | 10 MB single exe, no runtime needed |
+| Download | 12 MB single exe, no runtime needed |
 | Open a 12 MP JPEG, from double-click to picture on screen | 80 ms |
 | Open a 48 MP JPEG | 190 ms |
 | Next image in a folder of 1600×1000 JPEGs | ready before you press the key; 9 ms each to prefetch |

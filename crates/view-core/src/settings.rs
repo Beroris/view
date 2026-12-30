@@ -383,6 +383,8 @@ pub struct Settings {
     pub sort_descending: bool,
     /// Go from the last image round to the first.
     pub wrap: bool,
+    /// Wrap long lines while editing text.
+    pub text_wrap: bool,
     pub wheel: Wheel,
     pub toolbar: Toolbar,
     /// Enlarge images smaller than the window to fill it when fitting.
@@ -428,6 +430,7 @@ impl Default for Settings {
             sort: SortKey::Name,
             sort_descending: false,
             wrap: true,
+            text_wrap: true,
             wheel: Wheel::Zoom,
             toolbar: Toolbar::Auto,
             upscale_small: false,
