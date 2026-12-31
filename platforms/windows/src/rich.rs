@@ -10,7 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::SAFEARRAY;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
@@ -311,7 +311,7 @@ impl Services {
     pub fn new(shared: Rc<Shared>) -> Result<Services> {
         type Create = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
         unsafe {
-            let dll = LoadLibraryW(w!("msftedit.dll"))?;
+            let dll = crate::system::load_library(w!("msftedit.dll"))?;
             let host_id = id(dll, s!("IID_ITextHost"), 0x13E670F4_1A5A_11CF_ABEB_00AA00B65EA1);
             let host2_id = id(dll, s!("IID_ITextHost2"), 0x13E670F5_1A5A_11CF_ABEB_00AA00B65EA1);
             let services2_id = id(dll, s!("IID_ITextServices2"), 0x8D33F741_CF58_11CE_A89D_00AA006CADC5);

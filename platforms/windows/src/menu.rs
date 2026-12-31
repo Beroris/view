@@ -7,7 +7,7 @@ use crate::cmd::Cmd;
 use crate::popup::{Entry, Mark};
 use view_core::folder::SortKey;
 use view_core::settings::{Backdrop, FileIcons, PeekMode, Theme, Toolbar, Transparency, Wheel};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::core::{PCSTR, w};
 
 /// Ask Windows to draw this process's own menus (the window menu from Alt+Space) dark or light.
@@ -15,7 +15,7 @@ use windows::core::{PCSTR, w};
 /// and Notepad use, and it's absent before Windows 10 1903, in which case they stay light.
 pub fn set_dark(dark: bool) {
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(lib) = crate::system::load_library(w!("uxtheme.dll")) else { return };
         // SetPreferredAppMode is ordinal 135, FlushMenuThemes 136.
         if let Some(f) = GetProcAddress(lib, PCSTR(135 as *const u8)) {
             let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);

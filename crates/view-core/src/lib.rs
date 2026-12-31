@@ -12,6 +12,7 @@
 //! - [`metadata`]: EXIF and ICC details for the information panel.
 //! - [`settings`]: the user's choices, as JSON.
 //! - [`resume`]: where videos were left off.
+//! - [`mp4`]: how many sound and subtitle tracks a video has.
 //! - [`jump`]: finding a folder from part of its name.
 //! - [`rename`]: new names for several files at once.
 //! - [`kind`]: whether a file is a picture, a video, a song, a PDF or text.
@@ -43,6 +44,7 @@ pub mod kind;
 pub mod markdown;
 pub mod mesh;
 pub mod metadata;
+pub mod mp4;
 pub mod natural;
 pub mod orient;
 pub mod pdftext;

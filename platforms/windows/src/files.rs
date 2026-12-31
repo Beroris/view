@@ -355,7 +355,7 @@ fn not_as_admin(act: Act) -> bool {
 
 /// Show a folder in File Explorer, or its own Home or Network for ours.
 fn in_explorer(dir: &Path) {
-    let mut explorer = std::process::Command::new("explorer.exe");
+    let mut explorer = std::process::Command::new(crate::system::explorer());
     if fileops::is_home(dir) {
         explorer.arg("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
     } else if fileops::net(dir) == Some(fileops::Net::Root) {

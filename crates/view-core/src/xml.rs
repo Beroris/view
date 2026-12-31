@@ -131,7 +131,8 @@ pub fn unescape(s: &str) -> Cow<'_, str> {
     while let Some(k) = rest.find('&') {
         out.push_str(&rest[..k]);
         rest = &rest[k..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // By bytes: the twelfth may be in the middle of a letter.
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -180,5 +181,16 @@ mod tests {
         assert_eq!(attr(r#" w:val="a&lt;b" x='2'"#, "val").as_deref(), Some("a<b"));
         assert_eq!(attr(r#" w:val="a" x='2'"#, "x").as_deref(), Some("2"));
         assert_eq!(unescape("a & b &bogus; &#x41;"), "a & b &bogus; A");
+    }
+
+    #[test]
+    fn entities_beside_letters_of_several_bytes() {
+        assert_eq!(unescape("Q&amp;A 日本"), "Q&A 日本");
+        // The letters at every distance from the "&".
+        for gap in 0..12 {
+            let plain = format!("{}日本語éé😀", "x".repeat(gap));
+            assert_eq!(unescape(&format!("&amp;{plain}")), format!("&{plain}"));
+            assert_eq!(unescape(&format!("&{plain}")), format!("&{plain}"));
+        }
     }
 }
