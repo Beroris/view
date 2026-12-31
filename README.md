@@ -128,7 +128,7 @@ Download **View-&lt;version&gt;-Setup.exe** from [Releases](https://github.com/B
 
 To run View without installing, download **View-&lt;version&gt;-Portable.exe** instead. Run it from anywhere, a USB stick included. It keeps its settings in a "View settings" folder beside itself rather than in your profile.
 
-Both keep themselves up to date. A few seconds after a window opens, at most once a day, View looks at its releases here; a newer one downloads in the background, is checked against the SHA-256 GitHub lists for it, and goes in when you close View. "Install View … now" in the menu does it straight away and opens your file again. "Check for updates" in Options looks right away, and "Update View automatically" there turns it off. The file browser has the same under Updates in its settings (Ctrl+,).
+Both keep themselves up to date. A few seconds after a window opens, at most once a day, View looks at its releases here; a newer one downloads in the background, is checked against the SHA-256 GitHub lists for it, and goes in when you close View. "Install View … now" in the menu does it straight away and opens your file again. "Check for updates" in Options looks right away, and "Update View automatically" there turns it off. The file browser has the same under About in its settings (Ctrl+,).
 
 ### Linux and macOS
 
@@ -148,6 +148,10 @@ Measured on the release build on Windows 11, with a 2560×1440 monitor and a Rad
 | Memory after flipping through 150 photos | 136 MB private; only images near the current one are kept |
 | CPU while showing an image | 0 ms over 10 s |
 | Space preview helper, waiting | 1.8 MB private |
+
+## Report a problem
+
+Choose "Report a problem" in Settings, under About, or in the right-click menu of a picture. It opens a form on GitHub in your browser with View's version and Windows' filled in, and nothing else. You write the rest and press Submit there. You need a GitHub account, and reports are public, so leave out passwords and private details.
 
 ## Build
 
@@ -184,7 +188,7 @@ node scripts/gen_icon.mjs                                      # redraw the icon
 
 ## Privacy
 
-There's no account and no telemetry. The one thing View does online is look for a new version: once a day at most, it asks GitHub what the latest release is, and downloads it from github.com if it's newer. It sends nothing about you or your files. Turn off "Update View automatically" in Options and View never connects to the internet at all. Settings are in `%APPDATA%\View\settings.json`. The file names remembered for search stay on your PC, in `%LOCALAPPDATA%\View\search`, and Settings, Search turns that off and deletes them.
+There's no account and no telemetry. The one thing View does online is look for a new version: once a day at most, it asks GitHub what the latest release is, and downloads it from github.com if it's newer. It sends nothing about you or your files. Turn off "Update View automatically" in Options and View never connects to the internet by itself. "Report a problem" opens GitHub in your browser when you choose it: the address has View's version and Windows' in it, and nothing is posted until you press Submit there. Settings are in `%APPDATA%\View\settings.json`. The file names remembered for search stay on your PC, in `%LOCALAPPDATA%\View\search`, and Settings, Search turns that off and deletes them.
 
 ## Thanks
 

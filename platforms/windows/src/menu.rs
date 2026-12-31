@@ -274,6 +274,7 @@ pub fn show(app: &App, x: i32, y: i32) -> Option<Cmd> {
     if waiting && app.peek.is_none() {
         entries.push(item(&update, "", Cmd::Update, true));
     }
+    entries.push(item("Report a problem…", "", Cmd::Report, true));
     entries.push(item("About View", "F1", Cmd::About, true));
     // No separator first, last, or twice over where a group came out empty.
     let mut tidy: Vec<Entry> = Vec::with_capacity(entries.len());

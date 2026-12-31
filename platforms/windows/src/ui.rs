@@ -1106,6 +1106,8 @@ pub enum Ask {
     Text(view_core::draft_steps::Question),
     /// Text left unsaved when View stopped: bring it back?
     Recover(Box<view_core::recovery::Copy>),
+    /// Open the form for reporting a problem, now that it's said what's filled in on it?
+    Report,
     /// Just telling: one button to close it.
     Notice,
 }
