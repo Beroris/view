@@ -797,11 +797,11 @@ pub fn new_folder(dir: &Path) -> std::io::Result<(PathBuf, Option<(u32, u64)>)> 
 /// A terminal in this folder: Windows Terminal if it's there, else PowerShell.
 pub fn terminal(dir: &Path) {
     use std::os::windows::process::CommandExt;
-    if std::process::Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
+    if crate::system::terminal().is_some_and(|wt| std::process::Command::new(wt).arg("-d").arg(dir).spawn().is_ok()) {
         return;
     }
     const CREATE_NEW_CONSOLE: u32 = 0x10;
-    let _ = std::process::Command::new("powershell.exe").current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn();
+    let _ = std::process::Command::new(crate::system::program(r"WindowsPowerShell\v1.0\powershell.exe")).current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn();
 }
 
 /// What was typed in the path box, as a path: `%APPDATA%` and the like filled in, `~` for the

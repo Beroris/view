@@ -21,10 +21,14 @@ fn main() {
     // Media Foundation only for videos; the shader compiler only for 3D models; WinHTTP only when
     // looking for a new version. Loading them when
     // they're first called takes that time off every start.
+    // The restart manager is small, but brings in others by name, and loaded this late it can only
+    // find Windows' own. See `src/system.rs`.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for dll in ["d3d11.dll", "d2d1.dll", "dwrite.dll", "d3dcompiler_47.dll", "mfplat.dll", "mfreadwrite.dll", "propsys.dll", "winhttp.dll"] {
+        for dll in ["d3d11.dll", "d2d1.dll", "dwrite.dll", "d3dcompiler_47.dll", "mfplat.dll", "mfreadwrite.dll", "propsys.dll", "winhttp.dll", "rstrtmgr.dll"] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // Every library the exe names comes from Windows' own folder. See `src/system.rs`.
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     }
 }

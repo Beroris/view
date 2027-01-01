@@ -8,6 +8,9 @@
 //! sound is copied as it is too, unless parts of it are silenced: then it's decoded, the parts
 //! zeroed, and encoded again as AAC. Media Foundation reads the file and writes the MP4. Drawing
 //! is in `screens.rs`; the window's side is in `tools.rs`.
+//!
+//! Only one sound track can go across, and only AAC. A video with more to lose than that is
+//! found out beforehand ([`Lost`]), and can only be saved as a copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,8 +60,12 @@ pub struct Trim {
     pub mute: bool,
     /// Whether it has sound that can be kept.
     pub sound: bool,
+    /// What it has that can't be.
+    pub lost: Lost,
     /// While saving: how far it's got, in thousandths.
     pub saving: Option<Arc<AtomicU32>>,
+    /// Set to give up on saving.
+    pub stop: Arc<AtomicBool>,
     /// The preview's sound is off, for a silenced part.
     pub hushed: bool,
     /// How it was before each change, the last last; and changes undone, to do again.
@@ -68,7 +75,7 @@ pub struct Trim {
 
 impl Trim {
     pub fn new(path: &Path, probe: Probe) -> Trim {
-        Trim { path: path.to_path_buf(), duration: probe.duration, start: 0.0, end: probe.duration, splits: Vec::new(), parts: vec![Part::default()], selected: None, mute: false, sound: probe.sound, saving: None, hushed: false, undo: Vec::new(), redo: Vec::new() }
+        Trim { path: path.to_path_buf(), duration: probe.duration, start: 0.0, end: probe.duration, splits: Vec::new(), parts: vec![Part::default()], selected: None, mute: false, sound: probe.sound, lost: probe.lost, saving: None, stop: Arc::default(), hushed: false, undo: Vec::new(), redo: Vec::new() }
     }
 
     fn state(&self) -> State {
@@ -313,12 +320,54 @@ impl Trim {
 pub struct Probe {
     pub duration: f64,
     pub sound: bool,
+    pub lost: Lost,
 }
 
-/// The first video stream and first sound stream of a file, with their types.
+/// What's in a video that a trimmed one is written without.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Lost {
+    /// Sound, all of it or some.
+    pub sound: bool,
+    /// Subtitles or chapter names.
+    pub text: bool,
+    /// Whatever else there is: this kind of file's tracks can't be counted.
+    pub unknown: bool,
+}
+
+impl Lost {
+    /// `kept` is whether a sound track goes across, `streams` how many Windows found in the file,
+    /// and `listed` what the file itself says it has, if that can be read: Windows passes over
+    /// what it can't play.
+    fn new(kept: bool, streams: usize, listed: Option<view_core::mp4::Tracks>) -> Lost {
+        let tracks = listed.unwrap_or_default();
+        Lost { sound: streams.max(tracks.sound) > kept as usize, text: tracks.text > 0, unknown: listed.is_none() }
+    }
+
+    pub fn any(self) -> bool {
+        self.sound || self.text || self.unknown
+    }
+
+    /// The same in words, before trimming starts. `kept` as above.
+    pub fn in_words(self, kept: bool) -> String {
+        let text = self.text || self.unknown;
+        let what = match (self.sound, kept, text) {
+            _ if self.unknown && !self.sound => "leaves out any subtitles or chapter names it has",
+            (true, true, true) => "keeps only one of its sound tracks, and no subtitles or chapter names",
+            (true, true, false) => "keeps only one of its sound tracks",
+            (true, false, true) => "leaves out its subtitles or chapter names, and its sound, which is a kind View can't write",
+            (true, false, false) => "leaves out its sound, which is a kind View can't write",
+            _ => "leaves out its subtitles or chapter names",
+        };
+        format!("Trimming {what}. So you can only save a copy, and the original stays as it is.")
+    }
+}
+
+/// The first video stream of a file and the sound stream that goes with it, with their types:
+/// the first that's AAC, or else the first. And how many sound streams there are.
 struct Streams {
     video: Option<(u32, IMFMediaType)>,
     audio: Option<(u32, IMFMediaType)>,
+    sounds: usize,
 }
 
 const HNS: f64 = 10_000_000.0;
@@ -336,14 +385,17 @@ fn reader(path: &Path) -> Result<IMFSourceReader, String> {
 }
 
 fn streams(reader: &IMFSourceReader) -> Streams {
-    let mut found = Streams { video: None, audio: None };
+    let mut found = Streams { video: None, audio: None, sounds: 0 };
     for i in 0..32u32 {
         let Ok(t) = (unsafe { reader.GetNativeMediaType(i, 0) }) else { break };
         let Ok(major) = (unsafe { t.GetGUID(&MF_MT_MAJOR_TYPE) }) else { continue };
         if major == MFMediaType_Video && found.video.is_none() {
             found.video = Some((i, t));
-        } else if major == MFMediaType_Audio && found.audio.is_none() {
-            found.audio = Some((i, t));
+        } else if major == MFMediaType_Audio {
+            found.sounds += 1;
+            if found.audio.as_ref().is_none_or(|(_, had)| subtype(had) != MFAudioFormat_AAC && subtype(&t) == MFAudioFormat_AAC) {
+                found.audio = Some((i, t));
+            }
         }
     }
     found
@@ -368,7 +420,8 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
         return Err("It's too short to trim.".into());
     }
     let sound = s.audio.as_ref().is_some_and(|(_, a)| subtype(a) == MFAudioFormat_AAC);
-    Ok(Probe { duration, sound })
+    let listed = std::fs::File::open(path).ok().and_then(|mut file| view_core::mp4::tracks(&mut file));
+    Ok(Probe { duration, sound, lost: Lost::new(sound, s.sounds, listed) })
 }
 
 fn seek(reader: &IMFSourceReader, t: f64) -> windows::core::Result<()> {
@@ -683,7 +736,7 @@ mod tests {
     use super::*;
 
     fn trim(duration: f64) -> Trim {
-        Trim::new(Path::new("a.mp4"), Probe { duration, sound: true })
+        Trim::new(Path::new("a.mp4"), Probe { duration, sound: true, lost: Lost::default() })
     }
 
     #[test]
@@ -692,6 +745,22 @@ mod tests {
         assert_eq!(clock(3.24), "0:03.2");
         assert_eq!(clock(62.96), "1:03.0");
         assert_eq!(clock(3723.5), "1:02:03.5");
+    }
+
+    #[test]
+    fn what_cannot_be_kept_is_noticed() {
+        let listed = |sound, text| Some(view_core::mp4::Tracks { sound, text });
+        // One AAC track, or no sound at all: nothing to lose.
+        assert!(!Lost::new(true, 1, listed(1, 0)).any());
+        assert!(!Lost::new(false, 0, listed(0, 0)).any());
+        // Tracks that can't be counted may be anything.
+        assert!(Lost::new(true, 1, None).any());
+        // Another kind of sound, one Windows doesn't even mention, and a second track.
+        assert!(Lost::new(false, 1, listed(1, 0)).sound);
+        assert!(Lost::new(false, 0, listed(1, 0)).sound);
+        assert!(Lost::new(true, 1, listed(2, 0)).sound);
+        assert!(Lost::new(true, 2, listed(0, 0)).sound);
+        assert_eq!(Lost::new(true, 1, listed(1, 1)), Lost { sound: false, text: true, unknown: false });
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod popup;
 mod shell;
 mod shellwin;
 mod spacebar;
+mod system;
 mod text;
 mod thumbs;
 mod trim;
@@ -48,6 +49,8 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1D
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn main() {
+    // First, before anything can have Windows load one.
+    system::only_system_dlls();
     trace("start");
     // `--admin <folder> --back <folders> --forward <folders>`: the window "Open as administrator" brings up. Only ever a window of
     // its own on that folder: nothing is handed to or taken from the Views already open. Read
@@ -242,7 +245,7 @@ fn main() {
 
 /// Close every View window, the Space preview and the helpers, and wait (up to a few seconds)
 /// for them to go. A file browser with a copy, say, to finish is given as long as that takes,
-/// up to half an hour, and so is a question about text that isn't saved: whoever asked is about
+/// up to half an hour, and so is a question about changes that aren't saved: whoever asked is about
 /// to replace or remove View, which can't be done under it. False if a window with a file in it is still open.
 fn quit_all() -> bool {
     let classes = [app::CLASS, app::FILE_CLASS, files::CLASS, spacebar::PEEK_CLASS, spacebar::CLASS, folderwatch::CLASS];
@@ -263,7 +266,7 @@ fn quit_all() -> bool {
             // A window with a file in it is asked once: it may have a question to put, and
             // asking again would bring that back after every answer. One that has a question up
             // already is asked after that's answered.
-            if class == app::FILE_CLASS {
+            if class == app::FILE_CLASS || class == app::CLASS {
                 if asked.contains(&hwnd) || asking(hwnd) {
                     continue;
                 }
@@ -271,12 +274,13 @@ fn quit_all() -> bool {
                 idle = 0;
             }
             unsafe {
+                let _ = SetPropW(hwnd, update::QUITTING, Some(windows::Win32::Foundation::HANDLE(1 as *mut _)));
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    windows_of(app::FILE_CLASS).is_empty()
+    windows_of(app::FILE_CLASS).is_empty() && windows_of(app::CLASS).is_empty()
 }
 
 fn windows_of(class: &str) -> Vec<HWND> {

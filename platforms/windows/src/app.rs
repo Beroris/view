@@ -323,6 +323,8 @@ pub struct App {
     pub strip_at: f32,
     /// Cropping, straightening and adjusting the photo, while that's going on.
     pub editor: Option<crate::editor::Editor>,
+    /// The window was asked to close, and does once what's being saved is.
+    leaving: bool,
     /// Where a copy being saved, or a background being set, leaves its result.
     saved: Arc<Mutex<Option<Finished>>>,
 }
@@ -2332,6 +2334,8 @@ impl App {
             }
             (ui::Ask::Discard, Some(0)) => self.edit_cancel(true),
             (ui::Ask::Report, Some(0)) => shell::report_problem(),
+            (ui::Ask::DiscardAndClose, button) => self.answer_discard_and_close(button == Some(0)),
+            (ui::Ask::StopSaving, Some(0)) => self.stop_saving_and_close(),
             (ui::Ask::Text(question), button) => self.answer_text(question, button),
             (ui::Ask::Recover(copy), button) => self.answer_recovery(*copy, button),
             _ => {}
@@ -3627,6 +3631,8 @@ impl App {
                 self.hold_z(false);
                 None
             }
+            // Alt+F4 is Windows' to turn into closing, whatever is open in here.
+            WM_SYSKEYDOWN if wp.0 as u16 == VK_F4.0 => None,
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let alt = (lp.0 >> 29) & 1 == 1;
                 if self.on_key(wp.0 as u16, alt) {
@@ -3736,6 +3742,7 @@ impl App {
                 }
                 None
             }
+            WM_CLOSE if !self.may_close() => Some(LRESULT(0)),
             WM_CLOSE => {
                 // The browser this came from selects the file it ended on.
                 if let (Some(leader), Some(last)) = (self.leader, self.folder.current()) {
@@ -5163,6 +5170,7 @@ pub fn create(start: Start) -> Option<HWND> {
         grid: None,
         strip_at: 0.0,
         editor: None,
+        leaving: false,
         saved: Arc::new(Mutex::new(None)),
         settings,
     });

@@ -1102,6 +1102,10 @@ pub enum Ask {
     Delete(std::path::PathBuf),
     /// Leave the editor, losing what's been changed?
     Discard,
+    /// The same, and close the window.
+    DiscardAndClose,
+    /// Close the window though a photo or video is still being saved?
+    StopSaving,
     /// Edited text that isn't saved, or a file that changed meanwhile.
     Text(view_core::draft_steps::Question),
     /// Text left unsaved when View stopped: bring it back?

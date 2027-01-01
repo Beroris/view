@@ -3,8 +3,10 @@
 //! View looks a few seconds after a window opens, at most once a day (the viewer's Options and
 //! the file browser's settings have the switch).
 //! A newer version downloads in the background and is checked against the size and SHA-256
-//! GitHub lists for it. Then it installs itself when View is closed, or straight away from the
-//! menu, which opens the same file again in the new version:
+//! GitHub lists for it. Its SHA-256 is written down in View's settings folder and checked again
+//! right before it's installed; a file View has no note of is never installed. It installs itself
+//! when View is closed, or straight away from the menu, which opens the same file again in the new
+//! version:
 //!
 //! - The installed copy runs the new Setup with no window. Setup closes View as `--quit` does
 //!   and replaces the exe.
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use view_core::update::{self as feed, Download, Kind, Release};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetPropW, PostMessageW, WM_APP};
 
 /// The worker found something: `wparam` is a boxed [`Event`].
 pub const WM_UPDATE: u32 = WM_APP + 11;
@@ -32,6 +34,9 @@ pub const CURRENT: &str = match option_env!("VIEW_TEST_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
+/// Set on a window that's asked to close for Setup, or for View to be removed: a downloaded
+/// version isn't to start another Setup then.
+pub const QUITTING: windows::core::PCWSTR = windows::core::w!("View.Quitting");
 /// For testing the whole path without publishing: a local copy of GitHub's answer, whose files'
 /// addresses start `https://github.com/local/` and are read from beside it. Never set for a
 /// release.
@@ -220,7 +225,17 @@ impl Updater {
         let (Phase::Ready(version), Some(file)) = (&self.phase, &self.file) else {
             return Err("There's no update downloaded to install".into());
         };
-        let (version, file) = (version.clone(), file.clone());
+        // Another window may have downloaded a newer one since.
+        let (version, file) = waiting(self.kind).unwrap_or((version.clone(), file.clone()));
+        // Held while it's started, so it can't be changed after it's been looked at.
+        let held = match as_noted(self.kind, &note_file(), &version, &file) {
+            Ok(held) => held,
+            Err(error) => {
+                self.phase = Phase::Failed(error.clone());
+                self.file = None;
+                return Err(error);
+            }
+        };
         let result = match self.kind {
             Kind::Installed => {
                 let mut setup = std::process::Command::new(&file);
@@ -248,6 +263,7 @@ impl Updater {
             }),
             Kind::Other => Err("This copy of View can't update itself".into()),
         };
+        drop(held);
         match &result {
             Ok(_) => self.phase = Phase::Installing(version),
             Err(error) => {
@@ -261,21 +277,20 @@ impl Updater {
     /// View's window is closing: what's downloaded goes in now, with nothing shown. Not while
     /// another View window is open, since Setup would close that too.
     pub fn install_on_close(&mut self, closing: HWND) {
-        let file = match (&self.phase, &self.file) {
-            (Phase::Ready(_), Some(file)) => file.clone(),
-            // Another window may have downloaded one since this one looked, and left it for
-            // whichever closes last.
-            (Phase::Idle | Phase::UpToDate, _) => match waiting(self.kind) {
-                Some((_, file)) => file,
-                None => return,
-            },
-            _ => return,
-        };
+        if !matches!(self.phase, Phase::Ready(_) | Phase::Idle | Phase::UpToDate) || !unsafe { GetPropW(closing, QUITTING) }.is_invalid() {
+            return;
+        }
+        // The one there's a note of: another window may have downloaded it since this one looked,
+        // and left it for whichever closes last.
+        let Some((version, file)) = waiting(self.kind) else { return };
+        if self.kind == Kind::Installed && another_window(closing) {
+            return;
+        }
+        // Held while it's started, so it can't be changed after it's been looked at.
+        let Ok(_held) = as_noted(self.kind, &note_file(), &version, &file) else { return };
         match self.kind {
             Kind::Installed => {
-                if !another_window(closing) {
-                    let _ = std::process::Command::new(file).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).current_dir(std::env::temp_dir()).spawn();
-                }
+                let _ = std::process::Command::new(file).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).current_dir(std::env::temp_dir()).spawn();
             }
             Kind::Portable => {
                 if let Ok(exe) = std::env::current_exe() {
@@ -420,6 +435,12 @@ fn fetch(kind: Kind, download: &Download) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&partial);
         return Err(cant_save(folder));
     }
+    let version = feed::parse_release_name(&download.name).ok_or("The release's file has an odd name")?;
+    if write_note(&note_file(), &version, &feed::sha256_hex(&body)).is_err() {
+        // It could never be installed without.
+        let _ = std::fs::remove_file(&destination);
+        return Err(cant_save(&util::settings_dir()));
+    }
     Ok(destination)
 }
 
@@ -540,39 +561,63 @@ fn download_path(kind: Kind, download: &Download) -> Result<PathBuf, String> {
     }
 }
 
-/// A newer version already downloaded and checked, by an earlier View.
+/// A newer version already downloaded and checked, by an earlier View: the one there's a note
+/// of. What the file holds is looked at when it's installed.
 fn waiting(kind: Kind) -> Option<(String, PathBuf)> {
-    let current = feed::parse_version(CURRENT)?;
-    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
-    let mut offer = |version: Option<(u64, u64, u64)>, file: PathBuf| {
-        if let Some(version) = version.filter(|v| *v > current) {
-            if best.as_ref().is_none_or(|(b, _)| version > *b) {
-                best = Some((version, file));
-            }
-        }
-    };
-    match kind {
-        Kind::Installed => {
-            for entry in std::fs::read_dir(std::env::temp_dir().join(DOWNLOAD_FOLDER)).ok()?.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with("-Setup.exe") {
-                    offer(feed::parse_release_name(&name).and_then(|v| feed::parse_version(&v)), entry.path());
-                }
-            }
-        }
-        Kind::Portable => {
-            let exe = std::env::current_exe().ok()?;
-            let stem = format!("{}.", exe.file_name()?.to_string_lossy());
-            for entry in std::fs::read_dir(exe.parent()?).ok()?.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(version) = name.strip_prefix(&stem).and_then(|rest| rest.strip_suffix(".new")) {
-                    offer(feed::parse_version(version), entry.path());
-                }
-            }
-        }
-        Kind::Other => {}
+    let (version, _) = read_note(&note_file())?;
+    if feed::parse_version(&version)? <= feed::parse_version(CURRENT)? {
+        return None;
     }
-    best.map(|((a, b, c), file)| (format!("{a}.{b}.{c}"), file))
+    let file = match kind {
+        Kind::Installed => std::env::temp_dir().join(DOWNLOAD_FOLDER).join(format!("View-{version}-Setup.exe")),
+        Kind::Portable => sibling(&std::env::current_exe().ok()?, &format!(".{version}.new")),
+        Kind::Other => return None,
+    };
+    file.is_file().then_some((version, file))
+}
+
+/// The note of what's been downloaded and checked: its version and its SHA-256, a line each.
+fn note_file() -> PathBuf {
+    util::settings_dir().join("update-ready.txt")
+}
+
+fn write_note(note: &Path, version: &str, sha256: &str) -> std::io::Result<()> {
+    if let Some(folder) = note.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(note, format!("{version}\n{sha256}\n"))
+}
+
+fn read_note(note: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(note).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let version = feed::parse_version(lines.next()?).map(|(a, b, c)| format!("{a}.{b}.{c}"))?;
+    let sha256 = lines.next().filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Some((version, sha256.to_ascii_lowercase()))
+}
+
+/// The file, open, if it's still exactly what the note says was downloaded. Nothing can write to
+/// it while it's held, nor put another in its place; the portable copy's can be moved, as it's
+/// about to be. One that isn't goes from the note, so it's downloaded afresh next time.
+fn as_noted(kind: Kind, note: &Path, version: &str, file: &Path) -> Result<std::fs::File, String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let share = if kind == Kind::Portable { FILE_SHARE_READ | FILE_SHARE_DELETE } else { FILE_SHARE_READ };
+    let look = || -> Option<std::fs::File> {
+        let (_, sha256) = read_note(note).filter(|(noted, _)| noted == version)?;
+        let mut held = std::fs::OpenOptions::new().read(true).share_mode(share.0).open(file).ok()?;
+        let mut body = Vec::new();
+        held.read_to_end(&mut body).ok()?;
+        (feed::sha256_hex(&body) == sha256).then_some(held)
+    };
+    look().ok_or_else(|| {
+        // Not a note of another version, which another window may have downloaded since.
+        if read_note(note).is_some_and(|(noted, _)| noted == version) {
+            let _ = std::fs::remove_file(note);
+        }
+        "The downloaded update has changed or gone, so it wasn't installed. Check for updates again.".to_string()
+    })
 }
 
 /// `path` with `suffix` added to its whole file name.
@@ -652,6 +697,57 @@ mod tests {
         // Nothing to swap in: the old one stays where it was.
         assert!(swap_in(&exe, &new).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_file_that_was_downloaded_is_installed() {
+        let dir = std::env::temp_dir().join(format!("view-note-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, file) = (dir.join("settings").join("update-ready.txt"), dir.join("View-1.1.0-Portable.exe.9.9.9.new"));
+        std::fs::write(&file, b"MZ downloaded").unwrap();
+        // Just there, with no note of it.
+        assert!(as_noted(Kind::Portable, &note, "9.9.9", &file).is_err());
+        write_note(&note, "9.9.9", &feed::sha256_hex(b"MZ downloaded")).unwrap();
+        {
+            let _held = as_noted(Kind::Portable, &note, "9.9.9", &file).unwrap();
+            assert!(std::fs::write(&file, b"MZ something else").is_err(), "it can't be changed while it's held");
+            // It can be swapped in.
+            let exe = dir.join("View-1.1.0-Portable.exe");
+            std::fs::write(&exe, b"old").unwrap();
+            swap_in(&exe, &file).unwrap();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"MZ downloaded");
+        }
+        // Another version than the note's.
+        std::fs::write(&file, b"MZ downloaded").unwrap();
+        assert!(as_noted(Kind::Portable, &note, "9.9.8", &file).is_err());
+        assert!(read_note(&note).is_some(), "another version's note is left alone");
+        // Changed since: refused, and the note goes with it.
+        write_note(&note, "9.9.9", &feed::sha256_hex(b"MZ downloaded")).unwrap();
+        std::fs::write(&file, b"MZ something else").unwrap();
+        assert!(as_noted(Kind::Portable, &note, "9.9.9", &file).is_err());
+        assert_eq!(read_note(&note), None);
+        // A note that makes no sense is none at all.
+        for bad in ["", "9.9.9", "9.9.9\nabc", "..\\x\n0000000000000000000000000000000000000000000000000000000000000000"] {
+            std::fs::write(&note, bad).unwrap();
+            assert_eq!(read_note(&note), None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_setup_can_be_started_while_it_is_held() {
+        let dir = std::env::temp_dir().join(format!("view-held-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, file) = (dir.join("update-ready.txt"), dir.join("View-9.9.9-Setup.exe"));
+        std::fs::copy(crate::system::program("where.exe"), &file).unwrap();
+        write_note(&note, "9.9.9", &feed::sha256_hex(&std::fs::read(&file).unwrap())).unwrap();
+        let held = as_noted(Kind::Installed, &note, "9.9.9", &file).unwrap();
+        assert!(std::fs::rename(&file, dir.join("aside.exe")).is_err(), "nothing else can take its place");
+        let started = std::process::Command::new(&file).arg("/?").output();
+        assert!(started.is_ok(), "{started:?}");
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

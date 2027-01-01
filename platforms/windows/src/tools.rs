@@ -179,6 +179,16 @@ impl App {
     /// A copy saved or the background set, off this thread.
     pub(crate) fn take_saved(&mut self) {
         let Some(done) = self.saved.lock().unwrap().take() else { return };
+        let before = self.dialog.take();
+        self.take_finished(done);
+        let trouble = self.dialog.is_some();
+        if !trouble {
+            self.dialog = before.filter(|d| !matches!(d.ask, ui::Ask::StopSaving));
+        }
+        self.leave_if_saved(trouble);
+    }
+
+    fn take_finished(&mut self, done: Finished) {
         match done {
             Finished::Wallpaper(Ok(())) => self.say("Desktop background set"),
             Finished::Wallpaper(Err(e)) => self.show_dialog(ui::Dialog::notice("View couldn't set the background", e)),
@@ -490,16 +500,7 @@ impl App {
                 return;
             }
             if t.has_changes() && !sure {
-                self.show_dialog(ui::Dialog {
-                    ask: ui::Ask::Discard,
-                    title: "Discard your changes?".into(),
-                    body: "The video stays as it was.".into(),
-                    check: None,
-                    buttons: vec!["Discard", "Keep trimming"],
-                    focus: 0,
-                    keyed: false,
-                });
-                return;
+                return self.ask_discard(ui::Ask::Discard);
             }
             return self.end_trim();
         }
@@ -508,16 +509,7 @@ impl App {
             return;
         }
         if ed.has_changes() && !sure {
-            self.show_dialog(ui::Dialog {
-                ask: ui::Ask::Discard,
-                title: "Discard your changes?".into(),
-                body: "The photo stays as it was.".into(),
-                check: None,
-                buttons: vec!["Discard", "Keep editing"],
-                focus: 0,
-                keyed: false,
-            });
-            return;
+            return self.ask_discard(ui::Ask::Discard);
         }
         self.editor = None;
         self.drag = None;
@@ -526,13 +518,121 @@ impl App {
         self.invalidate();
     }
 
+    fn ask_discard(&mut self, ask: ui::Ask) {
+        let video = self.trim.is_some();
+        self.show_dialog(ui::Dialog {
+            ask,
+            title: "Discard your changes?".into(),
+            body: if video { "The video stays as it was." } else { "The photo stays as it was." }.into(),
+            check: None,
+            buttons: vec!["Discard", if video { "Keep trimming" } else { "Keep editing" }],
+            focus: 0,
+            keyed: false,
+        });
+    }
+
+    // ---- Closing the window while editing ----
+
+    /// Whether the window can close now. If not, there's a question up, or it closes by itself
+    /// once what's being saved is.
+    pub(crate) fn may_close(&mut self) -> bool {
+        let (changed, saving) = match (&self.trim, &self.editor) {
+            (Some(t), _) => (t.has_changes(), t.saving.is_some()),
+            (None, Some(ed)) => (ed.has_changes(), ed.saving),
+            (None, None) => return true,
+        };
+        match closing(changed, saving, self.leaving) {
+            Closing::Now => return true,
+            Closing::Ask => self.ask_discard(ui::Ask::DiscardAndClose),
+            Closing::OnceSaved => {
+                self.leaving = true;
+                self.say_for("View closes once this is saved", Duration::from_secs(60 * 60));
+            }
+            Closing::AskAgain => self.show_dialog(ui::Dialog {
+                ask: ui::Ask::StopSaving,
+                title: "Stop saving?".into(),
+                body: "View is still saving, and closes by itself once that's done. If you stop, your changes may not be saved.".into(),
+                check: None,
+                buttons: vec!["Stop and close", "Keep saving"],
+                focus: 1,
+                keyed: false,
+            }),
+        }
+        unsafe {
+            // Setup waits for the answer, or for the saving.
+            let _ = SetPropW(self.hwnd, ASKING, Some(HANDLE(1 as *mut _)));
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        false
+    }
+
+    pub(crate) fn answer_discard_and_close(&mut self, discard: bool) {
+        let _ = unsafe { RemovePropW(self.hwnd, ASKING) };
+        if discard {
+            self.edit_cancel(true);
+            self.close_soon();
+        }
+    }
+
+    /// Close without waiting to show what comes of the saving. The window goes at once, and View
+    /// with it as soon as the work has stopped and cleared up after itself: ended halfway, it
+    /// would leave a broken file. Not for ever, though, if the drive has stopped answering.
+    pub(crate) fn stop_saving_and_close(&mut self) {
+        if let Some(t) = &self.trim {
+            t.stop.store(true, Ordering::Relaxed);
+        }
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        let since = Instant::now();
+        while self.saved.lock().unwrap().is_none() && since.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // It may have finished just then. A photo saved over is; a trimmed video hasn't been put
+        // in the original's place yet, and isn't now.
+        match self.saved.lock().unwrap().take() {
+            Some(Finished::Trimmed(Ok((_, written, true)))) => {
+                let _ = std::fs::remove_file(written);
+            }
+            Some(Finished::Saved(Ok((_, before)))) => {
+                let _ = std::fs::remove_file(before);
+            }
+            _ => {}
+        }
+        self.trim = None;
+        self.editor = None;
+        self.close_soon();
+    }
+
+    fn close_soon(&self) {
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// Something has been saved, or couldn't be. If the window was waiting on it to close, it
+    /// does, unless there's trouble to tell of.
+    fn leave_if_saved(&mut self, trouble: bool) {
+        let saving = self.trim.as_ref().is_some_and(|t| t.saving.is_some()) || self.editor.as_ref().is_some_and(|ed| ed.saving);
+        if !self.leaving || saving {
+            return;
+        }
+        self.leaving = false;
+        let _ = unsafe { RemovePropW(self.hwnd, ASKING) };
+        if trouble {
+            // It isn't closing after all.
+            self.toast = None;
+        } else {
+            self.close_soon();
+        }
+    }
+
     /// Whether the photo being edited can be saved over: JPEGs and PNGs, which View can write
     /// back as what they were. Anything else can only be saved as a copy.
     pub fn can_save_over(&self) -> bool {
         if let Some(t) = &self.trim {
             // What's written is an MP4, which a .mov or .m4v can hold as well.
             let ext = t.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            return matches!(ext.as_str(), "mp4" | "m4v" | "mov");
+            return matches!(ext.as_str(), "mp4" | "m4v" | "mov") && !t.lost.any();
         }
         let Some(ed) = &self.editor else { return false };
         let has_alpha = self.shown.as_ref().and_then(|s| s.picture.as_ref()).is_some_and(|p| p.has_alpha);
@@ -758,9 +858,13 @@ impl App {
                     p.pause();
                 }
                 self.show_speeds(false);
+                let (lost, sound) = (probe.lost, probe.sound);
                 self.trim = Some(crate::trim::Trim::new(&path, probe));
                 self.ui.show(true);
                 self.relayout();
+                if lost.any() {
+                    self.show_dialog(ui::Dialog::notice("Not all of this video can be kept", lost.in_words(sound)));
+                }
             }
             Err(e) => self.show_dialog(ui::Dialog::notice("View can't trim this video", e)),
         }
@@ -913,7 +1017,8 @@ impl App {
                     if t.sound {
                         t.mute = !t.mute;
                     } else {
-                        self.say("This video has no sound to keep");
+                        let lost = t.lost.sound;
+                        self.say(if lost { "View can't keep this video's sound" } else { "This video has no sound to keep" });
                     }
                 }
             }
@@ -947,7 +1052,8 @@ impl App {
             Cmd::TrimPartSound => {
                 let Some(t) = self.trim.as_mut().filter(|t| t.saving.is_none()) else { return };
                 if !t.sound {
-                    self.say("This video has no sound");
+                    let lost = t.lost.sound;
+                    self.say(if lost { "View can't keep this video's sound" } else { "This video has no sound" });
                 } else if t.toggle_silent().is_none() {
                     self.say("Click a part to pick it first");
                 }
@@ -1021,6 +1127,7 @@ impl App {
         }
         let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
         t.saving = Some(progress.clone());
+        let stop = t.stop.clone();
         let (path, pieces, silences, mute) = (t.path.clone(), t.pieces(), t.silences(), t.mute && t.sound);
         let out = if over {
             beside(&path, "view-trimmed")
@@ -1038,7 +1145,7 @@ impl App {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
-            let result = crate::trim::save(&path, &out, &pieces, &silences, mute, &progress, &AtomicBool::new(false)).map(|()| (path, out, over));
+            let result = crate::trim::save(&path, &out, &pieces, &silences, mute, &progress, &stop).map(|()| (path, out, over));
             *slot.lock().unwrap() = Some(Finished::Trimmed(result));
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SAVED, WPARAM(0), LPARAM(0));
@@ -1094,6 +1201,27 @@ impl App {
                 tell(&|f| f.pictures = pictures.take());
             }
         });
+    }
+}
+
+/// What closing the window comes to while a photo or video is being edited.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Closing {
+    Now,
+    /// Changes would be lost: ask first.
+    Ask,
+    /// It's being saved: close after that.
+    OnceSaved,
+    /// The same, and asked for again meanwhile: offer to give up on saving.
+    AskAgain,
+}
+
+fn closing(changed: bool, saving: bool, leaving: bool) -> Closing {
+    match (saving, changed) {
+        (true, _) if leaving => Closing::AskAgain,
+        (true, _) => Closing::OnceSaved,
+        (false, true) => Closing::Ask,
+        (false, false) => Closing::Now,
     }
 }
 
@@ -1290,4 +1418,18 @@ fn group(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_never_drops_changes_without_asking() {
+        assert_eq!(closing(false, false, false), Closing::Now);
+        assert_eq!(closing(true, false, false), Closing::Ask);
+        // While saving it waits, and asked again it offers to stop.
+        assert_eq!(closing(true, true, false), Closing::OnceSaved);
+        assert_eq!(closing(true, true, true), Closing::AskAgain);
+    }
 }

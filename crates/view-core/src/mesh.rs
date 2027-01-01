@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// More than this many triangles and the rest are left out, to keep memory sensible.
@@ -165,18 +165,44 @@ pub fn read(ext: &str, data: &[u8]) -> Result<Mesh, String> {
     read_with(ext, data, &|_| None)
 }
 
+/// Where a file a model names is, if that's in the model's own folder or one inside it. Not web
+/// addresses, other drives, other computers, or anywhere else on this one, nor by way of a link
+/// in the folder that leads there.
+fn companion_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    // Decoded first, so what's looked at here is what's opened.
+    let name = unpercent(name);
+    if name.contains([':', '\0']) || name.starts_with(['/', '\\']) {
+        return None;
+    }
+    let mut path = dir.to_path_buf();
+    let mut any = false;
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            // "..", and what Windows would take for it: it drops dots and spaces off an end.
+            _ if part.trim_end_matches(['.', ' ']).is_empty() => return None,
+            _ => {
+                path.push(part);
+                // Looked at one by one from the top, so no link is followed on the way.
+                if std::fs::symlink_metadata(&path).is_ok_and(|about| about.is_symlink()) {
+                    return None;
+                }
+                any = true;
+            }
+        }
+    }
+    any.then_some(path)
+}
+
 /// Read a model file, and any files beside it that it names.
 pub fn read_path(path: &Path) -> Result<Mesh, String> {
     let data = std::fs::read(path).map_err(|e| format!("View couldn't read this file: {e}"))?;
     let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let load = |name: &str| -> Option<Vec<u8>> {
-        // Only files beside the model: not web addresses, nor other drives.
-        if name.contains(':') {
-            return None;
-        }
-        let p = dir.join(unpercent(name));
-        if std::fs::metadata(&p).ok()?.len() > MAX_UNPACKED as u64 {
+        let p = companion_path(&dir, name)?;
+        let about = std::fs::metadata(&p).ok()?;
+        if !about.is_file() || about.len() > MAX_UNPACKED as u64 {
             return None;
         }
         std::fs::read(p).ok()
@@ -2502,6 +2528,54 @@ mod tests {
         assert!(read("gltf", beside.as_bytes()).err().unwrap().contains("beside it"));
         let load = |name: &str| (name == "tri%20mesh.bin").then(|| bin.clone());
         assert_eq!(read_with("gltf", beside.as_bytes(), &load).unwrap().triangles(), 1);
+    }
+
+    #[test]
+    fn a_model_reads_only_from_its_own_folder() {
+        let dir = std::env::temp_dir().join(format!("view-gltf-test-{}", std::process::id()));
+        let model = dir.join("model");
+        std::fs::create_dir_all(model.join("parts")).unwrap();
+        let bin = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        for file in [dir.join("outside.bin"), model.join("in side.bin"), model.join("parts/deep.bin")] {
+            std::fs::write(file, &bin).unwrap();
+        }
+        let opens = |uri: &str| {
+            let uri = serde_json::to_string(uri).unwrap();
+            let doc = format!(
+                r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+                "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+                "bufferViews":[{{"buffer":0,"byteLength":36}}],"buffers":[{{"byteLength":36,"uri":{uri}}}]}}"#
+            );
+            let file = model.join("m.gltf");
+            std::fs::write(&file, doc).unwrap();
+            read_path(&file).is_ok()
+        };
+        for good in ["in side.bin", "in%20side.bin", "./in side.bin", "parts/deep.bin", "parts\\deep.bin", "parts%2Fdeep.bin"] {
+            assert!(opens(good), "{good}");
+        }
+        // The same file, by ways that lead out of the folder: its whole path, plain, without the
+        // drive and written with codes, and as this computer's own share.
+        let whole = dir.join("outside.bin").to_string_lossy().replace('\\', "/");
+        let rooted = whole.split_once(':').map_or(whole.as_str(), |(_, rest)| rest);
+        let coded = whole.replace(':', "%3A");
+        let slashes = rooted.replacen('/', "%2F", 1);
+        let shared = format!("//localhost/{}", whole.replace(':', "$"));
+        for bad in [&whole, rooted, &coded, &slashes, &shared, "../outside.bin", "..\\outside.bin", "%2e%2e/outside.bin", "parts/../../outside.bin"] {
+            assert!(!opens(bad), "{bad}");
+        }
+        for bad in ["//server/share/x.bin", "\\\\server\\share\\x.bin", "%5C%5Cserver%5Cshare%5Cx.bin", "/%2Fserver/share/x.bin", "\\\\?\\UNC\\server\\share\\x.bin", "C:x.bin", "x.bin:stream", ".. /x.bin", "...", ".", ""] {
+            assert_eq!(companion_path(&model, bad), None, "{bad}");
+        }
+        // A link in the folder, to another. On Windows a junction, which anyone may make.
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere/x.bin"), &bin).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(model.join("link")).arg(dir.join("elsewhere")).output().unwrap().status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("elsewhere"), model.join("link")).unwrap();
+        assert!(model.join("link/x.bin").is_file());
+        assert!(!opens("link/x.bin"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
