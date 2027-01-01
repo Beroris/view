@@ -8,7 +8,7 @@
 # Each window opens for some seconds and is ended again, so run it on the desktop of a test PC.
 #
 #   pwsh scripts/test-dlls-windows.ps1                         # target\release\view.exe
-#   pwsh scripts/test-dlls-windows.ps1 dist\View-1.9.0-Portable.exe
+#   pwsh scripts/test-dlls-windows.ps1 dist\View-1.10.0-Portable.exe
 
 param([string]$Exe = (Join-Path $PSScriptRoot '..\target\release\view.exe'), [int]$Seconds = 8)
 
