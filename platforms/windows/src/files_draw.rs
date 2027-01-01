@@ -7,7 +7,7 @@
 //! coming and going, a folder's contents arriving. `paint` says whether anything is still on
 //! its way, and is called again next frame if so.
 
-use super::more::{Ctl, KEYS, PAGES, Sheet};
+use super::more::{Ctl, KEYS, PAGES, Push, Sheet};
 use super::{Browser, Colors, Edit, Fades, Geo, Hit, Item};
 use crate::gfx::{Gpu, Texture, rect};
 use crate::text::{Align, Text};
@@ -1242,6 +1242,13 @@ fn keys(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>, hi
     max
 }
 
+/// What "Report a problem" says, as its two sentences: what's filled in, and that nothing is
+/// posted yet.
+fn two_lines(ctl: Ctl, hint: &str) -> Option<(&str, &str)> {
+    let (first, rest) = hint.split_once(". ").filter(|_| matches!(ctl, Ctl::Push(Push::Report, _)))?;
+    Some((&hint[..first.len() + 1], rest))
+}
+
 /// The settings, filling the window under the tabs: the pages listed down the left, where the
 /// sidebar is with a folder showing, and the page chosen beside them, its rows in groups, each
 /// row with its switch, list or button at the far end. Returns how far down the page can be
@@ -1374,6 +1381,11 @@ fn settings(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>
             let (tx, tw) = (r.left + px(16.0), (text_right - r.left - px(32.0)).max(1.0));
             if hint.is_empty() {
                 cx.label(title, rect(tx, y, tw, row_h), 13.5, 500, Align::Left, c.text, 1.0);
+            } else if let Some((first, rest)) = two_lines(ctl, &hint).filter(|_| cx.measure(&hint, 12.0, 400) > tw) {
+                // All of this one has to be read, so in a narrow window it takes two lines.
+                cx.label(title, rect(tx, y + px(3.0), tw, px(21.0)), 13.5, 500, Align::Left, c.text, 1.0);
+                cx.label(first, rect(tx, y + px(23.0), tw, px(16.0)), 12.0, 400, Align::Left, c.dim, 1.0);
+                cx.label(rest, rect(tx, y + px(39.0), tw, px(16.0)), 12.0, 400, Align::Left, c.dim, 1.0);
             } else {
                 cx.label(title, rect(tx, y + px(10.0), tw, px(21.0)), 13.5, 500, Align::Left, c.text, 1.0);
                 cx.label(&hint, rect(tx, y + px(31.0), tw, px(18.0)), 12.0, 400, Align::Left, c.dim, 1.0);
@@ -1419,4 +1431,17 @@ fn settings(cx: &Cx, b: &Browser, g: &Geo, fades: &mut Fades, hover: Option<Hit>
         cx.label(toast, rect(pill.left + px(16.0), pill.top, tw - px(32.0), px(34.0)), 12.5, 500, Align::Center, c.text, said);
     }
     (max, reveal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ctl, Push, two_lines};
+
+    #[test]
+    fn only_the_report_row_takes_two_lines_and_they_hold_all_of_it() {
+        let hint = view_core::report::hint("1.9.0", "Windows 11 (build 26200)");
+        let lines = two_lines(Ctl::Push(Push::Report, ""), &hint);
+        assert_eq!(lines, Some(("Fills in only View 1.9.0 and Windows 11 (build 26200).", "Nothing is posted until you press Submit.")));
+        assert_eq!(two_lines(Ctl::Push(Push::Update, ""), &hint), None);
+    }
 }
