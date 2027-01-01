@@ -750,6 +750,12 @@ pub fn open_default(path: &Path) {
     }
 }
 
+/// Open the form for reporting a problem in the browser, with View's version and Windows' filled
+/// in. Whoever is reporting it writes the rest there, and sends it.
+pub fn report_problem() {
+    open_default(Path::new(&view_core::report::form_url(crate::update::CURRENT, crate::util::windows_name())));
+}
+
 // ---- The desktop background ----
 
 /// Make an image file the desktop background on every screen, keeping the way it's fitted.

@@ -141,6 +141,8 @@ pub enum Push {
     ForgetViews,
     /// Look for a new version of View, or install the one that's come.
     Update,
+    /// Open the form for reporting a problem.
+    Report,
 }
 
 /// What a settings row has at its right-hand end.
@@ -225,15 +227,18 @@ pub const PAGES: &[(&str, char, &[(&str, &[Row])])] = &[
     ),
     ("Search", '\u{E721}', &[("Searching", &[(Ctl::Switch(Opt::KeepNames), "Remember file names", "Makes the first search quick too. They're kept on this PC only."), (Ctl::Switch(Opt::Everything), "Search with Everything when it's running", "View's own search covers what Everything doesn't.")])]),
     (
-        "Updates",
-        '\u{E895}',
-        &[(
-            "New versions",
-            &[
-                (Ctl::Push(Push::Update, "Check for updates"), concat!("View ", env!("CARGO_PKG_VERSION")), ""),
-                (Ctl::Switch(Opt::AutoUpdate), "Update automatically", "Looks once a day, and installs when you close View."),
-            ],
-        )],
+        "About",
+        '\u{E946}',
+        &[
+            (
+                "New versions",
+                &[
+                    (Ctl::Push(Push::Update, "Check for updates"), concat!("View ", env!("CARGO_PKG_VERSION")), ""),
+                    (Ctl::Switch(Opt::AutoUpdate), "Update automatically", "Looks once a day, and installs when you close View."),
+                ],
+            ),
+            ("Help", &[(Ctl::Push(Push::Report, "Open GitHub"), "Report a problem", "")]),
+        ],
     ),
     ("Keyboard", '\u{E765}', &[]),
 ];
@@ -1414,6 +1419,7 @@ impl Browser {
         match p {
             Push::ForgetViews => !self.settings.files.folders.is_empty(),
             Push::Update => self.update.button().1,
+            Push::Report => true,
         }
     }
 
@@ -1434,6 +1440,7 @@ impl Browser {
                 }
                 self.invalidate();
             }
+            Push::Report => shell::report_problem(),
         }
     }
 
@@ -1441,7 +1448,7 @@ impl Browser {
     pub(super) fn push_says(&self, p: Push, says: &'static str) -> &'static str {
         match p {
             Push::Update => self.update.button().0,
-            Push::ForgetViews => says,
+            Push::ForgetViews | Push::Report => says,
         }
     }
 
@@ -1466,13 +1473,13 @@ impl Browser {
         }
     }
 
-    /// News of a new version. The Updates page shows it as it comes; anywhere else it's said.
+    /// News of a new version. The About page shows it as it comes; anywhere else it's said.
     pub(super) fn update_news(&mut self, news: usize) {
         let line = self.update.on_message(news);
         let there = self.prefs.up && page_rows(self.prefs.page).any(|(ctl, ..)| matches!(ctl, Ctl::Push(Push::Update, _)));
         if let Some(line) = line.filter(|_| !there) {
             match self.update.elsewhere().map(str::to_string) {
-                Some(version) => self.say(&format!("View {version} is out. Settings has it, under Updates.")),
+                Some(version) => self.say(&format!("View {version} is out. Settings has it, under About.")),
                 None => self.say(&line),
             }
         }
@@ -1488,6 +1495,7 @@ impl Browser {
                 n => format!("{n} folders have a view of their own.").into(),
             },
             Ctl::Push(Push::Update, _) => self.update.status().into(),
+            Ctl::Push(Push::Report, _) => view_core::report::hint(crate::update::CURRENT, util::windows_name()).into(),
             _ => hint.into(),
         }
     }
@@ -1726,7 +1734,7 @@ fn has_gone(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ctl, PAGES, Stamp, Undo, copied, copy_of, drop_moves, moved, page_rows, thousands, time_left};
+    use super::{Ctl, PAGES, Push, Stamp, Undo, copied, copy_of, drop_moves, moved, page_rows, thousands, time_left};
     use std::collections::HashSet;
 
     #[test]
@@ -1747,6 +1755,15 @@ mod tests {
             }
         }
         assert_eq!(page_rows(PAGES.len()).count(), 0);
+    }
+
+    /// It's where the version is, on a page called About, so that it's easy to find.
+    #[test]
+    fn a_problem_is_reported_from_the_page_with_the_version() {
+        let about = PAGES.iter().position(|(name, ..)| *name == "About").expect("no About page");
+        let has = |push: Push| page_rows(about).any(|(ctl, ..)| matches!(ctl, Ctl::Push(p, _) if *p == push));
+        assert!(has(Push::Update) && has(Push::Report));
+        assert!(page_rows(about).any(|(_, title, _)| *title == "Report a problem"));
     }
 
     /// A folder to try things in, emptied first.

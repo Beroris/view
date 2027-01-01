@@ -44,6 +44,8 @@ pub enum Cmd {
     ToggleUi,
     Menu,
     About,
+    /// Say what would be filled in on GitHub's form for reporting a problem, and offer to open it.
+    Report,
     Theme(Theme),
     Backdrop(Backdrop),
     Transparency(Transparency),

@@ -25,6 +25,7 @@
 //! - [`slides`]: PowerPoint slides laid out as they look, for drawing.
 //! - [`edit`]: crop, straighten and colour changes to a photo, for saving as a copy.
 //! - [`update`]: reading GitHub's answer about the latest release, and checking a download.
+//! - [`report`]: the form on GitHub for reporting a problem, and what's filled in on it.
 
 pub mod archive;
 pub mod cache;
@@ -48,6 +49,7 @@ pub mod pdftext;
 mod pdfcrypt;
 pub mod picture;
 pub mod rename;
+pub mod report;
 pub mod resume;
 pub mod recovery;
 pub mod settings;

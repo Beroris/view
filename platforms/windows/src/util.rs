@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 /// A NUL-terminated UTF-16 copy of `s`.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -41,6 +41,19 @@ pub fn is_portable() -> bool {
         .ok()
         .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
         .is_some_and(|stem| stem.contains("portable"))
+}
+
+/// Which Windows this is, such as "Windows 11 (build 26200)". Looked up once.
+pub fn windows_name() -> &'static str {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut text = [0u16; 16];
+        let mut size = std::mem::size_of_val(&text) as u32;
+        let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size)) };
+        view_core::report::windows_name(read.is_ok().then(|| from_wide(&text)).and_then(|build| build.parse().ok()))
+    })
 }
 
 static ADMIN_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -341,6 +354,12 @@ pub fn taskbar_identity(hwnd: windows::Win32::Foundation::HWND, app: Taskbar, on
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_says_which_it_is() {
+        let name = windows_name();
+        assert!(name.starts_with("Windows 1") && name.contains("(build "), "{name}");
+    }
 
     #[test]
     fn a_path_is_one_argument_whatever_is_in_it() {

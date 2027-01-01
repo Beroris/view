@@ -2061,6 +2061,15 @@ impl App {
                 let exts = if exts.is_empty() { supported_extensions() } else { exts };
                 self.show_dialog(ui::Dialog::notice(format!("View {}", env!("CARGO_PKG_VERSION")), about_text(&exts)));
             }
+            Cmd::Report => self.show_dialog(ui::Dialog {
+                ask: ui::Ask::Report,
+                title: "Report a problem".into(),
+                body: view_core::report::question(crate::update::CURRENT, util::windows_name()),
+                check: None,
+                buttons: vec!["Open GitHub", "Cancel"],
+                focus: 0,
+                keyed: false,
+            }),
             Cmd::Theme(t) => {
                 self.settings.theme = t;
                 self.restyle();
@@ -2322,6 +2331,7 @@ impl App {
                 self.recycle(&path);
             }
             (ui::Ask::Discard, Some(0)) => self.edit_cancel(true),
+            (ui::Ask::Report, Some(0)) => shell::report_problem(),
             (ui::Ask::Text(question), button) => self.answer_text(question, button),
             (ui::Ask::Recover(copy), button) => self.answer_recovery(*copy, button),
             _ => {}
