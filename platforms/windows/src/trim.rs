@@ -330,22 +330,28 @@ pub struct Lost {
     pub sound: bool,
     /// Subtitles or chapter names.
     pub text: bool,
+    /// Whatever else there is: this kind of file's tracks can't be counted.
+    pub unknown: bool,
 }
 
 impl Lost {
     /// `kept` is whether a sound track goes across, `streams` how many Windows found in the file,
-    /// and `listed` what the file itself says it has: Windows passes over what it can't play.
-    fn new(kept: bool, streams: usize, listed: view_core::mp4::Tracks) -> Lost {
-        Lost { sound: streams.max(listed.sound) > kept as usize, text: listed.text > 0 }
+    /// and `listed` what the file itself says it has, if that can be read: Windows passes over
+    /// what it can't play.
+    fn new(kept: bool, streams: usize, listed: Option<view_core::mp4::Tracks>) -> Lost {
+        let tracks = listed.unwrap_or_default();
+        Lost { sound: streams.max(tracks.sound) > kept as usize, text: tracks.text > 0, unknown: listed.is_none() }
     }
 
     pub fn any(self) -> bool {
-        self.sound || self.text
+        self.sound || self.text || self.unknown
     }
 
     /// The same in words, before trimming starts. `kept` as above.
     pub fn in_words(self, kept: bool) -> String {
-        let what = match (self.sound, kept, self.text) {
+        let text = self.text || self.unknown;
+        let what = match (self.sound, kept, text) {
+            _ if self.unknown && !self.sound => "leaves out any subtitles or chapter names it has",
             (true, true, true) => "keeps only one of its sound tracks, and no subtitles or chapter names",
             (true, true, false) => "keeps only one of its sound tracks",
             (true, false, true) => "leaves out its subtitles or chapter names, and its sound, which is a kind View can't write",
@@ -414,7 +420,7 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
         return Err("It's too short to trim.".into());
     }
     let sound = s.audio.as_ref().is_some_and(|(_, a)| subtype(a) == MFAudioFormat_AAC);
-    let listed = std::fs::File::open(path).ok().and_then(|mut file| view_core::mp4::tracks(&mut file)).unwrap_or_default();
+    let listed = std::fs::File::open(path).ok().and_then(|mut file| view_core::mp4::tracks(&mut file));
     Ok(Probe { duration, sound, lost: Lost::new(sound, s.sounds, listed) })
 }
 
@@ -743,18 +749,18 @@ mod tests {
 
     #[test]
     fn what_cannot_be_kept_is_noticed() {
-        let listed = |sound, text| view_core::mp4::Tracks { sound, text };
-        // One AAC track, or no sound at all: nothing to lose. Nor in a kind of file whose tracks
-        // can't be counted.
+        let listed = |sound, text| Some(view_core::mp4::Tracks { sound, text });
+        // One AAC track, or no sound at all: nothing to lose.
         assert!(!Lost::new(true, 1, listed(1, 0)).any());
         assert!(!Lost::new(false, 0, listed(0, 0)).any());
-        assert!(!Lost::new(true, 1, listed(0, 0)).any());
+        // Tracks that can't be counted may be anything.
+        assert!(Lost::new(true, 1, None).any());
         // Another kind of sound, one Windows doesn't even mention, and a second track.
         assert!(Lost::new(false, 1, listed(1, 0)).sound);
         assert!(Lost::new(false, 0, listed(1, 0)).sound);
         assert!(Lost::new(true, 1, listed(2, 0)).sound);
         assert!(Lost::new(true, 2, listed(0, 0)).sound);
-        assert_eq!(Lost::new(true, 1, listed(1, 1)), Lost { sound: false, text: true });
+        assert_eq!(Lost::new(true, 1, listed(1, 1)), Lost { sound: false, text: true, unknown: false });
     }
 
     #[test]

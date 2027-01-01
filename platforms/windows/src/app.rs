@@ -3631,6 +3631,8 @@ impl App {
                 self.hold_z(false);
                 None
             }
+            // Alt+F4 is Windows' to turn into closing, whatever is open in here.
+            WM_SYSKEYDOWN if wp.0 as u16 == VK_F4.0 => None,
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let alt = (lp.0 >> 29) & 1 == 1;
                 if self.on_key(wp.0 as u16, alt) {

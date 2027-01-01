@@ -166,7 +166,8 @@ pub fn read(ext: &str, data: &[u8]) -> Result<Mesh, String> {
 }
 
 /// Where a file a model names is, if that's in the model's own folder or one inside it. Not web
-/// addresses, other drives, other computers, or anywhere else on this one.
+/// addresses, other drives, other computers, or anywhere else on this one, nor by way of a link
+/// in the folder that leads there.
 fn companion_path(dir: &Path, name: &str) -> Option<PathBuf> {
     // Decoded first, so what's looked at here is what's opened.
     let name = unpercent(name);
@@ -182,6 +183,10 @@ fn companion_path(dir: &Path, name: &str) -> Option<PathBuf> {
             _ if part.trim_end_matches(['.', ' ']).is_empty() => return None,
             _ => {
                 path.push(part);
+                // Looked at one by one from the top, so no link is followed on the way.
+                if std::fs::symlink_metadata(&path).is_ok_and(|about| about.is_symlink()) {
+                    return None;
+                }
                 any = true;
             }
         }
@@ -2561,6 +2566,15 @@ mod tests {
         for bad in ["//server/share/x.bin", "\\\\server\\share\\x.bin", "%5C%5Cserver%5Cshare%5Cx.bin", "/%2Fserver/share/x.bin", "\\\\?\\UNC\\server\\share\\x.bin", "C:x.bin", "x.bin:stream", ".. /x.bin", "...", ".", ""] {
             assert_eq!(companion_path(&model, bad), None, "{bad}");
         }
+        // A link in the folder, to another. On Windows a junction, which anyone may make.
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere/x.bin"), &bin).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(model.join("link")).arg(dir.join("elsewhere")).output().unwrap().status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("elsewhere"), model.join("link")).unwrap();
+        assert!(model.join("link/x.bin").is_file());
+        assert!(!opens("link/x.bin"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

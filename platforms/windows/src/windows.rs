@@ -274,6 +274,7 @@ fn quit_all() -> bool {
                 idle = 0;
             }
             unsafe {
+                let _ = SetPropW(hwnd, update::QUITTING, Some(windows::Win32::Foundation::HANDLE(1 as *mut _)));
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }

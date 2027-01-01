@@ -179,8 +179,13 @@ impl App {
     /// A copy saved or the background set, off this thread.
     pub(crate) fn take_saved(&mut self) {
         let Some(done) = self.saved.lock().unwrap().take() else { return };
+        let before = self.dialog.take();
         self.take_finished(done);
-        self.leave_if_saved();
+        let trouble = self.dialog.is_some();
+        if !trouble {
+            self.dialog = before.filter(|d| !matches!(d.ask, ui::Ask::StopSaving));
+        }
+        self.leave_if_saved(trouble);
     }
 
     fn take_finished(&mut self, done: Finished) {
@@ -546,7 +551,7 @@ impl App {
             Closing::AskAgain => self.show_dialog(ui::Dialog {
                 ask: ui::Ask::StopSaving,
                 title: "Stop saving?".into(),
-                body: "View is still saving, and closes by itself once that's done.".into(),
+                body: "View is still saving, and closes by itself once that's done. If you stop, your changes may not be saved.".into(),
                 check: None,
                 buttons: vec!["Stop and close", "Keep saving"],
                 focus: 1,
@@ -572,14 +577,16 @@ impl App {
         }
     }
 
-    /// Close without waiting for what's being saved. It's given a moment to stop by itself and
-    /// clear up after itself.
+    /// Close without waiting to show what comes of the saving. The window goes at once, and View
+    /// with it as soon as the work has stopped and cleared up after itself: ended halfway, it
+    /// would leave a broken file. Not for ever, though, if the drive has stopped answering.
     pub(crate) fn stop_saving_and_close(&mut self) {
         if let Some(t) = &self.trim {
             t.stop.store(true, Ordering::Relaxed);
         }
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         let since = Instant::now();
-        while self.saved.lock().unwrap().is_none() && since.elapsed() < Duration::from_secs(2) {
+        while self.saved.lock().unwrap().is_none() && since.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
         }
         // It may have finished just then. A photo saved over is; a trimmed video hasn't been put
@@ -604,21 +611,18 @@ impl App {
 
     /// Something has been saved, or couldn't be. If the window was waiting on it to close, it
     /// does, unless there's trouble to tell of.
-    fn leave_if_saved(&mut self) {
+    fn leave_if_saved(&mut self, trouble: bool) {
         let saving = self.trim.as_ref().is_some_and(|t| t.saving.is_some()) || self.editor.as_ref().is_some_and(|ed| ed.saving);
         if !self.leaving || saving {
             return;
         }
         self.leaving = false;
         let _ = unsafe { RemovePropW(self.hwnd, ASKING) };
-        if self.dialog.as_ref().is_some_and(|d| matches!(d.ask, ui::Ask::StopSaving)) {
-            self.dialog = None;
-        }
-        if self.dialog.is_none() {
-            self.close_soon();
-        } else {
+        if trouble {
             // It isn't closing after all.
             self.toast = None;
+        } else {
+            self.close_soon();
         }
     }
 

@@ -34,6 +34,10 @@ pub fn tracks(file: &mut (impl Read + Seek)) -> Option<Tracks> {
         }
         at = next;
     }
+    // Some programs keep the chapters in a list of their own, not a track.
+    if find(file, from, to, b"udta").is_some_and(|(_, from, to)| find(file, from, to, b"chpl").is_some()) {
+        found.text += 1;
+    }
     Some(found)
 }
 
@@ -116,6 +120,13 @@ mod tests {
         file.extend([7; 8]);
         file.extend(a(b"moov", &[a(b"mvhd", &[0; 100]), track(b"vide"), track(b"soun"), track(b"soun"), track(b"meta"), track(b"sbtl"), track(b"text")].concat()));
         assert_eq!(count(file), Some(Tracks { sound: 2, text: 2 }));
+    }
+
+    #[test]
+    fn a_list_of_chapters_counts() {
+        let listed = |kind| a(b"moov", &[track(b"vide"), a(b"udta", &[a(b"meta", &[0; 8]), a(kind, &[0; 20])].concat()), track(b"soun")].concat());
+        assert_eq!(count(listed(b"chpl")), Some(Tracks { sound: 1, text: 1 }));
+        assert_eq!(count(listed(b"name")), Some(Tracks { sound: 1, text: 0 }));
     }
 
     #[test]
